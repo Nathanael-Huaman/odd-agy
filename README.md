@@ -1,8 +1,11 @@
 # odd-agy
 
-Project-scoped **ODD** (Orchestrated Delegation Discipline) and **RDD** (Review-Driven Delivery) harness for **Antigravity CLI (`agy`)** and **Antigravity IDE/App** via workspace `.agents/`.
+Project-scoped **ODD** (Organic Driven Development) and **RDD** (Receipt-Driven Development) harness for **Antigravity CLI (`agy`)** and **Antigravity IDE/App** via workspace `.agents/`.
 
 Distributed as a single Go binary (`odd-agy`) wrapped for `pnpm` (`github.com/Nathanael-Huaman/odd-agy`) so hooks execute in milliseconds without touching global `~/.gemini/` configuration. Only `engram` is expected as a global binary.
+
+- **ODD (Organic Driven Development)**: structured 7-step workflow (`Authorize → Explore → Resolve → Classify → Track → Implement → Close`) with risk-based task sizing, bounded delegation (`full-delegation` or `organic`), and test-first verification.
+- **RDD (Receipt-Driven Development)**: opt-in risk-gated review against an immutable SHA-256 frozen snapshot (4R lenses, adversarial refuter, single bounded correction) whose receipt is burned via `odd_review_ack` while keeping delivery (`git push`, PR creation, release) a separate human decision.
 
 ---
 
@@ -139,6 +142,10 @@ Running `odd-agy init` installs:
 - **Todo**: `todo` (`write`, `add`, `update`, `list`, `clear`) persisted under `.git/odd-agy/todo.json`.
 - **Frozen-Snapshot RDD**: `odd_review_mode`, `odd_review_assess`, `odd_review_start`, `odd_review_consent` (always preceded by a plain-language explanation of risk tier, lenses, and consent impact), `odd_review_scope` (paginated + SHA-256 verified), `odd_review_run_lenses` (grouped concurrent external lens runner returning `nativeLensesPending`), `odd_review_submit` (strict `id`/`severity`/`causality`/`location`/`claim` schema for 4R lenses + refuter, max 1 correction), `odd_review_apply_correction`, `odd_review_status`, `odd_review_ack`.
 - **Sandboxed External Runner**: `odd_external_profiles`, `odd_external_run`, `odd_external_continue`, `odd_external_status` — executes concurrent MCP requests in parallel, enforces `## Allowed edit surfaces` in code, blocks secrets/destructive commands/`git push`, and persists `reasoning_content` history under `.git/odd-agy/tasks/<taskId>.json`. For `review-*` roles given `lineageId`, reviewers run in a frozen-snapshot-only sandbox (`read_review_scope` with sensitive-file redaction + direct `submit_review_findings`, returning `submittedToLineage: true`).
+
+### What's New in `v0.1.5`
+
+- **Corrected ODD & RDD definitions**: Updated `README.md` with the accurate **ODD (Organic Driven Development)** and **RDD (Receipt-Driven Development)** definitions.
 
 ### What's New in `v0.1.4`
 
