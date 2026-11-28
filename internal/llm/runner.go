@@ -30,9 +30,10 @@ const (
 	TaskStatusFallbackNative = "fallback_to_native"
 	TaskStatusMaxTurns       = "max_turns"
 
-	defaultMaxTurns      = 20
-	defaultTaskTimeout   = 5 * time.Minute
-	defaultShellTimeout  = 60 * time.Second
+	defaultMaxTurns        = 20
+	defaultTaskTimeout     = 5 * time.Minute
+	defaultTaskMaxDuration = 30 * time.Minute
+	defaultShellTimeout    = 60 * time.Second
 	maxToolOutputBytes   = 64 * 1024
 	maxReadFileBytes     = 128 * 1024
 	maxGrepMatches       = 100
@@ -74,13 +75,16 @@ type TaskRecord struct {
 
 // RunRequest starts a new bounded external agentic task.
 type RunRequest struct {
-	Role            string        `json:"role"`
-	Task            string        `json:"task"`
-	LineageID       string        `json:"lineageId,omitempty"`
-	Provider        string        `json:"provider,omitempty"`
-	Model           string        `json:"model,omitempty"`
-	MaxTurns        int           `json:"maxTurns,omitempty"`
-	MaxTokens       int           `json:"maxTokens,omitempty"`
+	Role      string `json:"role"`
+	Task      string `json:"task"`
+	LineageID string `json:"lineageId,omitempty"`
+	Provider  string `json:"provider,omitempty"`
+	Model     string `json:"model,omitempty"`
+	MaxTurns  int    `json:"maxTurns,omitempty"`
+	MaxTokens int    `json:"maxTokens,omitempty"`
+	// Timeout, when > 0, enforces a hard wall-clock deadline on the task.
+	// When <= 0, the runner uses RunnerConfig.DefaultTimeout as an
+	// activity-refreshed idle timeout bounded by RunnerConfig.MaxTaskDuration.
 	Timeout         time.Duration `json:"timeout,omitempty"`
 	AllowedSurfaces []string      `json:"allowedSurfaces,omitempty"`
 }
@@ -127,7 +131,12 @@ type RunnerConfig struct {
 	LookupEnv       func(string) (string, bool)
 	ReviewHost      ReviewHost
 	DefaultMaxTurns int
-	DefaultTimeout  time.Duration
+	// DefaultTimeout is the activity-refreshed idle timeout (reset on live
+	// chunks, turns, and tools) applied when RunRequest.Timeout <= 0 (default 5m).
+	DefaultTimeout time.Duration
+	// MaxTaskDuration is the emergency hard wall-clock ceiling applied alongside
+	// the activity-refreshed idle timeout when RunRequest.Timeout <= 0 (default 30m).
+	MaxTaskDuration time.Duration
 }
 
 type inFlightTask struct {
@@ -146,6 +155,7 @@ type Runner struct {
 	reviewHost        ReviewHost
 	defaultMaxTurns   int
 	defaultTimeout    time.Duration
+	maxTaskDuration   time.Duration
 }
 
 // NewRunner constructs a Runner rooted at cfg.RepoRoot.
@@ -167,6 +177,13 @@ func NewRunner(cfg RunnerConfig) *Runner {
 	if timeout <= 0 {
 		timeout = defaultTaskTimeout
 	}
+	maxDur := cfg.MaxTaskDuration
+	if maxDur <= 0 {
+		maxDur = defaultTaskMaxDuration
+		if timeout > maxDur {
+			maxDur = timeout
+		}
+	}
 	return &Runner{
 		inFlight:          make(map[string]*inFlightTask),
 		repoRoot:          cfg.RepoRoot,
@@ -176,6 +193,7 @@ func NewRunner(cfg RunnerConfig) *Runner {
 		reviewHost:        cfg.ReviewHost,
 		defaultMaxTurns:   maxTurns,
 		defaultTimeout:    timeout,
+		maxTaskDuration:   maxDur,
 	}
 }
 
@@ -293,13 +311,6 @@ func (r *Runner) StartRun(ctx context.Context, req RunRequest) (TaskRecord, <-ch
 	if maxTurns <= 0 {
 		maxTurns = defaultMaxTurns
 	}
-	timeout := req.Timeout
-	if timeout <= 0 {
-		timeout = r.defaultTimeout
-	}
-	if timeout <= 0 {
-		timeout = defaultTaskTimeout
-	}
 
 	if err := r.saveTask(rec); err != nil {
 		return TaskRecord{}, nil, err
@@ -313,7 +324,7 @@ func (r *Runner) StartRun(ctx context.Context, req RunRequest) (TaskRecord, <-ch
 	r.inFlight[rec.TaskID] = handle
 	r.inFlightMu.Unlock()
 
-	r.launchTaskGoroutine(ctx, rec, handle, candidates, nativeFB, maxTurns, req.MaxTokens, timeout)
+	r.launchTaskGoroutine(ctx, rec, handle, candidates, nativeFB, maxTurns, req.MaxTokens, req.Timeout)
 	return rec, handle.done, nil
 }
 
@@ -347,10 +358,6 @@ func (r *Runner) StartContinue(ctx context.Context, req ContinueRequest) (TaskRe
 	if maxTurns <= 0 {
 		maxTurns = defaultMaxTurns
 	}
-	timeout := r.defaultTimeout
-	if timeout <= 0 {
-		timeout = defaultTaskTimeout
-	}
 
 	profiles, err := config.LoadProfiles(r.repoRoot)
 	if err != nil {
@@ -363,7 +370,7 @@ func (r *Runner) StartContinue(ctx context.Context, req ContinueRequest) (TaskRe
 		return TaskRecord{}, nil, err
 	}
 
-	r.launchTaskGoroutine(ctx, rec, handle, candidates, nativeFB, maxTurns, 0, timeout)
+	r.launchTaskGoroutine(ctx, rec, handle, candidates, nativeFB, maxTurns, 0, 0)
 	return rec, handle.done, nil
 }
 
@@ -464,6 +471,94 @@ func (r *Runner) Wait(ctx context.Context, taskID string, waitTimeout time.Durat
 	return r.Status(taskID)
 }
 
+// withActivityTimeout derives a context from parent that cancels if no activity
+// is signaled via touch within idleTimeout, or if total elapsed time exceeds maxDuration.
+// Callers invoke touch on live progress (chunks, turns, tools) to reset the idle timer,
+// and must invoke cancel to stop the watchdog goroutine and wait for it to exit.
+func withActivityTimeout(parent context.Context, idleTimeout, maxDuration time.Duration) (ctx context.Context, touch func(), cancel func()) {
+	if parent == nil {
+		parent = context.Background()
+	}
+	var cancelCause context.CancelCauseFunc
+	ctx, cancelCause = context.WithCancelCause(parent)
+	ping := make(chan struct{}, 1)
+	stop := make(chan struct{})
+	watchdogDone := make(chan struct{})
+
+	var stopOnce sync.Once
+	cancel = func() {
+		stopOnce.Do(func() {
+			close(stop)
+			cancelCause(nil)
+			<-watchdogDone
+		})
+	}
+	touch = func() {
+		select {
+		case ping <- struct{}{}:
+		default:
+		}
+	}
+
+	go func() {
+		defer close(watchdogDone)
+
+		var idleTimer *time.Timer
+		var idleCh <-chan time.Time
+		if idleTimeout > 0 {
+			idleTimer = time.NewTimer(idleTimeout)
+			idleCh = idleTimer.C
+			defer idleTimer.Stop()
+		}
+
+		var maxTimer *time.Timer
+		var maxCh <-chan time.Time
+		if maxDuration > 0 {
+			maxTimer = time.NewTimer(maxDuration)
+			maxCh = maxTimer.C
+			defer maxTimer.Stop()
+		}
+
+		for {
+			select {
+			case <-stop:
+				return
+			case <-parent.Done():
+				return
+			case <-ping:
+				if idleTimer != nil {
+					if !idleTimer.Stop() {
+						select {
+						case <-idleTimer.C:
+						default:
+						}
+					}
+					idleTimer.Reset(idleTimeout)
+				}
+			case <-idleCh:
+				cancelCause(fmt.Errorf("task idle timeout after %s without activity: %w", idleTimeout, context.DeadlineExceeded))
+				return
+			case <-maxCh:
+				cancelCause(fmt.Errorf("task max duration exceeded (%s): %w", maxDuration, context.DeadlineExceeded))
+				return
+			}
+		}
+	}()
+
+	return ctx, touch, cancel
+}
+
+func (r *Runner) persistTaskFailure(fallback TaskRecord, errMsg string) {
+	latest, loadErr := r.Status(fallback.TaskID)
+	if loadErr != nil {
+		latest = fallback
+	}
+	latest.Status = TaskStatusFailed
+	latest.Error = errMsg
+	latest.UpdatedAt = nowUTC()
+	_ = r.saveTask(latest)
+}
+
 func (r *Runner) launchTaskGoroutine(
 	ctx context.Context,
 	rec TaskRecord,
@@ -472,24 +567,42 @@ func (r *Runner) launchTaskGoroutine(
 	nativeFB *NativeFallback,
 	maxTurns int,
 	maxTokens int,
-	timeout time.Duration,
+	reqTimeout time.Duration,
 ) {
 	go func() {
 		runCtx := ctx
-		var cancel context.CancelFunc
-		if deadline, hasDeadline := ctx.Deadline(); !hasDeadline || time.Until(deadline) > timeout {
-			runCtx, cancel = context.WithTimeout(ctx, timeout)
-		}
-		if cancel != nil {
-			defer cancel()
+		var cancel func()
+		var touch func()
+		if reqTimeout > 0 {
+			if deadline, hasDeadline := ctx.Deadline(); !hasDeadline || time.Until(deadline) > reqTimeout {
+				var c context.CancelFunc
+				runCtx, c = context.WithTimeout(ctx, reqTimeout)
+				cancel = c
+			}
+		} else {
+			idleTimeout := r.defaultTimeout
+			if idleTimeout <= 0 {
+				idleTimeout = defaultTaskTimeout
+			}
+			maxDur := r.maxTaskDuration
+			if maxDur <= 0 {
+				maxDur = defaultTaskMaxDuration
+				if idleTimeout > maxDur {
+					maxDur = idleTimeout
+				}
+			}
+			runCtx, touch, cancel = withActivityTimeout(ctx, idleTimeout, maxDur)
+			runCtx = WithActivityCallback(runCtx, touch)
 		}
 
 		defer func() {
 			if panicVal := recover(); panicVal != nil {
-				rec.Status = TaskStatusFailed
-				rec.Error = fmt.Sprintf("internal panic: %v", panicVal)
-				rec.UpdatedAt = nowUTC()
-				_ = r.saveTask(rec)
+				r.persistTaskFailure(rec, fmt.Sprintf("internal panic: %v", panicVal))
+			}
+			// Cancel and wait for the watchdog goroutine to exit before
+			// clearing in-flight tracking and unblocking handle.done waiters.
+			if cancel != nil {
+				cancel()
 			}
 			r.inFlightMu.Lock()
 			if r.inFlight != nil && r.inFlight[rec.TaskID] == handle {
@@ -499,11 +612,8 @@ func (r *Runner) launchTaskGoroutine(
 			close(handle.done)
 		}()
 
-		if _, execErr := r.executeWithCandidates(runCtx, rec, candidates, nativeFB, maxTurns, maxTokens); execErr != nil {
-			rec.Status = TaskStatusFailed
-			rec.Error = execErr.Error()
-			rec.UpdatedAt = nowUTC()
-			_ = r.saveTask(rec)
+		if _, execErr := r.executeWithCandidates(runCtx, rec, candidates, nativeFB, maxTurns, maxTokens, touch); execErr != nil {
+			r.persistTaskFailure(rec, execErr.Error())
 		}
 	}()
 }
@@ -532,6 +642,7 @@ func (r *Runner) executeWithCandidates(
 	nativeFB *NativeFallback,
 	maxTurns int,
 	maxTokens int,
+	touch func(),
 ) (TaskRecord, error) {
 	tools := r.toolsForRole(rec.Role, rec.LineageID)
 	baseMsgsLen := len(rec.Messages)
@@ -574,6 +685,9 @@ func (r *Runner) executeWithCandidates(
 				}
 				break
 			}
+			if touch != nil {
+				touch()
+			}
 
 			attemptUsage.PromptTokens += resp.Usage.PromptTokens
 			attemptUsage.CompletionTokens += resp.Usage.CompletionTokens
@@ -593,6 +707,9 @@ func (r *Runner) executeWithCandidates(
 
 			for _, tc := range asstMsg.ToolCalls {
 				toolOut, submitted := r.executeToolCall(rec.Role, rec.AllowedSurfaces, rec.LineageID, tc)
+				if touch != nil {
+					touch()
+				}
 				if submitted {
 					attemptSubmitted = true
 				}
