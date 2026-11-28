@@ -23,7 +23,7 @@ import (
 const (
 	defaultHeaderTimeout     = 90 * time.Second
 	defaultIdleTimeout       = 60 * time.Second
-	defaultMaxRequestTimeout = 165 * time.Second
+	defaultMaxRequestTimeout = 30 * time.Minute
 	defaultProbeTimeout      = 5 * time.Second
 	maxResponseBytes         = 8 << 20 // 8 MiB
 	maxErrorBodyBytes        = 512
@@ -31,6 +31,29 @@ const (
 
 // ErrMissingAPIKey indicates an external provider requires an API key env var that is not set.
 var ErrMissingAPIKey = errors.New("missing provider API key")
+
+type activityCallbackKey struct{}
+
+// WithActivityCallback attaches an activity callback to ctx that is invoked
+// whenever live response headers or body chunks arrive.
+func WithActivityCallback(ctx context.Context, fn func()) context.Context {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if fn == nil {
+		return ctx
+	}
+	return context.WithValue(ctx, activityCallbackKey{}, fn)
+}
+
+func notifyActivity(ctx context.Context) {
+	if ctx == nil {
+		return
+	}
+	if fn, ok := ctx.Value(activityCallbackKey{}).(func()); ok && fn != nil {
+		fn()
+	}
+}
 
 // FunctionDefinition describes a callable function tool in OpenAI format.
 type FunctionDefinition struct {
@@ -306,6 +329,9 @@ func (c *Client) ChatCompletions(ctx context.Context, ep config.ResolvedEndpoint
 	resp, retryFallback, err := c.doChatCompletion(reqCtx, ep, endpointURL, payload, true)
 	if retryFallback {
 		if ctxErr := reqCtx.Err(); ctxErr != nil {
+			if cause := context.Cause(reqCtx); cause != nil && errors.Is(ctxErr, context.Canceled) {
+				ctxErr = cause
+			}
 			return ChatResponse{}, fmt.Errorf("request %s failed: %s", RedactURL(endpointURL), redactError(ctxErr, ep.APIKey))
 		}
 		resp, _, err = c.doChatCompletion(reqCtx, ep, endpointURL, payload, false)
@@ -348,9 +374,14 @@ func (c *Client) doChatCompletion(
 
 	resp, err := c.effectiveHTTPClient().Do(httpReq)
 	if err != nil {
+		if cause := context.Cause(attemptCtx); cause != nil && errors.Is(err, context.Canceled) {
+			err = cause
+		}
 		return ChatResponse{}, false, fmt.Errorf("request %s failed: %s", RedactURL(endpointURL), redactError(err, ep.APIKey))
 	}
 	defer resp.Body.Close()
+
+	notifyActivity(attemptCtx)
 
 	respBytes, err := readResponseWithIdleTimeout(attemptCtx, attemptCancel, resp.Body, maxResponseBytes, c.effectiveIdleTimeout())
 	if err != nil {
@@ -438,6 +469,7 @@ func readResponseWithIdleTimeout(
 		n, err := reader.Read(buf)
 		if n > 0 {
 			out = append(out, buf[:n]...)
+			notifyActivity(ctx)
 			if idleTimeout > 0 {
 				select {
 				case activityCh <- struct{}{}:
@@ -453,6 +485,9 @@ func readResponseWithIdleTimeout(
 				return nil, fmt.Errorf("stream idle timeout after %s without data", idleTimeout)
 			}
 			if ctxErr := ctx.Err(); ctxErr != nil {
+				if cause := context.Cause(ctx); cause != nil && errors.Is(ctxErr, context.Canceled) {
+					return nil, cause
+				}
 				return nil, ctxErr
 			}
 			return nil, err

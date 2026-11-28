@@ -1483,7 +1483,7 @@ func TestChatCompletionsIdleTimeoutAllowsActiveStreamAndAbortsStalledStream(t *t
 		if tr.ResponseHeaderTimeout != 90*time.Second {
 			t.Fatalf("ResponseHeaderTimeout = %s, want 90s", tr.ResponseHeaderTimeout)
 		}
-		if c.headerTimeout != 90*time.Second || c.idleTimeout != 60*time.Second || c.maxRequestTimeout != 165*time.Second {
+		if c.headerTimeout != 90*time.Second || c.idleTimeout != 60*time.Second || c.maxRequestTimeout != 30*time.Minute {
 			t.Fatalf("unexpected default timeouts: header=%s idle=%s max=%s", c.headerTimeout, c.idleTimeout, c.maxRequestTimeout)
 		}
 
@@ -2614,6 +2614,390 @@ func TestRunnerStartContinueConcurrentRace(t *testing.T) {
 	finalSt, err := runner.Status(initRec.TaskID)
 	if err != nil || finalSt.Status != TaskStatusCompleted || finalSt.FinalResponse != "race winner ok" {
 		t.Fatalf("final Status after <-done = (%+v, %v), want completed / race winner ok", finalSt, err)
+	}
+}
+
+type roundTripperFunc func(*http.Request) (*http.Response, error)
+
+func (f roundTripperFunc) RoundTrip(req *http.Request) (*http.Response, error) {
+	return f(req)
+}
+
+func TestRunnerActivityWatchdogRefreshesOnStreamingChunksAndTurns(t *testing.T) {
+	repo := initTestGitRepo(t)
+	profiles := config.DefaultProfilesConfig()
+	profiles.ActiveProfile = "deepseek-hybrid"
+
+	var turn atomic.Int32
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		n := turn.Add(1)
+		w.Header().Set("Content-Type", "text/event-stream")
+		flusher, _ := w.(http.Flusher)
+
+		var chunks []string
+		if n == 1 {
+			chunks = []string{
+				`data: {"id":"act-1","model":"deepseek-v4-pro","choices":[{"index":0,"delta":{"role":"assistant","reasoning_content":"step 1"}}]}`,
+				`data: {"choices":[{"index":0,"delta":{"tool_calls":[{"index":0,"id":"call_1","type":"function","function":{"name":"read_file","arguments":"{\"path\":"}}]}}]}`,
+				`data: {"choices":[{"index":0,"delta":{"tool_calls":[{"index":0,"function":{"arguments":"\"src/app.go\"}"}}]}}]}`,
+				`data: {"choices":[{"index":0,"delta":{},"finish_reason":"tool_calls"}],"usage":{"prompt_tokens":10,"completion_tokens":5,"total_tokens":15}}`,
+				`data: [DONE]`,
+			}
+		} else {
+			chunks = []string{
+				`data: {"id":"act-2","model":"deepseek-v4-pro","choices":[{"index":0,"delta":{"role":"assistant","reasoning_content":"step 2"}}]}`,
+				`data: {"choices":[{"index":0,"delta":{"content":"All "}}]}`,
+				`data: {"choices":[{"index":0,"delta":{"content":"active "}}]}`,
+				`data: {"choices":[{"index":0,"delta":{"content":"turns completed."},"finish_reason":"stop"}],"usage":{"prompt_tokens":20,"completion_tokens":8,"total_tokens":28}}`,
+				`data: [DONE]`,
+			}
+		}
+
+		for _, ch := range chunks {
+			_, _ = io.WriteString(w, ch+"\n\n")
+			if flusher != nil {
+				flusher.Flush()
+			}
+			select {
+			case <-r.Context().Done():
+				return
+			case <-time.After(40 * time.Millisecond):
+			}
+		}
+	}))
+	defer srv.Close()
+
+	ds := profiles.Providers["deepseek"]
+	ds.BaseURL = srv.URL + "/v1"
+	profiles.Providers["deepseek"] = ds
+	if err := config.SaveProfiles(repo, profiles); err != nil {
+		t.Fatalf("SaveProfiles: %v", err)
+	}
+
+	runner := NewRunner(RunnerConfig{
+		RepoRoot:        repo,
+		Client:          NewClient(srv.Client()),
+		DefaultTimeout:  120 * time.Millisecond,
+		MaxTaskDuration: 3 * time.Second,
+		LookupEnv: func(k string) (string, bool) {
+			if k == "DEEPSEEK_API_KEY" {
+				return "ds-key", true
+			}
+			return "", false
+		},
+	})
+
+	start := time.Now()
+	rec, err := runner.Run(context.Background(), RunRequest{
+		Role: "verify",
+		Task: "Inspect src/app.go across active streaming turns",
+	})
+	elapsed := time.Since(start)
+	if err != nil {
+		t.Fatalf("Runner.Run failed: %v", err)
+	}
+	if rec.Status != TaskStatusCompleted {
+		t.Fatalf("status = %q, want completed (err=%s, elapsed=%s)", rec.Status, rec.Error, elapsed)
+	}
+	if rec.Turns != 2 {
+		t.Fatalf("Turns = %d, want 2", rec.Turns)
+	}
+	if rec.FinalResponse != "All active turns completed." {
+		t.Fatalf("FinalResponse = %q, want %q", rec.FinalResponse, "All active turns completed.")
+	}
+	if elapsed < 240*time.Millisecond {
+		t.Fatalf("expected total active stream duration > 2x DefaultTimeout (240ms), got %s", elapsed)
+	}
+}
+
+func TestRunnerActivityWatchdogAbortsStalledTaskAtIdleTimeout(t *testing.T) {
+	repo := initTestGitRepo(t)
+	profiles := config.DefaultProfilesConfig()
+	profiles.ActiveProfile = "deepseek-hybrid"
+
+	srvStop := make(chan struct{})
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_, _ = io.Copy(io.Discard, r.Body)
+		// Stall immediately without sending headers or chunks.
+		select {
+		case <-r.Context().Done():
+		case <-srvStop:
+		}
+	}))
+	defer srv.Close()
+	defer close(srvStop)
+
+	ds := profiles.Providers["deepseek"]
+	ds.BaseURL = srv.URL + "/v1"
+	profiles.Providers["deepseek"] = ds
+	if err := config.SaveProfiles(repo, profiles); err != nil {
+		t.Fatalf("SaveProfiles: %v", err)
+	}
+
+	runner := NewRunner(RunnerConfig{
+		RepoRoot:        repo,
+		Client:          NewClient(srv.Client()),
+		DefaultTimeout:  100 * time.Millisecond,
+		MaxTaskDuration: 3 * time.Second,
+		LookupEnv: func(k string) (string, bool) {
+			if k == "DEEPSEEK_API_KEY" {
+				return "ds-key", true
+			}
+			return "", false
+		},
+	})
+
+	start := time.Now()
+	rec, err := runner.Run(context.Background(), RunRequest{
+		Role: "verify",
+		Task: "Stall with zero chunks",
+	})
+	elapsed := time.Since(start)
+	if err != nil {
+		t.Fatalf("Runner.Run unexpected error: %v", err)
+	}
+	if rec.Status != TaskStatusFailed {
+		t.Fatalf("status = %q, want failed", rec.Status)
+	}
+	errLower := strings.ToLower(rec.Error)
+	if !strings.Contains(errLower, "idle timeout") && !strings.Contains(errLower, "deadline exceeded") {
+		t.Fatalf("expected idle timeout / deadline error, got %q", rec.Error)
+	}
+	if elapsed > 1*time.Second {
+		t.Fatalf("stalled task took too long: %s (want ~100ms, << 3s MaxTaskDuration)", elapsed)
+	}
+}
+
+func TestRunnerActivityWatchdogEmergencyMaxDurationCapsInfiniteStream(t *testing.T) {
+	repo := initTestGitRepo(t)
+	profiles := config.DefaultProfilesConfig()
+	profiles.ActiveProfile = "deepseek-hybrid"
+
+	srvStop := make(chan struct{})
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_, _ = io.Copy(io.Discard, r.Body)
+		w.Header().Set("Content-Type", "text/event-stream")
+		flusher, _ := w.(http.Flusher)
+		for {
+			_, err := io.WriteString(w, `data: {"id":"inf","model":"deepseek-v4-pro","choices":[{"index":0,"delta":{"content":"x"}}]}`+"\n\n")
+			if err != nil {
+				return
+			}
+			if flusher != nil {
+				flusher.Flush()
+			}
+			select {
+			case <-r.Context().Done():
+				return
+			case <-srvStop:
+				return
+			case <-time.After(30 * time.Millisecond):
+			}
+		}
+	}))
+	defer srv.Close()
+	defer close(srvStop)
+
+	ds := profiles.Providers["deepseek"]
+	ds.BaseURL = srv.URL + "/v1"
+	profiles.Providers["deepseek"] = ds
+	if err := config.SaveProfiles(repo, profiles); err != nil {
+		t.Fatalf("SaveProfiles: %v", err)
+	}
+
+	runner := NewRunner(RunnerConfig{
+		RepoRoot:        repo,
+		Client:          NewClient(srv.Client()),
+		DefaultTimeout:  200 * time.Millisecond,
+		MaxTaskDuration: 180 * time.Millisecond,
+		LookupEnv: func(k string) (string, bool) {
+			if k == "DEEPSEEK_API_KEY" {
+				return "ds-key", true
+			}
+			return "", false
+		},
+	})
+
+	start := time.Now()
+	rec, err := runner.Run(context.Background(), RunRequest{
+		Role: "verify",
+		Task: "Infinite active stream",
+	})
+	elapsed := time.Since(start)
+	if err != nil {
+		t.Fatalf("Runner.Run unexpected error: %v", err)
+	}
+	if rec.Status != TaskStatusFailed {
+		t.Fatalf("status = %q, want failed", rec.Status)
+	}
+	errLower := strings.ToLower(rec.Error)
+	if !strings.Contains(errLower, "max duration") && !strings.Contains(errLower, "deadline exceeded") {
+		t.Fatalf("expected max duration / deadline error, got %q", rec.Error)
+	}
+	if elapsed > 1*time.Second {
+		t.Fatalf("infinite stream was not capped promptly: %s", elapsed)
+	}
+}
+
+func TestRunnerLatePanicPreservesPersistedTurnProgress(t *testing.T) {
+	repo := initTestGitRepo(t)
+	profiles := config.DefaultProfilesConfig()
+	profiles.ActiveProfile = "deepseek-hybrid"
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		_ = json.NewEncoder(w).Encode(map[string]any{
+			"id":    "t1",
+			"model": "deepseek-v4-pro",
+			"choices": []map[string]any{{
+				"index": 0,
+				"message": map[string]any{
+					"role":              "assistant",
+					"content":           "",
+					"reasoning_content": "reading app.go",
+					"tool_calls": []map[string]any{{
+						"id":   "call_1",
+						"type": "function",
+						"function": map[string]any{
+							"name":      "read_file",
+							"arguments": `{"path":"src/app.go"}`,
+						},
+					}},
+				},
+				"finish_reason": "tool_calls",
+			}},
+			"usage": map[string]any{"prompt_tokens": 11, "completion_tokens": 7, "total_tokens": 18},
+		})
+	}))
+	defer srv.Close()
+
+	ds := profiles.Providers["deepseek"]
+	ds.BaseURL = srv.URL + "/v1"
+	profiles.Providers["deepseek"] = ds
+	if err := config.SaveProfiles(repo, profiles); err != nil {
+		t.Fatalf("SaveProfiles: %v", err)
+	}
+
+	var calls atomic.Int32
+	baseRT := srv.Client().Transport
+	if baseRT == nil {
+		baseRT = http.DefaultTransport
+	}
+	panicClient := NewClient(&http.Client{
+		Transport: roundTripperFunc(func(req *http.Request) (*http.Response, error) {
+			if calls.Add(1) >= 2 {
+				panic("boom on turn 2")
+			}
+			return baseRT.RoundTrip(req)
+		}),
+	})
+
+	runner := NewRunner(RunnerConfig{
+		RepoRoot: repo,
+		Client:   panicClient,
+		LookupEnv: func(k string) (string, bool) {
+			if k == "DEEPSEEK_API_KEY" {
+				return "ds-key", true
+			}
+			return "", false
+		},
+	})
+
+	rec, err := runner.Run(context.Background(), RunRequest{
+		Role: "verify",
+		Task: "Inspect src/app.go then panic on turn 2",
+	})
+	if err != nil {
+		t.Fatalf("Runner.Run unexpected error: %v", err)
+	}
+	if rec.Status != TaskStatusFailed {
+		t.Fatalf("status = %q, want failed", rec.Status)
+	}
+	if !strings.Contains(rec.Error, "internal panic: boom on turn 2") {
+		t.Fatalf("Error = %q, want internal panic message", rec.Error)
+	}
+	if rec.Turns < 1 {
+		t.Fatalf("Turns = %d, want >= 1 (turn 1 progress must be preserved)", rec.Turns)
+	}
+	if rec.Provider != "deepseek" || rec.Model != "deepseek-v4-pro" {
+		t.Fatalf("Provider/Model = (%q, %q), want (deepseek, deepseek-v4-pro)", rec.Provider, rec.Model)
+	}
+	if rec.Usage.TotalTokens != 18 {
+		t.Fatalf("Usage.TotalTokens = %d, want 18 from turn 1", rec.Usage.TotalTokens)
+	}
+	if len(rec.Messages) < 4 {
+		t.Fatalf("Messages len = %d, want >= 4 (system, user, assistant tool_call, tool output)", len(rec.Messages))
+	}
+}
+
+func TestRunnerExplicitRunRequestTimeoutPreservesHardWallClockCutoff(t *testing.T) {
+	repo := initTestGitRepo(t)
+	profiles := config.DefaultProfilesConfig()
+	profiles.ActiveProfile = "deepseek-hybrid"
+
+	srvStop := make(chan struct{})
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_, _ = io.Copy(io.Discard, r.Body)
+		w.Header().Set("Content-Type", "text/event-stream")
+		flusher, _ := w.(http.Flusher)
+		for {
+			_, err := io.WriteString(w, `data: {"id":"hard","model":"deepseek-v4-pro","choices":[{"index":0,"delta":{"content":"x"}}]}`+"\n\n")
+			if err != nil {
+				return
+			}
+			if flusher != nil {
+				flusher.Flush()
+			}
+			select {
+			case <-r.Context().Done():
+				return
+			case <-srvStop:
+				return
+			case <-time.After(25 * time.Millisecond):
+			}
+		}
+	}))
+	defer srv.Close()
+	defer close(srvStop)
+
+	ds := profiles.Providers["deepseek"]
+	ds.BaseURL = srv.URL + "/v1"
+	profiles.Providers["deepseek"] = ds
+	if err := config.SaveProfiles(repo, profiles); err != nil {
+		t.Fatalf("SaveProfiles: %v", err)
+	}
+
+	runner := NewRunner(RunnerConfig{
+		RepoRoot:        repo,
+		Client:          NewClient(srv.Client()),
+		DefaultTimeout:  3 * time.Second,
+		MaxTaskDuration: 5 * time.Second,
+		LookupEnv: func(k string) (string, bool) {
+			if k == "DEEPSEEK_API_KEY" {
+				return "ds-key", true
+			}
+			return "", false
+		},
+	})
+
+	start := time.Now()
+	rec, err := runner.Run(context.Background(), RunRequest{
+		Role:    "verify",
+		Task:    "Explicit hard timeout",
+		Timeout: 120 * time.Millisecond,
+	})
+	elapsed := time.Since(start)
+	if err != nil {
+		t.Fatalf("Runner.Run unexpected error: %v", err)
+	}
+	if rec.Status != TaskStatusFailed {
+		t.Fatalf("status = %q, want failed", rec.Status)
+	}
+	if !strings.Contains(strings.ToLower(rec.Error), "deadline exceeded") {
+		t.Fatalf("expected deadline exceeded error, got %q", rec.Error)
+	}
+	if elapsed > 1*time.Second {
+		t.Fatalf("explicit RunRequest.Timeout took too long: %s", elapsed)
 	}
 }
 
