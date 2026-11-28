@@ -221,6 +221,7 @@ func TestRulesContractAndBudget(t *testing.T) {
 		"odd_external_status",
 		"taskId",
 		"runningLenses",
+		"executedLenses[].fallbackToNative: true",
 		"fallbackToNative",
 		"fallback_to_native",
 		"3m0s",
@@ -228,6 +229,9 @@ func TestRulesContractAndBudget(t *testing.T) {
 		if !strings.Contains(rddRule, needle) {
 			t.Errorf("odd-05-rdd.md missing %q", needle)
 		}
+	}
+	if strings.Contains(rddRule, "completes with `fallbackToNative: true` / `nativeLensesPending`") {
+		t.Errorf("odd-05-rdd.md must not imply fallbackToNative is top-level")
 	}
 	lowerRddRule := strings.ToLower(rddRule)
 	for _, phrase := range []string{"parallel", "risk tier", "lenses", "explain", "single parallel", "one by one", `status: "running"`, "attach", "duplicate"} {
@@ -265,6 +269,7 @@ func TestRulesContractAndBudget(t *testing.T) {
 		"120",
 		"taskId",
 		"runningLenses",
+		"executedLenses[].fallbackToNative: true",
 		"fallbackToNative",
 		"fallback_to_native",
 		"3m0s",
@@ -272,6 +277,9 @@ func TestRulesContractAndBudget(t *testing.T) {
 		if !strings.Contains(orch, needle) {
 			t.Errorf("odd-02-orchestrator.md missing %q", needle)
 		}
+	}
+	if strings.Contains(orch, "returns `fallbackToNative: true` / `nativeLensesPending`") {
+		t.Errorf("odd-02-orchestrator.md must not imply fallbackToNative is top-level")
 	}
 	lowerOrch := strings.ToLower(orch)
 	for _, phrase := range []string{"single parallel", `status: "running"`, "attach"} {
@@ -345,6 +353,7 @@ func TestAgentsContractAndToolAllowlist(t *testing.T) {
 		"120",
 		"taskId",
 		"runningLenses",
+		"executedLenses[].fallbackToNative: true",
 		"fallbackToNative",
 		"fallback_to_native",
 		"odd_review_status",
@@ -353,6 +362,9 @@ func TestAgentsContractAndToolAllowlist(t *testing.T) {
 		if !strings.Contains(orchAgent, needle) {
 			t.Errorf("odd-orchestrator.md missing %q", needle)
 		}
+	}
+	if strings.Contains(orchAgent, "completes with `fallbackToNative: true` / `nativeLensesPending`") {
+		t.Errorf("odd-orchestrator.md must not imply fallbackToNative is top-level")
 	}
 	lowerOrchAgent := strings.ToLower(orchAgent)
 	for _, phrase := range []string{"single parallel", `status: "running"`, "attach"} {
@@ -527,6 +539,7 @@ func TestReviewAgentsAndSkillSchemaAlignment(t *testing.T) {
 		"120",
 		"taskId",
 		"runningLenses",
+		"executedLenses[].fallbackToNative: true",
 		"fallbackToNative",
 		"fallback_to_native",
 		"3m0s",
@@ -534,6 +547,9 @@ func TestReviewAgentsAndSkillSchemaAlignment(t *testing.T) {
 		if !strings.Contains(rddSkill, needle) {
 			t.Errorf("skills/odd-rdd/SKILL.md missing %q", needle)
 		}
+	}
+	if strings.Contains(rddSkill, "completes with `fallbackToNative: true` / `nativeLensesPending`") {
+		t.Errorf("skills/odd-rdd/SKILL.md must not imply fallbackToNative is top-level")
 	}
 	lowerRddSkill := strings.ToLower(rddSkill)
 	for _, phrase := range []string{"parallel", "risk tier", "lenses", "explain", "single parallel", "one by one", `status: "running"`, "attach", "duplicate"} {

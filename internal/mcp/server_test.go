@@ -6,6 +6,7 @@ import (
 	"context"
 	"encoding/json"
 	"io"
+	"math"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -3320,6 +3321,155 @@ func TestMCPReviewRunLensesAllSyncStartRunFailureWithZeroWaitAndEOFTeardown(t *t
 		case <-handlerExited:
 		case <-time.After(2 * time.Second):
 			t.Fatal("timed out waiting for background HTTP handler to observe client disconnect")
+		}
+	})
+}
+
+func TestMCPResolveWaitTimeoutClampsExtremeValues(t *testing.T) {
+	t.Run("resolveWaitTimeout clamps before multiplying to prevent int64 overflow", func(t *testing.T) {
+		defaultDur := 100 * time.Second
+		intPtr := func(v int) *int { return &v }
+
+		// PRESERVE existing cases
+		if got, err := resolveWaitTimeout(nil, defaultDur); err != nil || got != defaultDur {
+			t.Fatalf("resolveWaitTimeout(nil) = (%v, %v), want (%v, nil)", got, err, defaultDur)
+		}
+		if _, err := resolveWaitTimeout(intPtr(-1), defaultDur); err == nil {
+			t.Fatal("resolveWaitTimeout(-1) expected error, got nil")
+		}
+		if got, err := resolveWaitTimeout(intPtr(0), defaultDur); err != nil || got != 0 {
+			t.Fatalf("resolveWaitTimeout(0) = (%v, %v), want (0, nil)", got, err)
+		}
+		if got, err := resolveWaitTimeout(intPtr(42), defaultDur); err != nil || got != 42*time.Second {
+			t.Fatalf("resolveWaitTimeout(42) = (%v, %v), want (42s, nil)", got, err)
+		}
+		if got, err := resolveWaitTimeout(intPtr(120), defaultDur); err != nil || got != maxMCPWaitTimeout {
+			t.Fatalf("resolveWaitTimeout(120) = (%v, %v), want (%v, nil)", got, err, maxMCPWaitTimeout)
+		}
+
+		// Boundary & extreme overflow cases
+		for _, tc := range []struct {
+			name string
+			secs int
+		}{
+			{"above_max_121", 121},
+			{"shift_54", 1 << 54},
+			{"max_int64", math.MaxInt64},
+		} {
+			got, err := resolveWaitTimeout(intPtr(tc.secs), defaultDur)
+			if err != nil {
+				t.Fatalf("%s: unexpected error: %v", tc.name, err)
+			}
+			if got != maxMCPWaitTimeout {
+				t.Fatalf("%s: resolveWaitTimeout(%d) = %v, want %v (overflowed negative=%v)", tc.name, tc.secs, got, maxMCPWaitTimeout, got < 0)
+			}
+		}
+	})
+
+	t.Run("odd_external_status waits cleanly when given math.MaxInt64 or 1<<54 waitSeconds", func(t *testing.T) {
+		for _, tc := range []struct {
+			name        string
+			waitSeconds int
+		}{
+			{"shift_54", 1 << 54},
+			{"max_int64", math.MaxInt64},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				gate := make(chan struct{})
+				srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+					select {
+					case <-gate:
+					case <-r.Context().Done():
+						return
+					}
+					w.Header().Set("Content-Type", "application/json")
+					_ = json.NewEncoder(w).Encode(map[string]any{
+						"id": "ov-1", "model": "deepseek-v4-pro",
+						"choices": []map[string]any{{
+							"index":         0,
+							"message":       map[string]any{"role": "assistant", "content": "clamped ok", "reasoning_content": "ok"},
+							"finish_reason": "stop",
+						}},
+					})
+				}))
+				defer srv.Close()
+
+				repo := initMCPRepo(t)
+				profiles := config.DefaultProfilesConfig()
+				profiles.ActiveProfile = "deepseek-hybrid"
+				ds := profiles.Providers["deepseek"]
+				ds.BaseURL = srv.URL + "/v1"
+				profiles.Providers["deepseek"] = ds
+				if err := config.SaveProfiles(repo, profiles); err != nil {
+					t.Fatalf("SaveProfiles: %v", err)
+				}
+
+				server := NewServer(ServerConfig{
+					Workspace: repo,
+					LookupEnv: func(k string) (string, bool) {
+						if k == "DEEPSEEK_API_KEY" {
+							return "ds-secret", true
+						}
+						return "", false
+					},
+				})
+				server.SetWaitTimeout(15 * time.Millisecond)
+
+				inR, inW := io.Pipe()
+				outR, outW := io.Pipe()
+				ctx, cancel := context.WithCancel(context.Background())
+				defer cancel()
+				serveDone := make(chan error, 1)
+				go func() {
+					serveDone <- server.Serve(ctx, inR, outW)
+					_ = outW.Close()
+				}()
+
+				cli := &rpcClient{t: t, pw: inW, reader: bufio.NewReader(outR)}
+				_ = cli.call("initialize", map[string]any{"protocolVersion": "2024-11-05"})
+				cli.notify("notifications/initialized", map[string]any{})
+
+				runOut, isErr := cli.callTool("odd_external_run", map[string]any{
+					"role": "verify",
+					"task": "Verify main.go",
+				})
+				if isErr {
+					t.Fatalf("odd_external_run failed: %s", runOut)
+				}
+				var runObj struct {
+					TaskID string `json:"taskId"`
+					Status string `json:"status"`
+				}
+				if err := json.Unmarshal([]byte(runOut), &runObj); err != nil {
+					t.Fatalf("unmarshal runOut: %v", err)
+				}
+				if runObj.Status != "running" {
+					t.Fatalf("expected running after 15ms waitTimeout, got %s", runOut)
+				}
+
+				// Release the HTTP gate shortly after calling odd_external_status; if waitSeconds overflowed to
+				// a negative duration, odd_external_status would skip waiting and immediately return "running".
+				go func() {
+					time.Sleep(30 * time.Millisecond)
+					close(gate)
+				}()
+
+				stOut, stErr := cli.callTool("odd_external_status", map[string]any{
+					"taskId":      runObj.TaskID,
+					"waitSeconds": tc.waitSeconds,
+				})
+				if stErr {
+					t.Fatalf("odd_external_status(%d) failed: %s", tc.waitSeconds, stOut)
+				}
+				if !strings.Contains(stOut, `"status": "completed"`) || !strings.Contains(stOut, "clamped ok") {
+					t.Fatalf("odd_external_status(%d) did not clamp cleanly and wait for completion: %s", tc.waitSeconds, stOut)
+				}
+
+				_ = inW.Close()
+				if err := <-serveDone; err != nil {
+					t.Fatalf("Serve error: %v", err)
+				}
+			})
 		}
 	})
 }
