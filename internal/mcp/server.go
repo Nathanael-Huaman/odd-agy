@@ -1114,11 +1114,12 @@ func resolveWaitTimeout(waitSeconds *int, defaultDuration time.Duration) (time.D
 	if *waitSeconds < 0 {
 		return 0, errors.New("waitSeconds must be >= 0")
 	}
-	d := time.Duration(*waitSeconds) * time.Second
-	if d > maxMCPWaitTimeout {
-		d = maxMCPWaitTimeout
+	maxSeconds := int(maxMCPWaitTimeout / time.Second)
+	secs := *waitSeconds
+	if secs > maxSeconds {
+		secs = maxSeconds
 	}
-	return d, nil
+	return time.Duration(secs) * time.Second, nil
 }
 
 func parseRequestedLenses(rawLenses []string) ([]string, error) {
