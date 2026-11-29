@@ -123,7 +123,7 @@ func TestSessionStart_SummaryInjection(t *testing.T) {
 	if strings.Contains(msg, "\n") {
 		t.Errorf("SessionStart summary %q must be single-line", msg)
 	}
-	for _, want := range []string{"full-delegation", "true", "deepseek-hybrid", "odd/tasks/feat.md", "2", "engramResume:", "mem_current_project", "project_transition_conflict", "mem_context", "mem_search", "mem_get_observation"} {
+	for _, want := range []string{"full-delegation", "true", "deepseek-hybrid", "odd/tasks/feat.md", "2", "engramResume:", "mem_current_project", "no-project", "project_transition_conflict", "mem_context", "mem_search", "mem_get_observation"} {
 		if !strings.Contains(msg, want) {
 			t.Errorf("SessionStart summary %q missing %q", msg, want)
 		}
@@ -160,7 +160,7 @@ func TestSessionStart_SummaryInjection(t *testing.T) {
 	if strings.Contains(engramMsg, "\n") {
 		t.Errorf("SessionStart with configured engram %q must be single-line", engramMsg)
 	}
-	for _, want := range []string{"engramResume:", "mem_current_project", "project_transition_conflict", "mem_context", "mem_search", "mem_get_observation", "odd/tasks/*.md"} {
+	for _, want := range []string{"engramResume:", "mem_current_project", "no-project", "project_transition_conflict", "mem_context", "mem_search", "mem_get_observation", "odd/tasks/*.md"} {
 		if !strings.Contains(engramMsg, want) {
 			t.Errorf("SessionStart with configured engram %q missing %q", engramMsg, want)
 		}

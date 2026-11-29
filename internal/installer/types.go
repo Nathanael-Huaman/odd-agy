@@ -49,13 +49,14 @@ type InitResult struct {
 	PreservedConfig        bool
 	AddedEngramMCP         bool
 	ManifestPath           string
-	GlobalMCPAllowed       bool
-	GlobalAppMCPAllowed    bool
-	GlobalMCPRegistered    bool
-	GlobalSettingsPath     string
-	GlobalAppConfigPath    string
-	GlobalMCPConfigPath    string
-	EngramPluginCollisions []EngramMCPPlugin
+	GlobalMCPAllowed          bool
+	GlobalAppMCPAllowed       bool
+	GlobalMCPRegistered       bool
+	GlobalEngramMCPRegistered bool
+	GlobalSettingsPath        string
+	GlobalAppConfigPath       string
+	GlobalMCPConfigPath       string
+	EngramPluginCollisions    []EngramMCPPlugin
 }
 
 // SyncOptions configures managed asset synchronization under <workspace>/.agents/.

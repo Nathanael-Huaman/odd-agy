@@ -230,6 +230,7 @@ func Init(workspaceRoot string, opts InitOptions) (InitResult, error) {
 		out.GlobalMCPAllowed = permRes.Enabled
 		out.GlobalAppMCPAllowed = permRes.AppEnabled
 		out.GlobalMCPRegistered = regRes.Registered
+		out.GlobalEngramMCPRegistered = regRes.EngramRegistered
 		out.GlobalSettingsPath = permRes.SettingsPath
 		out.GlobalAppConfigPath = permRes.AppConfigPath
 		out.GlobalMCPConfigPath = regRes.ConfigPath

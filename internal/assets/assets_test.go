@@ -234,10 +234,13 @@ func TestRulesContractAndBudget(t *testing.T) {
 	if idxResumeCurrent < 0 || idxResumeContext <= idxResumeCurrent || idxResumeSearch <= idxResumeContext || idxResumeObs <= idxResumeSearch {
 		t.Errorf("odd-03-tracking.md Resume Protocol must order mem_current_project -> mem_context -> mem_search -> mem_get_observation, got %q", resumeSection)
 	}
-	for _, needle := range []string{"workspace", "ambiguous", "project_transition_conflict", "project", "engram init <project>"} {
+	for _, needle := range []string{"workspace", "unique", "ambiguous", "project_transition_conflict", "no-project", "mem_list_projects", "ask_question", "project", "engram init <project>"} {
 		if !strings.Contains(strings.ToLower(resumeSection), strings.ToLower(needle)) {
 			t.Errorf("odd-03-tracking.md Resume Protocol missing %q: %q", needle, resumeSection)
 		}
+	}
+	if count := strings.Count(resumeSection, "mem_context"); count != 1 {
+		t.Errorf("odd-03-tracking.md Resume Protocol should reference mem_context once cleanly without repetition, got %d in %q", count, resumeSection)
 	}
 	idxTrackFeature := strings.Index(tracking, "chain_strategy=feature-branch-chain")
 	idxTrackMain := strings.Index(tracking, "chain_strategy=stacked-to-main")

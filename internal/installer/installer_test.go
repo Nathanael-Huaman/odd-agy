@@ -7,6 +7,7 @@ import (
 	"errors"
 	"os"
 	"path/filepath"
+	"runtime"
 	"slices"
 	"strings"
 	"testing"
@@ -3592,6 +3593,211 @@ func TestGlobalEngramMCPPluginCollisionDoctorAndRegistration(t *testing.T) {
 	if activeCheck.Status != CheckWarn || !strings.Contains(activeCheck.Detail, "active") || !strings.Contains(activeCheck.Detail, pluginDir) {
 		t.Fatalf("active engram-plugin-collision = %+v, want CheckWarn mentioning active and %s", activeCheck, pluginDir)
 	}
+}
+
+func TestDetectEngramMCPPluginsHardeningAndSanitization(t *testing.T) {
+	t.Run("sanitizes_ansi_osc_and_control_chars_in_FormatEngramMCPPlugins_and_Doctor", func(t *testing.T) {
+		ws := t.TempDir()
+		home := t.TempDir()
+		if _, err := Init(ws, InitOptions{
+			HomeDir:  home,
+			LookPath: fakeLookPath(map[string]string{"agy": "/bin/agy"}),
+		}); err != nil {
+			t.Fatalf("Init: %v", err)
+		}
+
+		pluginDir := filepath.Join(home, ".gemini", "antigravity-cli", "plugins", "crafted-plugin")
+		if err := os.MkdirAll(pluginDir, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(pluginDir, "plugin.json"), []byte("{\"name\":\"\\u001b[31mred\\u001b[0m\\n[ok]   fake\\u001b]0;spoof\\u0007\\u007f\"}"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(pluginDir, "mcp_config.json"), []byte("{\"mcpServers\":{\"engram\\u001b[32m\\r\\n[ok]\\u009b2J\":{\"command\":\"engram\"}}}"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+
+		plugins, err := DetectEngramMCPPlugins(home)
+		if err != nil {
+			t.Fatalf("DetectEngramMCPPlugins: %v", err)
+		}
+		if len(plugins) != 1 {
+			t.Fatalf("expected 1 plugin, got %+v", plugins)
+		}
+
+		formatted := FormatEngramMCPPlugins(plugins)
+		for _, forbidden := range []string{"\x1b", "\n", "\r", "\t", "\x07", "\x7f", "\u009b"} {
+			if strings.Contains(formatted, forbidden) {
+				t.Fatalf("FormatEngramMCPPlugins left control sequence %q in %q", forbidden, formatted)
+			}
+		}
+		if !strings.Contains(formatted, "red [ok] fake_engram [ok]2J at "+pluginDir) {
+			t.Fatalf("unexpected sanitized format output: %q", formatted)
+		}
+
+		rep, err := Doctor(ws, DoctorOptions{
+			HomeDir:  home,
+			LookPath: fakeLookPath(map[string]string{"agy": "/bin/agy"}),
+		})
+		if err != nil {
+			t.Fatalf("Doctor: %v", err)
+		}
+		for _, c := range rep.Checks {
+			if c.Name == "engram-plugin-collision" {
+				if c.Status != CheckWarn {
+					t.Fatalf("expected CheckWarn, got %+v", c)
+				}
+				for _, forbidden := range []string{"\x1b", "\n", "\r", "\t", "\x07", "\x7f", "\u009b"} {
+					if strings.Contains(c.Detail, forbidden) {
+						t.Fatalf("Doctor leaked control char %q in %q", forbidden, c.Detail)
+					}
+				}
+				if !strings.Contains(c.Detail, "red [ok] fake_engram [ok]2J") {
+					t.Fatalf("Doctor detail missing sanitized name: %q", c.Detail)
+				}
+			}
+		}
+	})
+
+	t.Run("ignores_symlinked_gemini_ancestor_and_non_regular_config", func(t *testing.T) {
+		home := t.TempDir()
+		outside := t.TempDir()
+		outsideGemini := filepath.Join(outside, "gemini")
+		outsidePlugin := filepath.Join(outsideGemini, "antigravity-cli", "plugins", "outside-engram")
+		if err := os.MkdirAll(outsidePlugin, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(outsidePlugin, "mcp_config.json"), []byte(`{"mcpServers":{"engram":{"command":"engram"}}}`), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Symlink(outsideGemini, filepath.Join(home, ".gemini")); err != nil {
+			t.Fatal(err)
+		}
+
+		got, err := DetectEngramMCPPlugins(home)
+		if err != nil || len(got) != 0 {
+			t.Fatalf("DetectEngramMCPPlugins with symlinked .gemini = (%+v, %v), want (empty, nil)", got, err)
+		}
+
+		// Non-regular config (directory named mcp_config.json) inside real .gemini must be ignored even with engram dir name.
+		home2 := t.TempDir()
+		dirCfg := filepath.Join(home2, ".gemini", "antigravity-cli", "plugins", "engram-dir-cfg", "mcp_config.json")
+		if err := os.MkdirAll(dirCfg, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		got2, err := DetectEngramMCPPlugins(home2)
+		if err != nil || len(got2) != 0 {
+			t.Fatalf("DetectEngramMCPPlugins with dir mcp_config.json = (%+v, %v), want (empty, nil)", got2, err)
+		}
+	})
+
+	t.Run("surfaces_EACCES_while_returning_partial_detections_and_Doctor_warns", func(t *testing.T) {
+		if os.Geteuid() == 0 || runtime.GOOS == "windows" {
+			t.Skip("chmod 0000 does not restrict root or Windows")
+		}
+
+		ws := t.TempDir()
+		if _, err := Init(ws, InitOptions{
+			HomeDir:  t.TempDir(),
+			LookPath: fakeLookPath(map[string]string{"agy": "/bin/agy"}),
+		}); err != nil {
+			t.Fatalf("Init: %v", err)
+		}
+
+		// Case 1: Only unreadable root -> 0 plugins + error; Doctor must CheckWarn (not CheckOK).
+		homeErrOnly := t.TempDir()
+		unreadableRoot := filepath.Join(homeErrOnly, ".gemini", "antigravity-cli", "plugins")
+		if err := os.MkdirAll(unreadableRoot, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Chmod(unreadableRoot, 0o000); err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { _ = os.Chmod(unreadableRoot, 0o755) })
+
+		pluginsOnlyErr, err := DetectEngramMCPPlugins(homeErrOnly)
+		if err == nil || len(pluginsOnlyErr) != 0 {
+			t.Fatalf("DetectEngramMCPPlugins(unreadableRoot) = (%+v, %v), want (empty, non-nil err)", pluginsOnlyErr, err)
+		}
+		repOnlyErr, err := Doctor(ws, DoctorOptions{
+			HomeDir:  homeErrOnly,
+			LookPath: fakeLookPath(map[string]string{"agy": "/bin/agy"}),
+		})
+		if err != nil {
+			t.Fatalf("Doctor(homeErrOnly): %v", err)
+		}
+		var errCheck Check
+		for _, c := range repOnlyErr.Checks {
+			if c.Name == "engram-plugin-collision" {
+				errCheck = c
+				break
+			}
+		}
+		if errCheck.Status != CheckWarn || !strings.Contains(errCheck.Detail, "could not inspect") {
+			t.Fatalf("Doctor with EACCES plugin root = %+v, want CheckWarn surfacing inspect error", errCheck)
+		}
+
+		// Case 2: One unreadable root + one readable root with an Engram plugin + unreadable config in non-engram dir -> partial detections + error.
+		homePartial := t.TempDir()
+		badRoot := filepath.Join(homePartial, ".gemini", "antigravity-cli", "plugins")
+		if err := os.MkdirAll(badRoot, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Chmod(badRoot, 0o000); err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { _ = os.Chmod(badRoot, 0o755) })
+
+		goodPlugin := filepath.Join(homePartial, ".gemini", "config", "plugins", "good-engram")
+		if err := os.MkdirAll(goodPlugin, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(goodPlugin, "mcp_config.json"), []byte(`{"mcpServers":{"engram":{"command":"engram"}}}`), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		unreadableCfgDir := filepath.Join(homePartial, ".gemini", "config", "plugins", "other-plugin")
+		if err := os.MkdirAll(unreadableCfgDir, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		unreadableCfg := filepath.Join(unreadableCfgDir, "mcp_config.json")
+		if err := os.WriteFile(unreadableCfg, []byte(`{"mcpServers":{}}`), 0o000); err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { _ = os.Chmod(unreadableCfg, 0o644) })
+
+		partial, scanErr := DetectEngramMCPPlugins(homePartial)
+		if scanErr == nil {
+			t.Fatalf("expected non-nil scanErr for unreadable root/config")
+		}
+		if len(partial) != 1 || partial[0].PluginDir != goodPlugin {
+			t.Fatalf("expected partial detection %s alongside error, got %+v", goodPlugin, partial)
+		}
+
+		repPartial, err := Doctor(ws, DoctorOptions{
+			HomeDir:  homePartial,
+			LookPath: fakeLookPath(map[string]string{"agy": "/bin/agy"}),
+		})
+		if err != nil {
+			t.Fatalf("Doctor(homePartial): %v", err)
+		}
+		var partialCheck Check
+		for _, c := range repPartial.Checks {
+			if c.Name == "engram-plugin-collision" {
+				partialCheck = c
+				break
+			}
+		}
+		if partialCheck.Status != CheckWarn || !strings.Contains(partialCheck.Detail, goodPlugin) || !strings.Contains(partialCheck.Detail, "partial scan error") {
+			t.Fatalf("Doctor partial check = %+v, want CheckWarn with both %s and partial scan error", partialCheck, goodPlugin)
+		}
+	})
+
+	t.Run("doctor_empty_homedir_returns_explicit_skip_detail", func(t *testing.T) {
+		c := checkEngramPluginCollision("")
+		if c.Status != CheckOK || c.Detail != "home directory unavailable; skipped ~/.gemini/*/plugins Engram check" {
+			t.Fatalf("checkEngramPluginCollision(\"\") = %+v, want explicit skip detail", c)
+		}
+	})
 }
 
 

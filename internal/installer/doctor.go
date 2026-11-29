@@ -343,12 +343,20 @@ func checkGlobalEngramMCPRegistration(homeDir string, engramOnPath bool) Check {
 }
 
 func checkEngramPluginCollision(homeDir string) Check {
+	if strings.TrimSpace(homeDir) == "" {
+		return Check{
+			Name:   "engram-plugin-collision",
+			Status: CheckOK,
+			Detail: "home directory unavailable; skipped ~/.gemini/*/plugins Engram check",
+		}
+	}
+
 	plugins, err := DetectEngramMCPPlugins(homeDir)
-	if err != nil {
+	if len(plugins) == 0 && err != nil {
 		return Check{
 			Name:   "engram-plugin-collision",
 			Status: CheckWarn,
-			Detail: err.Error(),
+			Detail: fmt.Sprintf("could not inspect ~/.gemini/*/plugins for Engram MCP plugins: %v", err),
 		}
 	}
 	if len(plugins) == 0 {
@@ -361,17 +369,19 @@ func checkEngramPluginCollision(homeDir string) Check {
 
 	summary := FormatEngramMCPPlugins(plugins)
 	_, engramEnabled, _, _, statusErr := GlobalEngramMCPStatus(homeDir)
+	var detail string
 	if statusErr == nil && engramEnabled {
-		return Check{
-			Name:   "engram-plugin-collision",
-			Status: CheckWarn,
-			Detail: fmt.Sprintf("duplicate Engram MCP plugin(s) active alongside ~/.gemini/config/mcp_config.json: %s (remove the duplicate plugin directory so Antigravity only runs engram from ~/.gemini/config/mcp_config.json)", summary),
-		}
+		detail = fmt.Sprintf("duplicate Engram MCP plugin(s) active alongside ~/.gemini/config/mcp_config.json: %s (remove the duplicate plugin directory so Antigravity only runs engram from ~/.gemini/config/mcp_config.json)", summary)
+	} else {
+		detail = fmt.Sprintf("pre-existing Engram MCP plugin(s) detected: %s (will duplicate engram once global MCP is enabled via 'odd-agy permissions enable'; remove the plugin directory if you only want odd-agy-managed engram)", summary)
+	}
+	if err != nil {
+		detail += fmt.Sprintf("; partial scan error: %v", err)
 	}
 	return Check{
 		Name:   "engram-plugin-collision",
 		Status: CheckWarn,
-		Detail: fmt.Sprintf("pre-existing Engram MCP plugin(s) detected before global MCP enablement: %s (remove the duplicate plugin directory so Antigravity only runs engram from ~/.gemini/config/mcp_config.json)", summary),
+		Detail: detail,
 	}
 }
 

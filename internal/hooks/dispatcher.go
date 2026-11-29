@@ -118,7 +118,7 @@ func handleSessionStart(in InvocationInput) (InvocationOutput, error) {
 		openTodos,
 	)
 	if len(openTaskFiles) > 0 || isEngramConfigured(workspace) {
-		msg += " | engramResume: run mem_current_project first (resolve workspace/ambiguous/project_transition_conflict scope) -> mem_context (with resolved project) -> project-scoped mem_search -> mem_get_observation and reconcile with odd/tasks/*.md"
+		msg += " | engramResume: run mem_current_project first (inspect workspace scope; resolve no-project/ambiguous/project_transition_conflict before passing project) -> mem_context (with resolved project) -> project-scoped mem_search -> mem_get_observation and reconcile with odd/tasks/*.md"
 	}
 
 	return InvocationOutput{
