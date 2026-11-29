@@ -20,7 +20,8 @@ If test-first is inapplicable (e.g., pure documentation or missing runner), stat
 - **Parent spot check**: Orchestrator inspects `files_changed`, `tdd_evidence`, `validation`, and `risks` before marking any `T<n>` complete.
 - **Independent verification (`gentle-ai-verify`)**: Required for High-Risk rubric items 1-6 or cross-cutting invariants. The verifier checks every `S#` on isolated state (`mktemp -d`) without editing repository files.
 
-## 3. Correction Limit & Preparation Failures
+## 3. Correction Limit, Quota & Preparation Failures
 
 - **1-correction limit**: Allow at most **1 bounded correction** attempt when a verification check fails (plus 1 setup fix if a brand-new test harness fails to run). If the check still fails after one real fix, stop, mark `partial`, and surface the exact command, output, and diagnosed root cause.
-- **Preparation failures**: If a verifier fails due to environment setup (missing binary, stale lock, broken temp state), report the preparation failure explicitly with evidence rather than masking it as a pass or silently bypassing verification.
+- **Exhausted worker cycle**: An exhausted worker-local correction limit ends that worker's cycle, not the work unit. The orchestrator diagnoses the loop's cause from evidence and either launches a fresh bounded writer with new evidence, a new hypothesis, or narrowed/changed scope, or marks the unit blocked while continuing independent work — never swapping executors just to dodge limits.
+- **Quota & preparation failures**: On quota or provider exhaustion, never reset budgets, weaken checks, or invent passes. If a verifier fails due to environment setup (missing binary, stale lock, broken temp state), report the preparation failure explicitly with evidence rather than masking it as a pass or silently bypassing verification.
