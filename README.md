@@ -38,11 +38,11 @@ odd-agy launch -- --model pro
 odd-agy launch --no-agent -- --continue
 ```
 
-This keeps all permission rules 100% project-scoped (`mcp(odd-agy/*)` allowed, `mcp(odd-agy/odd_review_consent)` still prompting for explicit human approval) with zero writes to `~/.gemini/`.
+This keeps all permission rules 100% project-scoped (`mcp(odd-agy/*)` and `mcp(engram/*)` allowed, while `mcp(odd-agy/odd_review_consent)`, `mcp(odd-agy/odd_review_abandon)`, and `mcp(odd-agy/odd_review_recover)` in `.agents/odd/agy-session-settings.json` still prompt for explicit human approval) with zero writes to `~/.gemini/`.
 
 ### Optional global opt-in (`--allow-mcp` / `odd-agy permissions`)
 
-Plain `odd-agy init` remains 100% project-scoped. If you prefer running `agy` directly without `odd-agy launch`, or need global registration for `external-mcp` / RDD tools (including Antigravity Desktop App), you can opt in to registering the `odd-agy` MCP server in `~/.gemini/config/mcp_config.json` and adding the MCP permission rules to both Antigravity CLI (`~/.gemini/antigravity-cli/settings.json`) and Antigravity Desktop App (`~/.gemini/config/config.json`) (creates timestamped `0600` `.odd-agy.bak.*` backups, enforces symlink guards, and preserves existing keys and rules):
+Plain `odd-agy init` remains 100% project-scoped. If you prefer running `agy` directly without `odd-agy launch`, or need global registration for `external-mcp` / RDD tools (including Antigravity Desktop App), you can opt in to registering the `odd-agy` MCP server (and `engram` `{"command": "engram", "args": ["mcp"]}` when `engram` is installed on `PATH`) in `~/.gemini/config/mcp_config.json` and adding `mcp(odd-agy/*)` + `mcp(engram/*)` permission rules to both Antigravity CLI (`~/.gemini/antigravity-cli/settings.json`) and Antigravity Desktop App (`~/.gemini/config/config.json`) (creates timestamped `0600` `.odd-agy.bak.*` backups, enforces symlink guards, and preserves pre-existing user-owned entries and rules; `odd-agy permissions disable` revokes `mcp(engram/*)` and removes `engram` only when managed by `odd-agy`):
 
 ```bash
 odd-agy init --allow-mcp
@@ -52,7 +52,7 @@ odd-agy permissions enable   # alias: allow-mcp
 odd-agy permissions disable  # alias: revoke-mcp
 ```
 
-When an active profile uses `external-mcp` roles without global registration, `odd-agy doctor` and `odd-agy launch` emit readiness warnings.
+When an active profile uses `external-mcp` roles without global `odd-agy` registration, `odd-agy doctor` and `odd-agy launch` emit readiness warnings; separately, when `engram` is on `PATH` without global MCP registration, `odd-agy doctor` (`engram-mcp-registration`) emits a readiness warning.
 
 ---
 
@@ -137,11 +137,19 @@ Running `odd-agy init` installs:
 └── mcp_config.json     # merged odd-agy stdio MCP server (+ engram when present on PATH)
 ```
 
-### Unified MCP Server (`odd-agy mcp`)
+### Unified MCP Server (`odd-agy mcp`, 17 Tools) & Engram Hooks
 
 - **Todo**: `todo` (`write`, `add`, `update`, `list`, `clear`) persisted under `.git/odd-agy/todo.json`.
-- **Frozen-Snapshot RDD**: `odd_review_mode`, `odd_review_assess`, `odd_review_start`, `odd_review_consent` (always preceded by a plain-language explanation of risk tier, lenses, and consent impact), `odd_review_scope` (paginated + SHA-256 verified), `odd_review_run_lenses` (grouped concurrent external lens runner returning `nativeLensesPending`), `odd_review_submit` (strict `id`/`severity`/`causality`/`location`/`claim` schema for 4R lenses + refuter, max 1 correction), `odd_review_apply_correction`, `odd_review_status`, `odd_review_ack`.
-- **Sandboxed External Runner**: `odd_external_profiles`, `odd_external_run`, `odd_external_continue`, `odd_external_status` — executes concurrent MCP requests in parallel, enforces `## Allowed edit surfaces` in code, blocks secrets/destructive commands/`git push`, and persists `reasoning_content` history under `.git/odd-agy/tasks/<taskId>.json`. For `review-*` roles given `lineageId`, reviewers run in a frozen-snapshot-only sandbox (`read_review_scope` with sensitive-file redaction + direct `submit_review_findings`, returning `submittedToLineage: true`).
+- **Frozen-Snapshot RDD (12 tools)**: `odd_review_mode`, `odd_review_assess` (with `untrackedScope` / `intendedUntracked` and `untrackedFiles`), `odd_review_start` (with `untrackedScope` / `intendedUntracked`, `forecast`, and `consentBinding`), `odd_review_consent` (always preceded by a plain-language explanation of risk tier, lenses/forecast, and consent impact, verifying `consentBinding` when supplied), `odd_review_scope` (paginated + SHA-256 verified), `odd_review_run_lenses` (grouped concurrent external lens runner returning `nativeLensesPending`), `odd_review_submit` (strict `id`/`severity`/`causality`/`location`/`claim` schema for 4R lenses + refuter, max 1 correction), `odd_review_apply_correction`, `odd_review_status`, `odd_review_ack`, `odd_review_abandon` (`lineageId`, `reason`), and `odd_review_recover` (`lineageId`, `reason`).
+- **Sandboxed External Runner (4 tools)**: `odd_external_profiles`, `odd_external_run`, `odd_external_continue`, `odd_external_status` — executes concurrent MCP requests in parallel, enforces `## Allowed edit surfaces` in code, blocks secrets/destructive commands/`git push`, and persists `reasoning_content` history under `.git/odd-agy/tasks/<taskId>.json`. For `review-*` roles given `lineageId`, reviewers run in a frozen-snapshot-only sandbox (`read_review_scope` with sensitive-file redaction + direct `submit_review_findings`, returning `submittedToLineage: true`).
+- **Engram & RDD Hook Integration**: `PreToolUse` auto-approves read-only Engram MCP calls (`mem_search`, `mem_context`, `mem_get_observation`, `mem_current_project`, `mem_doctor`, `mem_suggest_topic_key`), allows mutating Engram calls (`mem_save`, `mem_update`, `mem_session_summary`, `mem_capture_passive`, etc.), and enforces `DecisionForceAsk` on `odd_review_consent`, `odd_review_abandon`, and `odd_review_recover`. `SessionStart` injects an Engram resume hint (`mem_context` -> project-scoped `mem_search` -> `mem_get_observation`) when open `odd/tasks/*.md` features exist or Engram is configured.
+
+### What's New in `v0.2.0`
+
+- **Global Engram MCP registration & `mcp(engram/*)` permissions**: `odd-agy init` writes project-scoped `.agents/odd/agy-session-settings.json` (`mcp(odd-agy/*)` + `mcp(engram/*)` in `allow`, and `odd_review_consent`/`odd_review_abandon`/`odd_review_recover` in `ask`), while `odd-agy permissions enable` / `--allow-mcp` registers `engram` alongside `odd-agy` in `~/.gemini/config/mcp_config.json` when `engram` is on `PATH` (never overwriting or removing pre-existing user-owned entries), adds `mcp(engram/*)` to global CLI/Desktop settings (`~/.gemini/antigravity-cli/settings.json` and `~/.gemini/config/config.json`), and reports `engram-mcp-registration` in `odd-agy doctor`.
+- **Engram & RDD maintenance hooks**: `PreToolUse` auto-approves read-only Engram tools and enforces `force_ask` on `odd_review_abandon` and `odd_review_recover`; `SessionStart` injects Engram resume hints.
+- **RDD `untrackedScope`, `forecast`, `consentBinding` & authority maintenance**: `odd_review_assess` / `odd_review_start` support `untrackedScope` (`"exclude"` | `"select"` with `intendedUntracked`) and surface `untrackedFiles`, `forecast`, and `consentBinding`; `odd_review_abandon` and `odd_review_recover` (17 MCP tools total) manage non-burned lineage authority safely.
+- **Full ODD, Engram & Chained-PR methodology parity**: Embedded rules, agents, and skills document the complete Engram canonical topic workflow (`mem_search` -> `mem_get_observation` -> `mem_update`/`mem_save`, `odd/<feature>/tasks` mirror, compaction recovery, `mem_capture_passive` caveats), ODD Step 3 Assumption Challenge, exact 3-option chained-PR delivery menu, exhausted worker-loop recovery, and context backstop discipline.
 
 ### What's New in `v0.1.5`
 

@@ -12,10 +12,10 @@ RDD ensures significant diffs are reviewed against an **immutable SHA-256 frozen
 ## 1. `odd_review_*` MCP Lifecycle
 
 1. **`odd_review_mode`**: Inspect or toggle project RDD mode (`status` | `enable` | `disable`).
-2. **`odd_review_assess`**: Inspect live diff or committed `baseRef` range, optionally pass `escalate: {item: 1..6, reason}` per High-Risk rubric, and compute risk tier + `reviewDue`.
-3. **`odd_review_start` & `odd_review_consent`**: Freeze the exact candidate diff and touched file contents under `.git/odd-agy/candidates/<lineageId>/` with a SHA-256 manifest, selecting applicable 4R lenses (`risk`, `resilience`, `readability`, `reliability`) with a clear `lensesReason`.
+2. **`odd_review_assess`**: Inspect live diff or committed `baseRef` range (returning `untrackedFiles` when untracked files exist), optionally pass `untrackedScope` (`"exclude"` | `"select"` with `intendedUntracked`) and `escalate: {item: 1..6, reason}` per High-Risk rubric, and compute risk tier + `reviewDue`.
+3. **`odd_review_start` & `odd_review_consent`**: Freeze the exact candidate diff and touched file contents (applying optional `untrackedScope` / `intendedUntracked`) under `.git/odd-agy/candidates/<lineageId>/` with a SHA-256 manifest, returning `forecast` (lenses, `estimatedModelRuns`, external/native split, horizon), `consentBinding` (`sha256:...`), and selecting applicable 4R lenses (`risk`, `resilience`, `readability`, `reliability`) with a clear `lensesReason`.
    - **NEVER** call `odd_review_consent` on your own, assume approval, or invoke `odd_review_consent` silently without explaining first.
-   - After `odd_review_start` returns `consent_required`, **ALWAYS** explain clearly to the human in their reply language before asking: why review is due (risk tier + trigger reason), which lenses will run, and the effect of granting vs declining. Then ask via `ask_question` with choices `granted` and `declined`, and call `odd_review_consent` only with their literal answer.
+   - After `odd_review_start` returns `consent_required`, **ALWAYS** explain clearly to the human in their reply language before asking: why review is due (risk tier + trigger reason), which lenses will run and the `forecast` model-run estimate, and the effect of granting vs declining. Then ask via `ask_question` with choices `granted` and `declined`, and call `odd_review_consent` only with their literal answer (passing `consentBinding` verbatim when returned by `odd_review_start`).
 4. **Parallel Frozen-Snapshot Review (`odd_review_scope` / `odd_review_run_lenses` / `odd_external_run`)**:
    - **For `agy-native` review lenses**: ALWAYS launch ALL pending lenses together in ONE single parallel `invoke_subagent` call (enforced by the `PreToolUse` hook; never launch pending native lenses one by one). All 4R lens agents and `review-refuter` MUST inspect the candidate exclusively through `odd_review_scope` — never the live worktree.
    - **For `external-mcp` review lenses**: Call the grouped MCP tool **`odd_review_run_lenses`** (`{"lineageId": "..."}`) to execute all pending external lenses concurrently (each runs in a frozen-snapshot-only sandbox via `read_review_scope` and submits directly via `submit_review_findings`; `odd_external_run` with `lineageId` remains available for individual external calls). `odd_review_run_lenses` and `odd_external_run` wait in bounded chunks (~100s default; `waitSeconds` up to `120`) to avoid Antigravity's 3m0s MCP timeout:
@@ -28,6 +28,10 @@ RDD ensures significant diffs are reviewed against an **immutable SHA-256 frozen
    - Candidate-caused severe blockers open at most **1 bounded correction** budget.
    - Pre-existing issues not introduced by the candidate (`causality: "pre_existing"`) are recorded as non-blocking advisories.
 6. **`odd_review_status` & `odd_review_ack`**: Verify transaction state via `odd_review_status` and close by burning the approved lineage receipt with `odd_review_ack` once all severe candidate findings are resolved or refuted.
+7. **Authority Lifecycle Maintenance (`odd_review_abandon`, `odd_review_recover`)**:
+   - `odd_review_abandon` (`lineageId`, `reason`) marks a non-closed/non-burned lineage `"abandoned"` when discarding a review direction.
+   - `odd_review_recover` (`lineageId`, `reason`) audits and releases stale, corrupted, or missing-snapshot lineage authority as `"recovered"` so a fresh `odd_review_start` can proceed.
+   - Both require explicit human authorization (enforced by `PreToolUse` `force_ask`) and **never** abandon or recover closed/burned authority.
 
 ## 2. Separation from Delivery
 

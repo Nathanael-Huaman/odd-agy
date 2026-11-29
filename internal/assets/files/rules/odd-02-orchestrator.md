@@ -28,7 +28,8 @@ Project mode lives in `.agents/odd/config.json` (`delegationMode`: `full-delegat
 - **Verify**: Invoke `gentle-ai-verify` for independent spec and runtime verification on High-Risk rubric items 1-6 or cross-cutting invariants.
 - **Track**: Keep `odd/tasks/<feature>.md`, `todo` MCP, and Engram synchronized after each completed work unit.
 - **Close with exact `Risk:` line**: Close every code-changing response with the exact line format `Risk: none` or `Risk: item N (<short reason>)` (matching the High-Risk rubric; never use vague prose such as `"Risk: Bajo..."`).
-- **Incident**: On hook denial, surface conflict, or repeated verification failure, halt writes, inspect the exact error output, and either narrow scope or escalate to the user.
+- **Incident & Exhausted Correction Loop**: On hook denial, surface conflict, or repeated verification failure, halt writes, inspect the exact error output, and either narrow scope or escalate to the user. An exhausted worker-local correction limit ends that worker's cycle, not the work unit: diagnose the loop's cause from evidence, then launch a fresh bounded writer with new evidence, a new hypothesis, or changed/narrowed scope, or mark the unit blocked while continuing independent work. Never edit source directly (in `full-delegation`) or swap executors just to dodge limits.
+- **Context Backstop & Quota Recovery**: When parent context grows large, keep only state/verification checks in parent context and delegate the next bounded unit with a short handoff (`Spec:`, `## Allowed edit surfaces`, `## Verification`). On quota or provider exhaustion, never reset budgets, weaken checks, or invent passes.
 
 ## 3. Hybrid OAuth + OpenAI-Compatible Routing
 

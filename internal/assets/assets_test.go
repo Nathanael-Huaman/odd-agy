@@ -190,6 +190,50 @@ func TestRulesContractAndBudget(t *testing.T) {
 	if !strings.Contains(lowerCore, "small") || !strings.Contains(lowerCore, "must not") {
 		t.Errorf("odd-01-core.md must explicitly forbid creating odd/tasks/ for small tasks")
 	}
+	for _, needle := range []string{"Assumption Challenge", "premise", "consequence", "refuter"} {
+		if !strings.Contains(core, needle) {
+			t.Errorf("odd-01-core.md missing assumption challenge guidance %q", needle)
+		}
+	}
+
+	tracking := string(byPath["rules/odd-03-tracking.md"].Content)
+	for _, needle := range []string{
+		"mem_search",
+		"mem_get_observation",
+		"mem_update",
+		"mem_save",
+		"expected_project",
+		"topic_key",
+		"odd/<feature>/tasks",
+		"mem_context",
+		"mem_session_summary",
+		"mem_capture_passive",
+		"ask-on-risk",
+		"chain_strategy=feature-branch-chain",
+		"chain_strategy=stacked-to-main",
+		"delivery_strategy=single-pr",
+		"least recommended",
+	} {
+		if !strings.Contains(tracking, needle) {
+			t.Errorf("odd-03-tracking.md missing %q", needle)
+		}
+	}
+	idxTrackFeature := strings.Index(tracking, "chain_strategy=feature-branch-chain")
+	idxTrackMain := strings.Index(tracking, "chain_strategy=stacked-to-main")
+	idxTrackSingle := strings.Index(tracking, "delivery_strategy=single-pr")
+	if idxTrackFeature < 0 || idxTrackMain <= idxTrackFeature || idxTrackSingle <= idxTrackMain {
+		t.Errorf("odd-03-tracking.md must preserve exact option order: feature-branch-chain -> stacked-to-main -> single-pr")
+	}
+	if !strings.Contains(strings.ToLower(tracking), "compaction") {
+		t.Errorf("odd-03-tracking.md missing post-compaction recovery guidance")
+	}
+
+	verif := string(byPath["rules/odd-04-verification.md"].Content)
+	for _, needle := range []string{"quota", "exhausted", "new hypothesis"} {
+		if !strings.Contains(strings.ToLower(verif), needle) {
+			t.Errorf("odd-04-verification.md missing %q", needle)
+		}
+	}
 
 	rddRule := string(byPath["rules/odd-05-rdd.md"].Content)
 	for _, needle := range []string{
@@ -225,6 +269,16 @@ func TestRulesContractAndBudget(t *testing.T) {
 		"fallbackToNative",
 		"fallback_to_native",
 		"3m0s",
+		"untrackedScope",
+		"intendedUntracked",
+		"untrackedFiles",
+		"forecast",
+		"estimatedModelRuns",
+		"consentBinding",
+		"sha256:",
+		"odd_review_abandon",
+		"odd_review_recover",
+		"force_ask",
 	} {
 		if !strings.Contains(rddRule, needle) {
 			t.Errorf("odd-05-rdd.md missing %q", needle)
@@ -282,7 +336,7 @@ func TestRulesContractAndBudget(t *testing.T) {
 		t.Errorf("odd-02-orchestrator.md must not imply fallbackToNative is top-level")
 	}
 	lowerOrch := strings.ToLower(orch)
-	for _, phrase := range []string{"single parallel", `status: "running"`, "attach"} {
+	for _, phrase := range []string{"single parallel", `status: "running"`, "attach", "exhausted", "context backstop", "quota"} {
 		if !strings.Contains(lowerOrch, phrase) {
 			t.Errorf("odd-02-orchestrator.md missing %q", phrase)
 		}
@@ -367,9 +421,16 @@ func TestAgentsContractAndToolAllowlist(t *testing.T) {
 		t.Errorf("odd-orchestrator.md must not imply fallbackToNative is top-level")
 	}
 	lowerOrchAgent := strings.ToLower(orchAgent)
-	for _, phrase := range []string{"single parallel", `status: "running"`, "attach"} {
+	for _, phrase := range []string{"single parallel", `status: "running"`, "attach", "exhausted", "context backstop", "quota"} {
 		if !strings.Contains(lowerOrchAgent, phrase) {
 			t.Errorf("odd-orchestrator.md missing %q", phrase)
+		}
+	}
+
+	workerAgent := string(byPath["agents/gentle-ai-worker.md"].Content)
+	for _, needle := range []string{"mem_search", "mem_get_observation", "mem_update", "mem_save", "expected_project", "topic_key"} {
+		if !strings.Contains(workerAgent, needle) {
+			t.Errorf("gentle-ai-worker.md missing %q", needle)
 		}
 	}
 
@@ -507,11 +568,30 @@ func TestReviewAgentsAndSkillSchemaAlignment(t *testing.T) {
 	}
 
 	var rddSkill string
+	var chainedPRSkill string
 	for _, s := range skills {
-		if s.RelPath == "skills/odd-rdd/SKILL.md" {
+		switch s.RelPath {
+		case "skills/odd-rdd/SKILL.md":
 			rddSkill = string(s.Content)
-			break
+		case "skills/chained-pr/SKILL.md":
+			chainedPRSkill = string(s.Content)
 		}
+	}
+	for _, needle := range []string{
+		"ask-on-risk",
+		"chain_strategy=feature-branch-chain",
+		"chain_strategy=stacked-to-main",
+		"delivery_strategy=single-pr",
+	} {
+		if !strings.Contains(chainedPRSkill, needle) {
+			t.Errorf("skills/chained-pr/SKILL.md missing %q", needle)
+		}
+	}
+	idxFeature := strings.Index(chainedPRSkill, "chain_strategy=feature-branch-chain")
+	idxMain := strings.Index(chainedPRSkill, "chain_strategy=stacked-to-main")
+	idxSingle := strings.Index(chainedPRSkill, "delivery_strategy=single-pr")
+	if idxFeature < 0 || idxMain <= idxFeature || idxSingle <= idxMain {
+		t.Errorf("skills/chained-pr/SKILL.md must preserve exact option order: feature-branch-chain -> stacked-to-main -> single-pr")
 	}
 	for _, needle := range []string{
 		"odd_review_consent",
@@ -543,6 +623,13 @@ func TestReviewAgentsAndSkillSchemaAlignment(t *testing.T) {
 		"fallbackToNative",
 		"fallback_to_native",
 		"3m0s",
+		"untrackedScope",
+		"intendedUntracked",
+		"untrackedFiles",
+		"forecast",
+		"consentBinding",
+		"odd_review_abandon",
+		"odd_review_recover",
 	} {
 		if !strings.Contains(rddSkill, needle) {
 			t.Errorf("skills/odd-rdd/SKILL.md missing %q", needle)
