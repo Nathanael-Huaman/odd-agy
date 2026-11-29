@@ -63,13 +63,17 @@ type Model struct {
 	cwd  string
 	opts Options
 
-	cfg                   config.Config
-	profiles              config.ProfilesConfig
-	installed             bool
-	globalPermsEnabled    bool
-	globalAppPermsEnabled bool
-	globalMCPRegistered   bool
-	globalMCPCommand      string
+	cfg                    config.Config
+	profiles               config.ProfilesConfig
+	installed              bool
+	globalPermsEnabled     bool
+	globalAppPermsEnabled  bool
+	globalMCPRegistered    bool
+	globalMCPCommand       string
+	globalEngramPresent    bool
+	globalEngramRegistered bool
+	globalEngramCommand    string
+	globalEngramManaged    bool
 
 	screen        screenKind
 	cursor        int
@@ -158,6 +162,17 @@ func (m *Model) reload() {
 	} else {
 		m.globalMCPRegistered = false
 		m.globalMCPCommand = ""
+	}
+	if engramPresent, engramReg, engramCmd, engramManaged, err := installer.GlobalEngramMCPStatus(m.opts.HomeDir); err == nil {
+		m.globalEngramPresent = engramPresent
+		m.globalEngramRegistered = engramReg
+		m.globalEngramCommand = engramCmd
+		m.globalEngramManaged = engramManaged
+	} else {
+		m.globalEngramPresent = false
+		m.globalEngramRegistered = false
+		m.globalEngramCommand = ""
+		m.globalEngramManaged = false
 	}
 
 	cfg, err := config.LoadConfig(m.cwd)
@@ -834,7 +849,7 @@ func (m Model) handleActionsKey(key string) (tea.Model, tea.Cmd) {
 		m.statusMsg = "Confirm uninstall of managed .agents/ files"
 
 	case 4: // Toggle global MCP permissions (CLI + Desktop App) + registration (~/.gemini/)
-		if m.globalPermsEnabled && m.globalAppPermsEnabled && m.globalMCPRegistered {
+		if m.globalMCPToggleIsEnabled() {
 			permRes, regRes, err := installer.DisableGlobalMCP(m.opts.HomeDir)
 			if err != nil {
 				m.reload()
@@ -845,7 +860,9 @@ func (m Model) handleActionsKey(key string) (tea.Model, tea.Cmd) {
 			m.errMsg = ""
 			m.statusMsg = fmt.Sprintf("Revoked global MCP permissions & registration (%s, %s, %s)", permRes.SettingsPath, permRes.AppConfigPath, regRes.ConfigPath)
 		} else {
-			permRes, regRes, err := installer.EnableGlobalMCP(m.opts.HomeDir, installer.ResolveBinaryPath(""))
+			permRes, regRes, err := installer.EnableGlobalMCPWithOptions(m.opts.HomeDir, installer.ResolveBinaryPath(""), installer.GlobalMCPOptions{
+				LookPath: m.opts.LookPath,
+			})
 			if err != nil {
 				m.reload()
 				m.errMsg = err.Error()
@@ -861,6 +878,18 @@ func (m Model) handleActionsKey(key string) (tea.Model, tea.Cmd) {
 		}
 	}
 	return m, nil
+}
+
+func (m Model) globalMCPToggleIsEnabled() bool {
+	if !m.globalPermsEnabled || !m.globalAppPermsEnabled || !m.globalMCPRegistered {
+		return false
+	}
+	if m.opts.LookPath != nil {
+		if _, err := m.opts.LookPath("engram"); err == nil && !m.globalEngramPresent {
+			return false
+		}
+	}
+	return true
 }
 
 func (m *Model) persistProfileChange(baseStatus string) error {

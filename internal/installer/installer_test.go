@@ -149,7 +149,7 @@ func TestInitCreatesAssetsConfigAndMergesHooksAndMCP(t *testing.T) {
 			cmd: "./node_modules/.bin/odd-agy hook SessionStart",
 		},
 		"PreToolUse": {
-			matcher: "write_to_file|replace_file_content|multi_replace_file_content|invoke_subagent|send_message|run_command|view_file|mcp_odd-agy_.*|odd-agy/.*|McpOdd-agy.*|call_mcp_tool",
+			matcher: "write_to_file|replace_file_content|multi_replace_file_content|invoke_subagent|send_message|run_command|view_file|mcp_odd-agy_.*|odd-agy/.*|McpOdd-agy.*|mcp_engram_.*|engram/.*|McpEngram.*|call_mcp_tool",
 			cmd:     "./node_modules/.bin/odd-agy hook PreToolUse",
 		},
 		"PostToolUse": {
@@ -178,7 +178,7 @@ func TestInitCreatesAssetsConfigAndMergesHooksAndMCP(t *testing.T) {
 			}
 			if event == "PreToolUse" {
 				gotMatcher, _ := entry["matcher"].(string)
-				for _, sub := range []string{"odd-agy/.*", "mcp_odd-agy_.*", "McpOdd-agy.*", "call_mcp_tool"} {
+				for _, sub := range []string{"odd-agy/.*", "mcp_odd-agy_.*", "McpOdd-agy.*", "engram/.*", "mcp_engram_.*", "McpEngram.*", "call_mcp_tool"} {
 					if !strings.Contains(gotMatcher, sub) {
 						t.Errorf("hooks.json PreToolUse matcher %q missing %q", gotMatcher, sub)
 					}
@@ -865,11 +865,11 @@ func TestInitSyncUninstallManageSessionSettingsWithoutTouchingHome(t *testing.T)
 	}
 	allow, _ := perms["allow"].([]any)
 	ask, _ := perms["ask"].([]any)
-	if len(allow) != 1 || allow[0] != "mcp(odd-agy/*)" {
-		t.Fatalf("permissions.allow = %#v, want [mcp(odd-agy/*)]", allow)
+	if len(allow) != 2 || allow[0] != "mcp(odd-agy/*)" || allow[1] != "mcp(engram/*)" {
+		t.Fatalf("permissions.allow = %#v, want [mcp(odd-agy/*) mcp(engram/*)]", allow)
 	}
-	if len(ask) != 1 || ask[0] != "mcp(odd-agy/odd_review_consent)" {
-		t.Fatalf("permissions.ask = %#v, want [mcp(odd-agy/odd_review_consent)]", ask)
+	if len(ask) != 3 || ask[0] != "mcp(odd-agy/odd_review_consent)" || ask[1] != "mcp(odd-agy/odd_review_abandon)" || ask[2] != "mcp(odd-agy/odd_review_recover)" {
+		t.Fatalf("permissions.ask = %#v, want [mcp(odd-agy/odd_review_consent) mcp(odd-agy/odd_review_abandon) mcp(odd-agy/odd_review_recover)]", ask)
 	}
 
 	manifest, err := LoadManifest(ws)
@@ -998,10 +998,10 @@ func TestGlobalMCPPermissionsGrantCheckAndRevoke(t *testing.T) {
 		t.Errorf("nested lost: %#v", doc["nested"])
 	}
 	perms := doc["permissions"].(map[string]any)
-	if gotAllow := perms["allow"].([]any); len(gotAllow) != 2 || gotAllow[0] != "Bash(ls)" || gotAllow[1] != "mcp(odd-agy/*)" {
+	if gotAllow := perms["allow"].([]any); len(gotAllow) != 3 || gotAllow[0] != "Bash(ls)" || gotAllow[1] != "mcp(odd-agy/*)" || gotAllow[2] != "mcp(engram/*)" {
 		t.Errorf("allow = %#v", gotAllow)
 	}
-	if gotAsk := perms["ask"].([]any); len(gotAsk) != 2 || gotAsk[0] != "Bash(git push)" || gotAsk[1] != "mcp(odd-agy/odd_review_consent)" {
+	if gotAsk := perms["ask"].([]any); len(gotAsk) != 4 || gotAsk[0] != "Bash(git push)" || gotAsk[1] != "mcp(odd-agy/odd_review_consent)" || gotAsk[2] != "mcp(odd-agy/odd_review_abandon)" || gotAsk[3] != "mcp(odd-agy/odd_review_recover)" {
 		t.Errorf("ask = %#v", gotAsk)
 	}
 	if gotDeny := perms["deny"].([]any); len(gotDeny) != 1 || gotDeny[0] != "Bash(rm -rf *)" {
@@ -1023,7 +1023,7 @@ func TestGlobalMCPPermissionsGrantCheckAndRevoke(t *testing.T) {
 	}
 	doc2 := readJSONFile(t, settingsPath)
 	perms2 := doc2["permissions"].(map[string]any)
-	if len(perms2["allow"].([]any)) != 2 || len(perms2["ask"].([]any)) != 2 {
+	if len(perms2["allow"].([]any)) != 3 || len(perms2["ask"].([]any)) != 4 {
 		t.Fatalf("duplicate rules added on second grant: %#v", perms2)
 	}
 
@@ -1671,7 +1671,9 @@ func TestNormalizedFrontmatterPreservesDoctorOK(t *testing.T) {
 	t.Setenv("HOME", fakeHome)
 
 	if _, err := Init(ws, InitOptions{
-		LookPath: fakeLookPath(map[string]string{"agy": "/bin/agy", "engram": "/bin/engram"}),
+		AllowGlobalMCP: true,
+		HomeDir:        fakeHome,
+		LookPath:       fakeLookPath(map[string]string{"agy": "/bin/agy", "engram": "/bin/engram"}),
 	}); err != nil {
 		t.Fatalf("Init: %v", err)
 	}
@@ -2402,10 +2404,10 @@ func TestGlobalAppMCPPermissionsGrantCheckAndRevoke(t *testing.T) {
 		t.Errorf("userSettings fields lost: %#v", us)
 	}
 	grants := us["globalPermissionGrants"].(map[string]any)
-	if gotAllow := grants["allow"].([]any); len(gotAllow) != 2 || gotAllow[0] != "Bash(ls)" || gotAllow[1] != "mcp(odd-agy/*)" {
+	if gotAllow := grants["allow"].([]any); len(gotAllow) != 3 || gotAllow[0] != "Bash(ls)" || gotAllow[1] != "mcp(odd-agy/*)" || gotAllow[2] != "mcp(engram/*)" {
 		t.Errorf("allow = %#v", gotAllow)
 	}
-	if gotAsk := grants["ask"].([]any); len(gotAsk) != 2 || gotAsk[0] != "Bash(git push)" || gotAsk[1] != "mcp(odd-agy/odd_review_consent)" {
+	if gotAsk := grants["ask"].([]any); len(gotAsk) != 4 || gotAsk[0] != "Bash(git push)" || gotAsk[1] != "mcp(odd-agy/odd_review_consent)" || gotAsk[2] != "mcp(odd-agy/odd_review_abandon)" || gotAsk[3] != "mcp(odd-agy/odd_review_recover)" {
 		t.Errorf("ask = %#v", gotAsk)
 	}
 	if gotDeny := grants["deny"].([]any); len(gotDeny) != 1 || gotDeny[0] != "Bash(rm -rf *)" {
@@ -2706,6 +2708,380 @@ func TestEnableAndDisableGlobalMCPPreflightAcrossAllThreeFiles(t *testing.T) {
 		}
 		if reg, cmd, err := GlobalMCPServerRegistered(home); err != nil || !reg || cmd != "/opt/odd-agy" {
 			t.Fatalf("GlobalMCPServerRegistered = (%t, %q, %v)", reg, cmd, err)
+		}
+	})
+}
+
+func TestGlobalEngramMCPRegistrationAndDoctorCheck(t *testing.T) {
+	// 1. When engram is on PATH, EnableGlobalMCP registers engram alongside odd-agy and DisableGlobalMCP removes it cleanly.
+	t.Run("registers_managed_engram_and_revokes_only_managed", func(t *testing.T) {
+		home := t.TempDir()
+		binDir := t.TempDir()
+		engramBin := filepath.Join(binDir, "engram")
+		if err := os.WriteFile(engramBin, []byte("#!/bin/sh\nexit 0\n"), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		t.Setenv("PATH", binDir)
+
+		permRes, regRes, err := EnableGlobalMCP(home, "/opt/odd-agy")
+		if err != nil {
+			t.Fatalf("EnableGlobalMCP: %v", err)
+		}
+		if !permRes.Enabled || !permRes.AppEnabled || !regRes.Registered {
+			t.Fatalf("unexpected EnableGlobalMCP results: perm=%+v reg=%+v", permRes, regRes)
+		}
+
+		mcpDoc := readJSONFile(t, GlobalMCPConfigPath(home))
+		servers := mcpDoc["mcpServers"].(map[string]any)
+		engramEntry, ok := servers["engram"].(map[string]any)
+		if !ok {
+			t.Fatalf("expected engram registered in ~/.gemini/config/mcp_config.json, got %#v", servers)
+		}
+		if engramEntry["command"] != "engram" {
+			t.Errorf("engram command = %v, want engram", engramEntry["command"])
+		}
+		engramArgs, _ := engramEntry["args"].([]any)
+		if len(engramArgs) != 1 || engramArgs[0] != "mcp" {
+			t.Errorf("engram args = %#v, want [mcp]", engramArgs)
+		}
+
+		// DisableGlobalMCP removes managed engram as well as odd-agy.
+		if _, _, err := DisableGlobalMCP(home); err != nil {
+			t.Fatalf("DisableGlobalMCP: %v", err)
+		}
+		afterDoc := readJSONFile(t, GlobalMCPConfigPath(home))
+		afterServers := afterDoc["mcpServers"].(map[string]any)
+		if _, hasEngram := afterServers["engram"]; hasEngram {
+			t.Fatalf("expected odd-agy-managed engram to be removed on DisableGlobalMCP, got %#v", afterServers)
+		}
+		if _, hasOdd := afterServers["odd-agy"]; hasOdd {
+			t.Fatalf("expected odd-agy removed on DisableGlobalMCP, got %#v", afterServers)
+		}
+	})
+
+	// 2. Pre-existing user-owned engram entry is preserved by both EnableGlobalMCP and DisableGlobalMCP.
+	t.Run("preserves_preexisting_user_owned_engram", func(t *testing.T) {
+		home := t.TempDir()
+		binDir := t.TempDir()
+		engramBin := filepath.Join(binDir, "engram")
+		if err := os.WriteFile(engramBin, []byte("#!/bin/sh\nexit 0\n"), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		t.Setenv("PATH", binDir)
+
+		mcpPath := GlobalMCPConfigPath(home)
+		if err := os.MkdirAll(filepath.Dir(mcpPath), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		writeJSONFile(t, mcpPath, map[string]any{
+			"mcpServers": map[string]any{
+				"engram": map[string]any{
+					"command": "/custom/engram",
+					"args":    []string{"mcp", "--port", "7777"},
+				},
+			},
+		})
+
+		if _, _, err := EnableGlobalMCP(home, "/opt/odd-agy"); err != nil {
+			t.Fatalf("EnableGlobalMCP: %v", err)
+		}
+		docAfterEnable := readJSONFile(t, mcpPath)
+		engramEnable := docAfterEnable["mcpServers"].(map[string]any)["engram"].(map[string]any)
+		if engramEnable["command"] != "/custom/engram" {
+			t.Fatalf("EnableGlobalMCP overwrote user-owned engram: %#v", engramEnable)
+		}
+
+		if _, _, err := DisableGlobalMCP(home); err != nil {
+			t.Fatalf("DisableGlobalMCP: %v", err)
+		}
+		docAfterDisable := readJSONFile(t, mcpPath)
+		serversAfterDisable := docAfterDisable["mcpServers"].(map[string]any)
+		engramDisable, ok := serversAfterDisable["engram"].(map[string]any)
+		if !ok || engramDisable["command"] != "/custom/engram" {
+			t.Fatalf("DisableGlobalMCP removed or altered user-owned engram: %#v", serversAfterDisable)
+		}
+	})
+
+	// 3. Doctor engram-mcp-registration check: warn when missing & engram on PATH, ok when registered, ok/skipped when engram absent.
+	t.Run("doctor_engram_mcp_registration_check", func(t *testing.T) {
+		ws := t.TempDir()
+		home := t.TempDir()
+		if _, err := Init(ws, InitOptions{
+			HomeDir:  home,
+			LookPath: fakeLookPath(map[string]string{"agy": "/bin/agy"}),
+		}); err != nil {
+			t.Fatalf("Init: %v", err)
+		}
+
+		findCheck := func(rep DoctorReport, name string) Check {
+			for _, c := range rep.Checks {
+				if c.Name == name {
+					return c
+				}
+			}
+			t.Fatalf("missing check %q in %+v", name, rep.Checks)
+			return Check{}
+		}
+
+		// engram NOT on PATH -> skipped/ok.
+		repNoEngram, err := Doctor(ws, DoctorOptions{
+			HomeDir:  home,
+			LookPath: fakeLookPath(map[string]string{"agy": "/bin/agy"}),
+		})
+		if err != nil {
+			t.Fatalf("Doctor no engram: %v", err)
+		}
+		cSkip := findCheck(repNoEngram, "engram-mcp-registration")
+		if cSkip.Status != CheckOK {
+			t.Errorf("engram-mcp-registration without engram = %+v, want CheckOK", cSkip)
+		}
+
+		// engram on PATH but missing from ~/.gemini/config/mcp_config.json -> warn with remediation.
+		repMissing, err := Doctor(ws, DoctorOptions{
+			HomeDir:  home,
+			LookPath: fakeLookPath(map[string]string{"agy": "/bin/agy", "engram": "/bin/engram"}),
+		})
+		if err != nil {
+			t.Fatalf("Doctor missing engram registration: %v", err)
+		}
+		cWarn := findCheck(repMissing, "engram-mcp-registration")
+		if cWarn.Status != CheckWarn || !strings.Contains(cWarn.Detail, "odd-agy permissions enable") {
+			t.Errorf("engram-mcp-registration missing = %+v, want CheckWarn mentioning 'odd-agy permissions enable'", cWarn)
+		}
+
+		// Enable global MCP with engram on PATH -> CheckOK.
+		binDir := t.TempDir()
+		if err := os.WriteFile(filepath.Join(binDir, "engram"), []byte("#!/bin/sh\nexit 0\n"), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		t.Setenv("PATH", binDir)
+		if _, _, err := EnableGlobalMCP(home, "odd-agy"); err != nil {
+			t.Fatalf("EnableGlobalMCP: %v", err)
+		}
+		repOK, err := Doctor(ws, DoctorOptions{
+			HomeDir:  home,
+			LookPath: fakeLookPath(map[string]string{"agy": "/bin/agy", "engram": "/bin/engram"}),
+		})
+		if err != nil {
+			t.Fatalf("Doctor registered: %v", err)
+		}
+		cOK := findCheck(repOK, "engram-mcp-registration")
+		if cOK.Status != CheckOK {
+			t.Errorf("engram-mcp-registration registered = %+v, want CheckOK", cOK)
+		}
+	})
+
+	// 4. Preflight rejects symlinked or corrupt global-mcp-managed.json with zero writes to ~/.gemini/.
+	t.Run("preflight_rejects_managed_metadata_symlink_and_corrupt_json", func(t *testing.T) {
+		for _, tc := range []string{"symlink", "corrupt"} {
+			t.Run(tc, func(t *testing.T) {
+				home := t.TempDir()
+				settingsPath := GlobalSettingsPath(home)
+				if err := os.MkdirAll(filepath.Dir(settingsPath), 0o755); err != nil {
+					t.Fatal(err)
+				}
+				const settingsOrig = "{\n  \"theme\": \"dark\"\n}\n"
+				if err := os.WriteFile(settingsPath, []byte(settingsOrig), 0o600); err != nil {
+					t.Fatal(err)
+				}
+
+				managedPath := GlobalMCPManagedPath(home)
+				if err := os.MkdirAll(filepath.Dir(managedPath), 0o700); err != nil {
+					t.Fatal(err)
+				}
+				if tc == "symlink" {
+					outside := filepath.Join(t.TempDir(), "outside.json")
+					if err := os.WriteFile(outside, []byte(`{}`), 0o600); err != nil {
+						t.Fatal(err)
+					}
+					if err := os.Symlink(outside, managedPath); err != nil {
+						t.Fatal(err)
+					}
+				} else {
+					if err := os.WriteFile(managedPath, []byte(`{"managedServers": `), 0o600); err != nil {
+						t.Fatal(err)
+					}
+				}
+
+				if _, _, err := EnableGlobalMCP(home, "odd-agy"); err == nil {
+					t.Fatalf("expected EnableGlobalMCP to fail on %s global-mcp-managed.json", tc)
+				}
+				if got, _ := os.ReadFile(settingsPath); string(got) != settingsOrig {
+					t.Fatalf("settings.json mutated despite %s managed metadata", tc)
+				}
+				if _, err := os.Stat(GlobalMCPConfigPath(home)); !errors.Is(err, os.ErrNotExist) {
+					t.Fatalf("mcp_config.json created despite %s managed metadata: err=%v", tc, err)
+				}
+			})
+		}
+	})
+
+	// 5. Blocker 1: stale managed engram pruned when absent + !engramOnPath, and EngramRegistered reflects live enabled entry.
+	t.Run("prunes_stale_managed_engram_and_computes_engram_registered_accurately", func(t *testing.T) {
+		home := t.TempDir()
+		binDir := t.TempDir()
+		if err := os.WriteFile(filepath.Join(binDir, "engram"), []byte("#!/bin/sh\nexit 0\n"), 0o755); err != nil {
+			t.Fatal(err)
+		}
+
+		// Step A: Register with engram on PATH -> engram managed & registered.
+		t.Setenv("PATH", binDir)
+		_, regA, err := EnableGlobalMCP(home, "/opt/odd-agy")
+		if err != nil {
+			t.Fatalf("EnableGlobalMCP with engram: %v", err)
+		}
+		if !regA.EngramRegistered || !regA.EngramManaged {
+			t.Fatalf("expected EngramRegistered=true EngramManaged=true, got %+v", regA)
+		}
+
+		// Step B: User deletes engram from mcp_config.json while engram is no longer on PATH, then re-enables.
+		mcpPath := GlobalMCPConfigPath(home)
+		writeJSONFile(t, mcpPath, map[string]any{
+			"mcpServers": map[string]any{},
+		})
+		t.Setenv("PATH", t.TempDir())
+		_, regB, err := EnableGlobalMCP(home, "/opt/odd-agy")
+		if err != nil {
+			t.Fatalf("EnableGlobalMCP without engram: %v", err)
+		}
+		if regB.EngramRegistered {
+			t.Fatalf("EngramRegistered = true when engram absent from mcp_config.json, want false (%+v)", regB)
+		}
+		if regB.EngramManaged {
+			t.Fatalf("EngramManaged = true when engram absent and not on PATH, want false (%+v)", regB)
+		}
+		if _, err := os.Stat(GlobalMCPManagedPath(home)); !errors.Is(err, os.ErrNotExist) {
+			t.Fatalf("expected stale global-mcp-managed.json pruned, stat err=%v", err)
+		}
+
+		// Step C: User later adds custom user-owned engram; DisableGlobalMCP must NOT delete it.
+		writeJSONFile(t, mcpPath, map[string]any{
+			"mcpServers": map[string]any{
+				"odd-agy": map[string]any{"command": "/opt/odd-agy", "args": []string{"mcp"}, "disabled": false},
+				"engram":  map[string]any{"command": "/user/custom-engram", "args": []string{"mcp"}},
+			},
+		})
+		if _, _, err := DisableGlobalMCP(home); err != nil {
+			t.Fatalf("DisableGlobalMCP: %v", err)
+		}
+		afterDoc := readJSONFile(t, mcpPath)
+		afterServers := afterDoc["mcpServers"].(map[string]any)
+		userEngram, ok := afterServers["engram"].(map[string]any)
+		if !ok || userEngram["command"] != "/user/custom-engram" {
+			t.Fatalf("DisableGlobalMCP deleted or altered user-owned engram after stale pruning: %#v", afterServers)
+		}
+
+		// Step D: Disabled user-owned engram -> EngramRegistered must be false (matching GlobalEngramMCPServerRegistered).
+		writeJSONFile(t, mcpPath, map[string]any{
+			"mcpServers": map[string]any{
+				"engram": map[string]any{"command": "/user/custom-engram", "args": []string{"mcp"}, "disabled": true},
+			},
+		})
+		_, regDisabled, err := EnableGlobalMCP(home, "/opt/odd-agy")
+		if err != nil {
+			t.Fatalf("EnableGlobalMCP with disabled user engram: %v", err)
+		}
+		if regDisabled.EngramRegistered {
+			t.Fatalf("EngramRegistered = true for disabled engram, want false (%+v)", regDisabled)
+		}
+		wantReg, _, _, err := GlobalEngramMCPServerRegistered(home)
+		if err != nil || wantReg != regDisabled.EngramRegistered {
+			t.Fatalf("EngramRegistered mismatch vs GlobalEngramMCPServerRegistered: (%t, %t, %v)", regDisabled.EngramRegistered, wantReg, err)
+		}
+		// Idempotent second EnableGlobalMCP (!mcpChanged && !managedChanged) also returns EngramRegistered=false.
+		_, regDisabled2, err := EnableGlobalMCP(home, "/opt/odd-agy")
+		if err != nil {
+			t.Fatalf("second EnableGlobalMCP with disabled user engram: %v", err)
+		}
+		if regDisabled2.Changed || regDisabled2.EngramRegistered {
+			t.Fatalf("second EnableGlobalMCP with disabled user engram = %+v, want Changed=false EngramRegistered=false", regDisabled2)
+		}
+	})
+
+	// 6. Blocker 2: non-object mcpServers.odd-agy / mcpServers.engram rejected in preflight; "engram": null replaced cleanly; fractional schemaVersion rejected.
+	t.Run("preflight_rejects_non_object_server_entries_and_replaces_null_engram", func(t *testing.T) {
+		for _, tc := range []struct {
+			name    string
+			servers map[string]any
+		}{
+			{name: "engram_string", servers: map[string]any{"engram": "bad"}},
+			{name: "engram_array", servers: map[string]any{"engram": []string{"engram"}}},
+			{name: "odd_agy_number", servers: map[string]any{"odd-agy": 42}},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				home := t.TempDir()
+				settingsPath := GlobalSettingsPath(home)
+				if err := os.MkdirAll(filepath.Dir(settingsPath), 0o755); err != nil {
+					t.Fatal(err)
+				}
+				const settingsOrig = "{\n  \"theme\": \"dark\"\n}\n"
+				if err := os.WriteFile(settingsPath, []byte(settingsOrig), 0o600); err != nil {
+					t.Fatal(err)
+				}
+				mcpPath := GlobalMCPConfigPath(home)
+				if err := os.MkdirAll(filepath.Dir(mcpPath), 0o755); err != nil {
+					t.Fatal(err)
+				}
+				writeJSONFile(t, mcpPath, map[string]any{"mcpServers": tc.servers})
+
+				if _, _, err := EnableGlobalMCP(home, "odd-agy"); err == nil {
+					t.Fatalf("expected EnableGlobalMCP to fail on non-object %s", tc.name)
+				}
+				if got, _ := os.ReadFile(settingsPath); string(got) != settingsOrig {
+					t.Fatalf("settings.json mutated despite non-object %s preflight failure", tc.name)
+				}
+			})
+		}
+
+		// Fractional schemaVersion 1.5 in global-mcp-managed.json must fail preflight with zero writes.
+		homeFrac := t.TempDir()
+		settingsFrac := GlobalSettingsPath(homeFrac)
+		if err := os.MkdirAll(filepath.Dir(settingsFrac), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		const settingsOrig = "{\n  \"theme\": \"dark\"\n}\n"
+		if err := os.WriteFile(settingsFrac, []byte(settingsOrig), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		managedFrac := GlobalMCPManagedPath(homeFrac)
+		if err := os.MkdirAll(filepath.Dir(managedFrac), 0o700); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(managedFrac, []byte(`{"schemaVersion": 1.5, "managedServers": ["engram"]}`), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		if _, _, err := EnableGlobalMCP(homeFrac, "odd-agy"); err == nil {
+			t.Fatalf("expected EnableGlobalMCP to reject fractional schemaVersion 1.5")
+		}
+		if got, _ := os.ReadFile(settingsFrac); string(got) != settingsOrig {
+			t.Fatalf("settings.json mutated despite fractional schemaVersion")
+		}
+
+		// "engram": null is treated as absent and replaced cleanly when engram is on PATH.
+		homeNull := t.TempDir()
+		binDir := t.TempDir()
+		if err := os.WriteFile(filepath.Join(binDir, "engram"), []byte("#!/bin/sh\nexit 0\n"), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		t.Setenv("PATH", binDir)
+		mcpNull := GlobalMCPConfigPath(homeNull)
+		if err := os.MkdirAll(filepath.Dir(mcpNull), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(mcpNull, []byte("{\n  \"mcpServers\": {\n    \"engram\": null\n  }\n}\n"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		_, regNull, err := EnableGlobalMCP(homeNull, "/opt/odd-agy")
+		if err != nil {
+			t.Fatalf("EnableGlobalMCP with null engram: %v", err)
+		}
+		if !regNull.EngramRegistered || !regNull.EngramManaged {
+			t.Fatalf("expected null engram replaced & managed, got %+v", regNull)
+		}
+		docNull := readJSONFile(t, mcpNull)
+		engramNull, ok := docNull["mcpServers"].(map[string]any)["engram"].(map[string]any)
+		if !ok || engramNull["command"] != "engram" {
+			t.Fatalf("null engram not replaced cleanly: %#v", docNull["mcpServers"])
 		}
 	})
 }

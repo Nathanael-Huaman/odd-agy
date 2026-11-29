@@ -20,9 +20,25 @@ const (
 
 	// MCPAllowRule permits odd-agy MCP tools without repeated prompts in Antigravity CLI.
 	MCPAllowRule = "mcp(odd-agy/*)"
+	// EngramMCPAllowRule permits engram MCP tools without repeated prompts in Antigravity CLI.
+	EngramMCPAllowRule = "mcp(engram/*)"
 	// MCPAskRule forces explicit human confirmation for odd_review_consent via Deny > Ask > Allow precedence.
 	MCPAskRule = "mcp(odd-agy/odd_review_consent)"
+	// MCPAskAbandonRule forces explicit human confirmation for odd_review_abandon via Deny > Ask > Allow precedence.
+	MCPAskAbandonRule = "mcp(odd-agy/odd_review_abandon)"
+	// MCPAskRecoverRule forces explicit human confirmation for odd_review_recover via Deny > Ask > Allow precedence.
+	MCPAskRecoverRule = "mcp(odd-agy/odd_review_recover)"
 )
+
+var (
+	globalAllowRules = []string{MCPAllowRule, EngramMCPAllowRule}
+	globalAskRules   = []string{MCPAskRule, MCPAskAbandonRule, MCPAskRecoverRule}
+)
+
+// GlobalMCPOptions configures optional dependencies for global MCP server registration.
+type GlobalMCPOptions struct {
+	LookPath func(string) (string, error)
+}
 
 // GlobalPermissionsResult summarizes a Grant or Revoke operation on
 // ~/.gemini/antigravity-cli/settings.json and/or ~/.gemini/config/config.json.
@@ -39,11 +55,13 @@ type GlobalPermissionsResult struct {
 
 // GlobalMCPRegistrationResult summarizes a Register or Unregister operation on ~/.gemini/config/mcp_config.json.
 type GlobalMCPRegistrationResult struct {
-	ConfigPath string
-	BackupPath string
-	Command    string
-	Changed    bool
-	Registered bool
+	ConfigPath       string
+	BackupPath       string
+	Command          string
+	Changed          bool
+	Registered       bool
+	EngramRegistered bool
+	EngramManaged    bool
 }
 
 // SessionSettingsPath returns the path to .agents/odd/agy-session-settings.json under workspaceRoot.
@@ -64,6 +82,11 @@ func GlobalAppConfigPath(homeDir string) string {
 // GlobalMCPConfigPath returns the path to <homeDir>/.gemini/config/mcp_config.json.
 func GlobalMCPConfigPath(homeDir string) string {
 	return filepath.Join(resolveHomeDir(homeDir), ".gemini", "config", "mcp_config.json")
+}
+
+// GlobalMCPManagedPath returns the path to <homeDir>/.config/odd-agy/global-mcp-managed.json.
+func GlobalMCPManagedPath(homeDir string) string {
+	return filepath.Join(resolveHomeDir(homeDir), ".config", "odd-agy", "global-mcp-managed.json")
 }
 
 // ResolveBinaryPath resolves the odd-agy command path from an explicit value,
@@ -100,8 +123,8 @@ func resolveHomeDir(homeDir string) string {
 func sessionSettingsBytes() ([]byte, error) {
 	payload := map[string]any{
 		"permissions": map[string]any{
-			"allow": []string{MCPAllowRule},
-			"ask":   []string{MCPAskRule},
+			"allow": slices.Clone(globalAllowRules),
+			"ask":   slices.Clone(globalAskRules),
 		},
 	}
 	data, err := json.MarshalIndent(payload, "", "  ")
@@ -151,13 +174,17 @@ func GrantGlobalMCPPermissions(homeDir string) (GlobalPermissionsResult, error) 
 	}
 
 	changed := !exists
-	if !containsRule(allow, MCPAllowRule) {
-		allow = append(allow, MCPAllowRule)
-		changed = true
+	for _, rule := range globalAllowRules {
+		if !containsRule(allow, rule) {
+			allow = append(allow, rule)
+			changed = true
+		}
 	}
-	if !containsRule(ask, MCPAskRule) {
-		ask = append(ask, MCPAskRule)
-		changed = true
+	for _, rule := range globalAskRules {
+		if !containsRule(ask, rule) {
+			ask = append(ask, rule)
+			changed = true
+		}
 	}
 
 	if !changed {
@@ -241,8 +268,8 @@ func RevokeGlobalMCPPermissions(homeDir string) (GlobalPermissionsResult, error)
 		return GlobalPermissionsResult{}, err
 	}
 
-	newAllow, allowRemoved := removeRule(allow, MCPAllowRule)
-	newAsk, askRemoved := removeRule(ask, MCPAskRule)
+	newAllow, allowRemoved := removeRules(allow, globalAllowRules)
+	newAsk, askRemoved := removeRules(ask, globalAskRules)
 	if !allowRemoved && !askRemoved {
 		return GlobalPermissionsResult{
 			SettingsPath: p,
@@ -320,7 +347,7 @@ func CheckGlobalMCPPermissions(homeDir string) (bool, error) {
 		return false, err
 	}
 
-	return containsRule(allow, MCPAllowRule) && containsRule(ask, MCPAskRule), nil
+	return containsAllRules(allow, globalAllowRules) && containsAllRules(ask, globalAskRules), nil
 }
 
 // GrantGlobalAppMCPPermissions ensures mcp(odd-agy/*) is in userSettings.globalPermissionGrants.allow
@@ -355,13 +382,17 @@ func GrantGlobalAppMCPPermissions(homeDir string) (GlobalPermissionsResult, erro
 	}
 
 	changed := !exists
-	if !containsRule(allow, MCPAllowRule) {
-		allow = append(allow, MCPAllowRule)
-		changed = true
+	for _, rule := range globalAllowRules {
+		if !containsRule(allow, rule) {
+			allow = append(allow, rule)
+			changed = true
+		}
 	}
-	if !containsRule(ask, MCPAskRule) {
-		ask = append(ask, MCPAskRule)
-		changed = true
+	for _, rule := range globalAskRules {
+		if !containsRule(ask, rule) {
+			ask = append(ask, rule)
+			changed = true
+		}
 	}
 
 	if !changed {
@@ -441,8 +472,8 @@ func RevokeGlobalAppMCPPermissions(homeDir string) (GlobalPermissionsResult, err
 		return GlobalPermissionsResult{}, err
 	}
 
-	newAllow, allowRemoved := removeRule(allow, MCPAllowRule)
-	newAsk, askRemoved := removeRule(ask, MCPAskRule)
+	newAllow, allowRemoved := removeRules(allow, globalAllowRules)
+	newAsk, askRemoved := removeRules(ask, globalAskRules)
 	if !allowRemoved && !askRemoved {
 		return GlobalPermissionsResult{
 			SettingsPath:  p,
@@ -532,7 +563,7 @@ func CheckGlobalAppMCPPermissions(homeDir string) (bool, error) {
 		return false, err
 	}
 
-	return containsRule(allow, MCPAllowRule) && containsRule(ask, MCPAskRule), nil
+	return containsAllRules(allow, globalAllowRules) && containsAllRules(ask, globalAskRules), nil
 }
 
 // GlobalMCPServerRegistered reports whether mcpServers["odd-agy"] is configured and enabled
@@ -565,34 +596,99 @@ func GlobalMCPServerRegistered(homeDir string) (registered bool, command string,
 	}
 
 	rawOdd, hasOdd := servers[ManagedMCPKey]
-	if !hasOdd || rawOdd == nil {
+	if !hasOdd {
 		return false, "", nil
 	}
-	odd, ok := rawOdd.(map[string]any)
-	if !ok {
-		return false, "", fmt.Errorf("%s: mcpServers.%s must be a JSON object", p, ManagedMCPKey)
+	_, enabled, cmd, err := isEnabledMCPServerEntry(rawOdd, p, ManagedMCPKey)
+	if err != nil {
+		return false, "", err
 	}
-	if disabled, ok := odd["disabled"].(bool); ok && disabled {
-		return false, "", nil
-	}
-	cmd, _ := odd["command"].(string)
-	cmd = strings.TrimSpace(cmd)
-	if cmd == "" {
+	if !enabled {
 		return false, "", nil
 	}
 	return true, cmd, nil
 }
 
-// RegisterGlobalMCPServer ensures mcpServers["odd-agy"] is registered in
-// <homeDir>/.gemini/config/mcp_config.json with command, args=["mcp"], and disabled=false.
-// Existing servers (such as "engram") and top-level keys are preserved, and existing files
-// are backed up with 0600 permissions before modification.
+// GlobalEngramMCPStatus reports whether mcpServers["engram"] is present (even if disabled),
+// enabled with a non-empty command, and whether it is tracked as managed by odd-agy.
+func GlobalEngramMCPStatus(homeDir string) (present bool, enabled bool, command string, managed bool, err error) {
+	hd := resolveHomeDir(homeDir)
+	if hd == "" {
+		return false, false, "", false, errors.New("home directory unavailable")
+	}
+	if err := checkGlobalMCPConfigSymlinks(hd); err != nil {
+		return false, false, "", false, err
+	}
+	if err := checkGlobalMCPManagedSymlinks(hd); err != nil {
+		return false, false, "", false, err
+	}
+
+	managedDoc, _, err := readGlobalMCPManaged(hd)
+	if err != nil {
+		return false, false, "", false, err
+	}
+	managed = slices.Contains(managedDoc.ManagedServers, EngramMCPKey)
+
+	p := GlobalMCPConfigPath(hd)
+	doc, exists, err := readJSONObject(p)
+	if err != nil {
+		return false, false, "", managed, err
+	}
+	if !exists {
+		return false, false, "", managed, nil
+	}
+	rawServers, hasServers := doc["mcpServers"]
+	if !hasServers || rawServers == nil {
+		return false, false, "", managed, nil
+	}
+	servers, ok := rawServers.(map[string]any)
+	if !ok {
+		return false, false, "", managed, fmt.Errorf("%s: mcpServers must be a JSON object", p)
+	}
+	rawEngram, hasEngram := servers[EngramMCPKey]
+	if !hasEngram {
+		return false, false, "", managed, nil
+	}
+	present, enabled, cmd, err := isEnabledMCPServerEntry(rawEngram, p, EngramMCPKey)
+	if err != nil {
+		return false, false, "", managed, err
+	}
+	return present, enabled, cmd, managed, nil
+}
+
+// GlobalEngramMCPServerRegistered reports whether mcpServers["engram"] is configured and enabled
+// in <homeDir>/.gemini/config/mcp_config.json without modifying disk, and whether it is tracked as managed by odd-agy.
+func GlobalEngramMCPServerRegistered(homeDir string) (registered bool, command string, managed bool, err error) {
+	_, enabled, cmd, managed, err := GlobalEngramMCPStatus(homeDir)
+	if err != nil {
+		return false, "", managed, err
+	}
+	if !enabled {
+		return false, "", managed, nil
+	}
+	return true, cmd, managed, nil
+}
+
+// RegisterGlobalMCPServer ensures mcpServers["odd-agy"] (and "engram" when available on PATH)
+// is registered in <homeDir>/.gemini/config/mcp_config.json.
 func RegisterGlobalMCPServer(homeDir, binaryPath string) (GlobalMCPRegistrationResult, error) {
+	return RegisterGlobalMCPServerWithOptions(homeDir, binaryPath, GlobalMCPOptions{})
+}
+
+// RegisterGlobalMCPServerWithOptions ensures mcpServers["odd-agy"] is registered in
+// <homeDir>/.gemini/config/mcp_config.json with command, args=["mcp"], and disabled=false,
+// and registers "engram": {"command": "engram", "args": ["mcp"]} when engram is on PATH and
+// no user-owned "engram" entry already exists. Existing servers and top-level keys are preserved,
+// and existing files are backed up with 0600 permissions before modification.
+func RegisterGlobalMCPServerWithOptions(homeDir, binaryPath string, opts GlobalMCPOptions) (GlobalMCPRegistrationResult, error) {
 	hd := resolveHomeDir(homeDir)
 	if hd == "" {
 		return GlobalMCPRegistrationResult{}, errors.New("home directory unavailable")
 	}
 	if err := checkGlobalMCPConfigSymlinks(hd); err != nil {
+		return GlobalMCPRegistrationResult{}, err
+	}
+	if err := checkGlobalMCPManagedSymlinks(hd); err != nil {
 		return GlobalMCPRegistrationResult{}, err
 	}
 	cmd := strings.TrimSpace(binaryPath)
@@ -613,6 +709,12 @@ func RegisterGlobalMCPServer(homeDir, binaryPath string) (GlobalMCPRegistrationR
 		}
 	}
 
+	managedState, managedExists, err := readGlobalMCPManaged(hd)
+	if err != nil {
+		return GlobalMCPRegistrationResult{}, err
+	}
+	wasEngramManaged := slices.Contains(managedState.ManagedServers, EngramMCPKey)
+
 	var servers map[string]any
 	if rawServers, hasServers := doc["mcpServers"]; hasServers && rawServers != nil {
 		typed, ok := rawServers.(map[string]any)
@@ -624,48 +726,113 @@ func RegisterGlobalMCPServer(homeDir, binaryPath string) (GlobalMCPRegistrationR
 		servers = map[string]any{}
 	}
 
-	if exists && isCanonicalOddMCPRegistration(servers[ManagedMCPKey], cmd) {
+	if _, _, _, err := isEnabledMCPServerEntry(servers[ManagedMCPKey], p, ManagedMCPKey); err != nil {
+		return GlobalMCPRegistrationResult{}, err
+	}
+	_, engramCurrentlyRegistered, _, err := isEnabledMCPServerEntry(servers[EngramMCPKey], p, EngramMCPKey)
+	if err != nil {
+		return GlobalMCPRegistrationResult{}, err
+	}
+
+	lookPathFn := opts.LookPath
+	if lookPathFn == nil {
+		lookPathFn = exec.LookPath
+	}
+	_, engramErr := lookPathFn("engram")
+	engramOnPath := engramErr == nil
+
+	oddMatches := exists && isCanonicalOddMCPRegistration(servers[ManagedMCPKey], cmd)
+	engramMatches := true
+	newEngramManaged := wasEngramManaged
+	rawEngram, hasEngramKey := servers[EngramMCPKey]
+	engramExistsInConfig := hasEngramKey && rawEngram != nil
+
+	if engramOnPath {
+		if !engramExistsInConfig {
+			engramMatches = false
+			newEngramManaged = true
+		} else if wasEngramManaged {
+			engramMatches = isCanonicalEngramMCPRegistration(rawEngram)
+			newEngramManaged = true
+		}
+	} else if !engramExistsInConfig {
+		newEngramManaged = false
+	}
+
+	managedChanged := newEngramManaged != wasEngramManaged
+	mcpChanged := !oddMatches || !engramMatches
+
+	if !mcpChanged && !managedChanged {
 		return GlobalMCPRegistrationResult{
-			ConfigPath: p,
-			Command:    cmd,
-			Changed:    false,
-			Registered: true,
+			ConfigPath:       p,
+			Command:          cmd,
+			Changed:          false,
+			Registered:       true,
+			EngramRegistered: engramCurrentlyRegistered,
+			EngramManaged:    newEngramManaged,
 		}, nil
 	}
 
 	var backupPath string
-	if exists {
-		backupPath, err = allocateSettingsBackupPath(p)
-		if err != nil {
+	if mcpChanged {
+		if exists {
+			backupPath, err = allocateSettingsBackupPath(p)
+			if err != nil {
+				return GlobalMCPRegistrationResult{}, err
+			}
+			if err := writeFileAtomic(backupPath, origBytes, 0o600); err != nil {
+				return GlobalMCPRegistrationResult{}, fmt.Errorf("write backup %s: %w", backupPath, err)
+			}
+		}
+
+		servers[ManagedMCPKey] = map[string]any{
+			"command":  cmd,
+			"args":     []string{"mcp"},
+			"disabled": false,
+		}
+		if engramOnPath && (!engramExistsInConfig || wasEngramManaged) {
+			servers[EngramMCPKey] = buildEngramMCPEntry()
+		}
+		doc["mcpServers"] = servers
+
+		if err := writeJSONAtomic(p, doc, 0o600); err != nil {
 			return GlobalMCPRegistrationResult{}, err
 		}
-		if err := writeFileAtomic(backupPath, origBytes, 0o600); err != nil {
-			return GlobalMCPRegistrationResult{}, fmt.Errorf("write backup %s: %w", backupPath, err)
+	}
+
+	if managedChanged || (newEngramManaged && !managedExists) {
+		if newEngramManaged {
+			if !slices.Contains(managedState.ManagedServers, EngramMCPKey) {
+				managedState.ManagedServers = append(managedState.ManagedServers, EngramMCPKey)
+			}
+			if err := writeGlobalMCPManaged(hd, managedState); err != nil {
+				return GlobalMCPRegistrationResult{}, err
+			}
+		} else if managedExists {
+			managedState.ManagedServers = removeString(managedState.ManagedServers, EngramMCPKey)
+			if err := writeGlobalMCPManaged(hd, managedState); err != nil {
+				return GlobalMCPRegistrationResult{}, err
+			}
 		}
 	}
 
-	servers[ManagedMCPKey] = map[string]any{
-		"command":  cmd,
-		"args":     []string{"mcp"},
-		"disabled": false,
-	}
-	doc["mcpServers"] = servers
-
-	if err := writeJSONAtomic(p, doc, 0o600); err != nil {
+	_, engramNowRegistered, _, err := isEnabledMCPServerEntry(servers[EngramMCPKey], p, EngramMCPKey)
+	if err != nil {
 		return GlobalMCPRegistrationResult{}, err
 	}
-
 	return GlobalMCPRegistrationResult{
-		ConfigPath: p,
-		BackupPath: backupPath,
-		Command:    cmd,
-		Changed:    true,
-		Registered: true,
+		ConfigPath:       p,
+		BackupPath:       backupPath,
+		Command:          cmd,
+		Changed:          mcpChanged,
+		Registered:       true,
+		EngramRegistered: engramNowRegistered,
+		EngramManaged:    newEngramManaged,
 	}, nil
 }
 
-// UnregisterGlobalMCPServer removes only mcpServers["odd-agy"] from
-// <homeDir>/.gemini/config/mcp_config.json while preserving all other servers and top-level keys.
+// UnregisterGlobalMCPServer removes mcpServers["odd-agy"] (and mcpServers["engram"] ONLY if managed by odd-agy)
+// from <homeDir>/.gemini/config/mcp_config.json while preserving all other servers and top-level keys.
 func UnregisterGlobalMCPServer(homeDir string) (GlobalMCPRegistrationResult, error) {
 	hd := resolveHomeDir(homeDir)
 	if hd == "" {
@@ -674,13 +841,28 @@ func UnregisterGlobalMCPServer(homeDir string) (GlobalMCPRegistrationResult, err
 	if err := checkGlobalMCPConfigSymlinks(hd); err != nil {
 		return GlobalMCPRegistrationResult{}, err
 	}
+	if err := checkGlobalMCPManagedSymlinks(hd); err != nil {
+		return GlobalMCPRegistrationResult{}, err
+	}
 	p := GlobalMCPConfigPath(hd)
+
+	managedState, managedExists, err := readGlobalMCPManaged(hd)
+	if err != nil {
+		return GlobalMCPRegistrationResult{}, err
+	}
+	engramManaged := slices.Contains(managedState.ManagedServers, EngramMCPKey)
 
 	doc, exists, err := readJSONObject(p)
 	if err != nil {
 		return GlobalMCPRegistrationResult{}, err
 	}
 	if !exists {
+		if managedExists && engramManaged {
+			managedState.ManagedServers = removeString(managedState.ManagedServers, EngramMCPKey)
+			if err := writeGlobalMCPManaged(hd, managedState); err != nil {
+				return GlobalMCPRegistrationResult{}, err
+			}
+		}
 		return GlobalMCPRegistrationResult{
 			ConfigPath: p,
 			Changed:    false,
@@ -690,6 +872,12 @@ func UnregisterGlobalMCPServer(homeDir string) (GlobalMCPRegistrationResult, err
 
 	rawServers, hasServers := doc["mcpServers"]
 	if !hasServers || rawServers == nil {
+		if managedExists && engramManaged {
+			managedState.ManagedServers = removeString(managedState.ManagedServers, EngramMCPKey)
+			if err := writeGlobalMCPManaged(hd, managedState); err != nil {
+				return GlobalMCPRegistrationResult{}, err
+			}
+		}
 		return GlobalMCPRegistrationResult{
 			ConfigPath: p,
 			Changed:    false,
@@ -700,11 +888,21 @@ func UnregisterGlobalMCPServer(homeDir string) (GlobalMCPRegistrationResult, err
 	if !ok {
 		return GlobalMCPRegistrationResult{}, fmt.Errorf("%s: mcpServers must be a JSON object", p)
 	}
-	if _, hasOdd := servers[ManagedMCPKey]; !hasOdd {
+	_, hasOdd := servers[ManagedMCPKey]
+	_, hasEngram := servers[EngramMCPKey]
+	removeEngram := engramManaged && hasEngram
+	if !hasOdd && !removeEngram {
+		if managedExists && engramManaged {
+			managedState.ManagedServers = removeString(managedState.ManagedServers, EngramMCPKey)
+			if err := writeGlobalMCPManaged(hd, managedState); err != nil {
+				return GlobalMCPRegistrationResult{}, err
+			}
+		}
 		return GlobalMCPRegistrationResult{
-			ConfigPath: p,
-			Changed:    false,
-			Registered: false,
+			ConfigPath:       p,
+			Changed:          false,
+			Registered:       false,
+			EngramRegistered: hasEngram,
 		}, nil
 	}
 
@@ -720,18 +918,33 @@ func UnregisterGlobalMCPServer(homeDir string) (GlobalMCPRegistrationResult, err
 		return GlobalMCPRegistrationResult{}, fmt.Errorf("write backup %s: %w", backupPath, err)
 	}
 
-	delete(servers, ManagedMCPKey)
+	if hasOdd {
+		delete(servers, ManagedMCPKey)
+	}
+	if removeEngram {
+		delete(servers, EngramMCPKey)
+	}
 	doc["mcpServers"] = servers
 
 	if err := writeJSONAtomic(p, doc, 0o600); err != nil {
 		return GlobalMCPRegistrationResult{}, err
 	}
 
+	if engramManaged {
+		managedState.ManagedServers = removeString(managedState.ManagedServers, EngramMCPKey)
+		if err := writeGlobalMCPManaged(hd, managedState); err != nil {
+			return GlobalMCPRegistrationResult{}, err
+		}
+	}
+
+	_, engramStillPresent := servers[EngramMCPKey]
 	return GlobalMCPRegistrationResult{
-		ConfigPath: p,
-		BackupPath: backupPath,
-		Changed:    true,
-		Registered: false,
+		ConfigPath:       p,
+		BackupPath:       backupPath,
+		Changed:          true,
+		Registered:       false,
+		EngramRegistered: engramStillPresent,
+		EngramManaged:    false,
 	}, nil
 }
 
@@ -784,17 +997,37 @@ func PreflightGlobalMCP(homeDir string) error {
 		return err
 	}
 	if rawServers, hasServers := mcpDoc["mcpServers"]; hasServers && rawServers != nil {
-		if _, ok := rawServers.(map[string]any); !ok {
+		servers, ok := rawServers.(map[string]any)
+		if !ok {
 			return fmt.Errorf("%s: mcpServers must be a JSON object", mcpPath)
 		}
+		for _, key := range []string{ManagedMCPKey, EngramMCPKey} {
+			if rawEntry, exists := servers[key]; exists && rawEntry != nil {
+				if _, ok := rawEntry.(map[string]any); !ok {
+					return fmt.Errorf("%s: mcpServers.%s must be a JSON object", mcpPath, key)
+				}
+			}
+		}
+	}
+
+	if err := checkGlobalMCPManagedSymlinks(hd); err != nil {
+		return err
+	}
+	if _, _, err := readGlobalMCPManaged(hd); err != nil {
+		return err
 	}
 	return nil
 }
 
-// EnableGlobalMCP performs two-phase global MCP activation:
-// Phase 1 preflights symlinks and schemas on settings.json, config.json, and mcp_config.json with zero writes;
-// Phase 2 grants CLI & Desktop App permissions and registers mcpServers["odd-agy"] with 0600 backups.
+// EnableGlobalMCP performs two-phase global MCP activation with default exec.LookPath.
 func EnableGlobalMCP(homeDir, binaryPath string) (GlobalPermissionsResult, GlobalMCPRegistrationResult, error) {
+	return EnableGlobalMCPWithOptions(homeDir, binaryPath, GlobalMCPOptions{})
+}
+
+// EnableGlobalMCPWithOptions performs two-phase global MCP activation:
+// Phase 1 preflights symlinks and schemas on settings.json, config.json, mcp_config.json, and managed metadata with zero writes;
+// Phase 2 grants CLI & Desktop App permissions and registers mcpServers["odd-agy"] (and "engram" when on PATH) with 0600 backups.
+func EnableGlobalMCPWithOptions(homeDir, binaryPath string, opts GlobalMCPOptions) (GlobalPermissionsResult, GlobalMCPRegistrationResult, error) {
 	if err := PreflightGlobalMCP(homeDir); err != nil {
 		return GlobalPermissionsResult{}, GlobalMCPRegistrationResult{}, err
 	}
@@ -811,7 +1044,7 @@ func EnableGlobalMCP(homeDir, binaryPath string) (GlobalPermissionsResult, Globa
 	permRes.AppChanged = appRes.AppChanged
 	permRes.AppEnabled = appRes.AppEnabled
 
-	regRes, err := RegisterGlobalMCPServer(homeDir, binaryPath)
+	regRes, err := RegisterGlobalMCPServerWithOptions(homeDir, binaryPath, opts)
 	if err != nil {
 		return permRes, GlobalMCPRegistrationResult{}, err
 	}
@@ -855,6 +1088,150 @@ func checkGlobalAppConfigSymlinks(hd string) error {
 
 func checkGlobalMCPConfigSymlinks(hd string) error {
 	return checkGlobalFilePathSymlinks(hd, ".gemini", "config", "mcp_config.json")
+}
+
+func checkGlobalMCPManagedSymlinks(hd string) error {
+	return checkGlobalFilePathSymlinks(hd, ".config", "odd-agy", "global-mcp-managed.json")
+}
+
+type globalMCPManagedState struct {
+	SchemaVersion  int      `json:"schemaVersion"`
+	ManagedServers []string `json:"managedServers"`
+}
+
+func readGlobalMCPManaged(hd string) (globalMCPManagedState, bool, error) {
+	p := GlobalMCPManagedPath(hd)
+	doc, exists, err := readJSONObject(p)
+	if err != nil {
+		return globalMCPManagedState{}, false, err
+	}
+	if !exists {
+		return globalMCPManagedState{SchemaVersion: ManifestSchemaVersion}, false, nil
+	}
+	if rawVer, hasVer := doc["schemaVersion"]; hasVer && rawVer != nil {
+		ver, ok := rawVer.(float64)
+		if !ok || ver != float64(ManifestSchemaVersion) {
+			return globalMCPManagedState{}, true, fmt.Errorf("%s: invalid schemaVersion", p)
+		}
+	}
+	var managed []string
+	if rawServers, has := doc["managedServers"]; has && rawServers != nil {
+		arr, ok := rawServers.([]any)
+		if !ok {
+			return globalMCPManagedState{}, true, fmt.Errorf("%s: managedServers must be a JSON array", p)
+		}
+		for _, item := range arr {
+			s, ok := item.(string)
+			if !ok {
+				return globalMCPManagedState{}, true, fmt.Errorf("%s: managedServers items must be strings", p)
+			}
+			if s != "" && !slices.Contains(managed, s) {
+				managed = append(managed, s)
+			}
+		}
+	}
+	return globalMCPManagedState{
+		SchemaVersion:  ManifestSchemaVersion,
+		ManagedServers: managed,
+	}, true, nil
+}
+
+func writeGlobalMCPManaged(hd string, st globalMCPManagedState) error {
+	p := GlobalMCPManagedPath(hd)
+	if len(st.ManagedServers) == 0 {
+		if err := os.Remove(p); err != nil && !errors.Is(err, os.ErrNotExist) {
+			return fmt.Errorf("remove %s: %w", p, err)
+		}
+		return nil
+	}
+	dir := filepath.Dir(p)
+	if err := os.MkdirAll(filepath.Dir(dir), 0o755); err != nil {
+		return fmt.Errorf("create directory %s: %w", filepath.Dir(dir), err)
+	}
+	if _, err := os.Lstat(dir); errors.Is(err, os.ErrNotExist) {
+		if err := os.Mkdir(dir, 0o700); err != nil {
+			return fmt.Errorf("create directory %s: %w", dir, err)
+		}
+	}
+	if err := os.Chmod(dir, 0o700); err != nil {
+		return fmt.Errorf("chmod directory %s: %w", dir, err)
+	}
+	st.SchemaVersion = ManifestSchemaVersion
+	return writeJSONAtomic(p, st, 0o600)
+}
+
+func isEnabledMCPServerEntry(raw any, filePath, key string) (present bool, enabled bool, command string, err error) {
+	if raw == nil {
+		return false, false, "", nil
+	}
+	entry, ok := raw.(map[string]any)
+	if !ok {
+		return false, false, "", fmt.Errorf("%s: mcpServers.%s must be a JSON object", filePath, key)
+	}
+	if disabled, ok := entry["disabled"].(bool); ok && disabled {
+		return true, false, "", nil
+	}
+	cmd, _ := entry["command"].(string)
+	cmd = strings.TrimSpace(cmd)
+	if cmd == "" {
+		return true, false, "", nil
+	}
+	return true, true, cmd, nil
+}
+
+func isCanonicalEngramMCPRegistration(raw any) bool {
+	entry, ok := raw.(map[string]any)
+	if !ok || len(entry) != 2 {
+		return false
+	}
+	cmd, ok := entry["command"].(string)
+	if !ok || cmd != "engram" {
+		return false
+	}
+	switch args := entry["args"].(type) {
+	case []any:
+		if len(args) != 1 {
+			return false
+		}
+		s, ok := args[0].(string)
+		return ok && s == "mcp"
+	case []string:
+		return len(args) == 1 && args[0] == "mcp"
+	default:
+		return false
+	}
+}
+
+func containsAllRules(rules []any, targets []string) bool {
+	for _, t := range targets {
+		if !containsRule(rules, t) {
+			return false
+		}
+	}
+	return true
+}
+
+func removeRules(rules []any, targets []string) ([]any, bool) {
+	out := slices.Clone(rules)
+	anyRemoved := false
+	for _, t := range targets {
+		var removed bool
+		out, removed = removeRule(out, t)
+		if removed {
+			anyRemoved = true
+		}
+	}
+	return out, anyRemoved
+}
+
+func removeString(list []string, target string) []string {
+	out := make([]string, 0, len(list))
+	for _, s := range list {
+		if s != target {
+			out = append(out, s)
+		}
+	}
+	return out
 }
 
 func checkGlobalFilePathSymlinks(hd string, parts ...string) error {

@@ -221,7 +221,9 @@ func Init(workspaceRoot string, opts InitOptions) (InitResult, error) {
 		ManifestPath:    ".agents/odd/.managed-manifest.json",
 	}
 	if opts.AllowGlobalMCP {
-		permRes, regRes, err := EnableGlobalMCP(opts.HomeDir, ResolveBinaryPath(opts.BinaryCommand))
+		permRes, regRes, err := EnableGlobalMCPWithOptions(opts.HomeDir, ResolveBinaryPath(opts.BinaryCommand), GlobalMCPOptions{
+			LookPath: opts.LookPath,
+		})
 		if err != nil {
 			return InitResult{}, fmt.Errorf("enable global MCP: %w", err)
 		}

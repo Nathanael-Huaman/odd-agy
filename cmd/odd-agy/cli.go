@@ -508,6 +508,11 @@ func runPermissions(args []string, stdout, stderr io.Writer) int {
 			fmt.Fprintf(stderr, "odd-agy permissions status: %v\n", err)
 			return exitError
 		}
+		engramReg, engramCmd, engramManaged, err := installer.GlobalEngramMCPServerRegistered("")
+		if err != nil {
+			fmt.Fprintf(stderr, "odd-agy permissions status: %v\n", err)
+			return exitError
+		}
 		permState := "disabled"
 		if enabled {
 			permState = "enabled"
@@ -520,14 +525,25 @@ func runPermissions(args []string, stdout, stderr io.Writer) int {
 		if registered {
 			regState = fmt.Sprintf("registered command=%s", regCmd)
 		}
+		engramState := "unregistered"
+		if engramReg {
+			ownership := "user-owned"
+			if engramManaged {
+				ownership = "managed"
+			}
+			engramState = fmt.Sprintf("registered command=%s (%s)", engramCmd, ownership)
+		}
 		fmt.Fprintf(stdout, "global CLI MCP permissions: %s (%s)\n", permState, installer.GlobalSettingsPath(""))
 		fmt.Fprintf(stdout, "global Desktop App MCP permissions: %s (%s)\n", appPermState, installer.GlobalAppConfigPath(""))
 		fmt.Fprintf(stdout, "global MCP registration: %s (%s)\n", regState, installer.GlobalMCPConfigPath(""))
+		fmt.Fprintf(stdout, "global Engram MCP registration: %s (%s)\n", engramState, installer.GlobalMCPConfigPath(""))
 		return exitOK
 
 	case "enable", "allow-mcp":
 		resolvedBin := installer.ResolveBinaryPath(binaryPath)
-		permRes, regRes, err := installer.EnableGlobalMCP("", resolvedBin)
+		permRes, regRes, err := installer.EnableGlobalMCPWithOptions("", resolvedBin, installer.GlobalMCPOptions{
+			LookPath: lookPath,
+		})
 		if err != nil {
 			fmt.Fprintf(stderr, "odd-agy permissions %s: %v\n", sub, err)
 			return exitError
@@ -540,7 +556,7 @@ func runPermissions(args []string, stdout, stderr io.Writer) int {
 		if permRes.AppBackupPath != "" {
 			fmt.Fprintf(stdout, " appBackup=%s", permRes.AppBackupPath)
 		}
-		fmt.Fprintf(stdout, "; mcpConfig=%s command=%s changed=%t", regRes.ConfigPath, regRes.Command, regRes.Changed)
+		fmt.Fprintf(stdout, "; mcpConfig=%s command=%s engramRegistered=%t changed=%t", regRes.ConfigPath, regRes.Command, regRes.EngramRegistered, regRes.Changed)
 		if regRes.BackupPath != "" {
 			fmt.Fprintf(stdout, " mcpBackup=%s", regRes.BackupPath)
 		}

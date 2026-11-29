@@ -117,6 +117,9 @@ func handleSessionStart(in InvocationInput) (InvocationOutput, error) {
 		tasksSummary,
 		openTodos,
 	)
+	if len(openTaskFiles) > 0 || isEngramConfigured(workspace) {
+		msg += " | engramResume: run mem_context -> project-scoped mem_search -> mem_get_observation and reconcile with odd/tasks/*.md"
+	}
 
 	return InvocationOutput{
 		InjectSteps: []InjectStep{{
@@ -307,6 +310,35 @@ func scanOpenTaskFiles(workspace string) ([]string, error) {
 	}
 	sort.Strings(open)
 	return open, nil
+}
+
+func isEngramConfigured(workspace string) bool {
+	mcpPath := filepath.Join(workspace, ".agents", "mcp_config.json")
+	data, err := os.ReadFile(mcpPath)
+	if err != nil {
+		return false
+	}
+	var doc map[string]any
+	if err := json.Unmarshal(data, &doc); err != nil {
+		return false
+	}
+	servers, ok := doc["mcpServers"].(map[string]any)
+	if !ok {
+		return false
+	}
+	rawEngram, ok := servers["engram"]
+	if !ok || rawEngram == nil {
+		return false
+	}
+	engramEntry, ok := rawEngram.(map[string]any)
+	if !ok {
+		return false
+	}
+	if disabled, ok := engramEntry["disabled"].(bool); ok && disabled {
+		return false
+	}
+	cmd, _ := engramEntry["command"].(string)
+	return strings.TrimSpace(cmd) != ""
 }
 
 func filterOpenTodos(tasks []todo.Task) []todo.Task {

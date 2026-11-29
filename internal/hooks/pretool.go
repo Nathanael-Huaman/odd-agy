@@ -30,6 +30,16 @@ func handlePreToolUse(in PreToolUseInput) (PreToolUseOutput, error) {
 				Decision: DecisionForceAsk,
 				Reason:   "RDD review consent requires explicit human approval (granted or declined).",
 			}, nil
+		case "odd_review_abandon":
+			return PreToolUseOutput{
+				Decision: DecisionForceAsk,
+				Reason:   "Abandoning an RDD review lineage requires explicit human approval.",
+			}, nil
+		case "odd_review_recover":
+			return PreToolUseOutput{
+				Decision: DecisionForceAsk,
+				Reason:   "Recovering/releasing an RDD review lineage requires explicit human approval.",
+			}, nil
 		case "todo", "odd_review_assess", "odd_review_scope", "odd_review_status", "odd_external_profiles", "odd_external_status":
 			return PreToolUseOutput{Decision: DecisionAutoApprove}, nil
 		case "odd_review_mode":
@@ -49,6 +59,17 @@ func handlePreToolUse(in PreToolUseInput) (PreToolUseOutput, error) {
 			}
 		}
 		return PreToolUseOutput{Decision: DecisionAllow}, nil
+	}
+
+	if engramTool, ok := resolveEngramMCPTool(in.ToolCall.Name, in.ToolCall.Args); ok {
+		switch engramTool {
+		case "mem_search", "mem_context", "mem_get_observation", "mem_current_project", "mem_doctor", "mem_suggest_topic_key":
+			return PreToolUseOutput{Decision: DecisionAutoApprove}, nil
+		case "mem_save", "mem_update", "mem_session_summary", "mem_capture_passive", "mem_session_end", "mem_review", "mem_judge", "mem_save_prompt":
+			return PreToolUseOutput{Decision: DecisionAllow}, nil
+		default:
+			return PreToolUseOutput{Decision: DecisionAllow}, nil
+		}
 	}
 
 	toolName := strings.ToLower(strings.TrimSpace(in.ToolCall.Name))
@@ -1182,6 +1203,46 @@ func resolveOddAgyMCPTool(rawToolName string, args map[string]any) (toolName str
 		}
 	}
 	return "", false, false
+}
+
+func resolveEngramMCPTool(rawToolName string, args map[string]any) (toolName string, ok bool) {
+	trimmed := strings.TrimSpace(rawToolName)
+	if strings.HasPrefix(trimmed, "McpEngram") {
+		rest := strings.TrimPrefix(trimmed, "McpEngram")
+		if len(rest) > 0 && rest[0] >= 'A' && rest[0] <= 'Z' && isASCIIAlnum(rest) {
+			return pascalToSnake(rest), true
+		}
+		return "", false
+	}
+
+	lower := strings.ToLower(trimmed)
+	switch {
+	case strings.HasPrefix(lower, "engram/"):
+		name := strings.TrimSpace(strings.TrimPrefix(lower, "engram/"))
+		if name != "" {
+			return name, true
+		}
+	case strings.HasPrefix(lower, "mcp_engram_"):
+		name := strings.TrimSpace(strings.TrimPrefix(lower, "mcp_engram_"))
+		if name != "" {
+			return name, true
+		}
+	case lower == "call_mcp_tool":
+		server := strings.ToLower(strings.TrimSpace(getStringArg(args, "ServerName")))
+		if server == "" {
+			server = strings.ToLower(strings.TrimSpace(getStringArg(args, "server_name")))
+		}
+		if server == "engram" {
+			name := strings.ToLower(strings.TrimSpace(getStringArg(args, "ToolName")))
+			if name == "" {
+				name = strings.ToLower(strings.TrimSpace(getStringArg(args, "tool_name")))
+			}
+			if name != "" {
+				return name, true
+			}
+		}
+	}
+	return "", false
 }
 
 func isASCIIAlnum(s string) bool {

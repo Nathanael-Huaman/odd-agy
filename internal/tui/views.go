@@ -266,7 +266,7 @@ func (m Model) renderProviders(b *strings.Builder) {
 
 func (m Model) renderActions(b *strings.Builder) {
 	globalMCPAction := "Allow MCP globally (~/.gemini)"
-	if m.globalPermsEnabled && m.globalAppPermsEnabled && m.globalMCPRegistered {
+	if m.globalMCPToggleIsEnabled() {
 		globalMCPAction = "Revoke global MCP rule & registration"
 	}
 	actions := []string{
@@ -295,10 +295,25 @@ func (m Model) renderActions(b *strings.Builder) {
 	if m.globalMCPRegistered {
 		regState = fmt.Sprintf("registered (command=%s)", m.globalMCPCommand)
 	}
+	engramState := "not registered"
+	if m.globalEngramRegistered {
+		ownership := "user-owned"
+		if m.globalEngramManaged {
+			ownership = "managed"
+		}
+		engramState = fmt.Sprintf("registered (command=%s, %s)", m.globalEngramCommand, ownership)
+	} else if m.globalEngramPresent {
+		ownership := "user-owned"
+		if m.globalEngramManaged {
+			ownership = "managed"
+		}
+		engramState = fmt.Sprintf("disabled (%s)", ownership)
+	}
 	b.WriteString("Global ~/.gemini/ Status:\n")
 	b.WriteString(fmt.Sprintf("  CLI Perms   (%s): %s\n", installer.GlobalSettingsPath(m.opts.HomeDir), permState))
 	b.WriteString(fmt.Sprintf("  App Perms   (%s): %s\n", installer.GlobalAppConfigPath(m.opts.HomeDir), appPermState))
 	b.WriteString(fmt.Sprintf("  MCP server  (%s): %s\n", installer.GlobalMCPConfigPath(m.opts.HomeDir), regState))
+	b.WriteString(fmt.Sprintf("  Engram MCP  (%s): %s\n", installer.GlobalMCPConfigPath(m.opts.HomeDir), engramState))
 
 	if m.doctorReport != nil {
 		b.WriteByte('\n')
