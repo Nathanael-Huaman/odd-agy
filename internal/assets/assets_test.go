@@ -242,6 +242,16 @@ func TestRulesContractAndBudget(t *testing.T) {
 	if count := strings.Count(resumeSection, "mem_context"); count != 1 {
 		t.Errorf("odd-03-tracking.md Resume Protocol should reference mem_context once cleanly without repetition, got %d in %q", count, resumeSection)
 	}
+	idxUnknown := strings.Index(resumeSection, "unknown_project")
+	idxResumeSave := strings.Index(resumeSection, "mem_save")
+	if idxUnknown < 0 || idxResumeSave <= idxUnknown {
+		t.Errorf("odd-03-tracking.md Resume Protocol must document unknown_project -> mem_save fallback, got %q", resumeSection)
+	}
+	for _, needle := range []string{"brand-new", "empty initial state", "without retrying or blocking"} {
+		if !strings.Contains(strings.ToLower(resumeSection), needle) {
+			t.Errorf("odd-03-tracking.md Resume Protocol missing brand-new repo guidance %q: %q", needle, resumeSection)
+		}
+	}
 	idxTrackFeature := strings.Index(tracking, "chain_strategy=feature-branch-chain")
 	idxTrackMain := strings.Index(tracking, "chain_strategy=stacked-to-main")
 	idxTrackSingle := strings.Index(tracking, "delivery_strategy=single-pr")
@@ -616,6 +626,12 @@ func TestReviewAgentsAndSkillSchemaAlignment(t *testing.T) {
 	idxSingle := strings.Index(chainedPRSkill, "delivery_strategy=single-pr")
 	if idxFeature < 0 || idxMain <= idxFeature || idxSingle <= idxMain {
 		t.Errorf("skills/chained-pr/SKILL.md must preserve exact option order: feature-branch-chain -> stacked-to-main -> single-pr")
+	}
+	lowerChainedPR := strings.ToLower(chainedPRSkill)
+	for _, phrase := range []string{"functional slice", "implementation", "own tests", "implementation-only", "test-only"} {
+		if !strings.Contains(lowerChainedPR, phrase) {
+			t.Errorf("skills/chained-pr/SKILL.md missing slice-test pairing guidance %q", phrase)
+		}
 	}
 	for _, needle := range []string{
 		"odd_review_consent",

@@ -27,7 +27,7 @@ Persist durable project learnings (decisions with rationale, non-obvious root ca
    - **`unique`**: use that active project.
    - **`ambiguous` / `project_transition_conflict`**: inspect candidates via `mem_list_projects` or confirm with the user via `ask_question` to pick the intended workspace `project` (and advise `engram init <project>` when setting future scope).
    - **`no-project`**: confirm the workspace `project` via `mem_list_projects` or `ask_question` (or advise `engram init <project>`) before making project-scoped memory calls.
-   - Once resolved, run `mem_context(project)` -> project/feature-scoped `mem_search` -> `mem_get_observation`, and reconcile with `odd/tasks/<feature>.md`.
+   - Once resolved, run `mem_context(project)` -> project/feature-scoped `mem_search` -> `mem_get_observation`, and reconcile with `odd/tasks/<feature>.md`. In brand-new repositories with no saved Engram observations yet (if `mem_search` returns `unknown_project` or empty after `mem_current_project`), treat it as an empty initial state and proceed directly to `mem_save` without retrying or blocking.
 4. **Closure & Compaction Recovery**:
    - At significant closure or handoff, call `mem_session_summary` (`Goal`, `Instructions`, `Discoveries`, `Accomplished`, `Next Steps`, `Relevant Files`).
    - After compaction, save the compacted summary via `mem_session_summary` (when not already saved), then call `mem_context` before continuing.
