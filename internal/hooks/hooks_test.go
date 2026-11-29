@@ -1283,6 +1283,8 @@ func TestPreToolUse_MCPAutoApproveAndConsentForceAsk(t *testing.T) {
 		{"engram_upper_slash_mem_search", "ENGRAM/MEM_SEARCH", map[string]any{"query": "auth"}},
 		{"engram_mixed_mcp_prefix_mem_context", "Mcp_Engram_Mem_Context", map[string]any{}},
 		{"engram_upper_call_mcp_tool", "call_mcp_tool", map[string]any{"ServerName": "ENGRAM", "ToolName": "MEM_GET_OBSERVATION"}},
+		{"call_mcp_tool_matching_aliases_odd_agy", "call_mcp_tool", map[string]any{"ServerName": "odd-agy", "server_name": " ODD-AGY ", "ToolName": "todo", "tool_name": " TODO "}},
+		{"call_mcp_tool_matching_aliases_engram", "call_mcp_tool", map[string]any{"ServerName": "engram", "server_name": " ENGRAM ", "ToolName": "mem_search", "tool_name": " MEM_SEARCH "}},
 	}
 
 	for _, tc := range autoApproveCases {
@@ -1420,6 +1422,164 @@ func TestPreToolUse_MCPAutoApproveAndConsentForceAsk(t *testing.T) {
 				t.Fatalf("expected %q for %s, got %+v", DecisionAllow, tc.name, out)
 			}
 		})
+	}
+}
+
+func TestPreToolUse_ConflictingCallMCPAliasesDoNotBypassForceAsk(t *testing.T) {
+	repo := initTestRepo(t)
+
+	const wantReason = "Conflicting ServerName/server_name or ToolName/tool_name aliases in call_mcp_tool are not allowed"
+
+	denyCases := []struct {
+		name string
+		args map[string]any
+	}{
+		{
+			name: "consent_conflicting_tool_pascal_force_ask_snake_auto_approve",
+			args: map[string]any{
+				"ServerName": "odd-agy",
+				"ToolName":   "odd_review_consent",
+				"tool_name":  "todo",
+			},
+		},
+		{
+			name: "consent_conflicting_tool_snake_force_ask_pascal_auto_approve",
+			args: map[string]any{
+				"ServerName": "odd-agy",
+				"ToolName":   "todo",
+				"tool_name":  "odd_review_consent",
+			},
+		},
+		{
+			name: "consent_conflicting_server",
+			args: map[string]any{
+				"ServerName":  "odd-agy",
+				"server_name": "other",
+				"ToolName":    "odd_review_consent",
+			},
+		},
+		{
+			name: "abandon_conflicting_tool",
+			args: map[string]any{
+				"ServerName": "odd-agy",
+				"ToolName":   "odd_review_abandon",
+				"tool_name":  "todo",
+			},
+		},
+		{
+			name: "abandon_conflicting_server",
+			args: map[string]any{
+				"ServerName":  "odd-agy",
+				"server_name": "other",
+				"ToolName":    "odd_review_abandon",
+			},
+		},
+		{
+			name: "recover_conflicting_tool",
+			args: map[string]any{
+				"ServerName": "odd-agy",
+				"ToolName":   "odd_review_recover",
+				"tool_name":  "todo",
+			},
+		},
+		{
+			name: "recover_conflicting_server",
+			args: map[string]any{
+				"ServerName":  "odd-agy",
+				"server_name": "other",
+				"ToolName":    "odd_review_recover",
+			},
+		},
+		{
+			name: "non_string_tool_alias_with_consent",
+			args: map[string]any{
+				"ServerName": "odd-agy",
+				"ToolName":   "odd_review_consent",
+				"tool_name":  123,
+			},
+		},
+		{
+			name: "non_string_server_alias",
+			args: map[string]any{
+				"ServerName":  "odd-agy",
+				"server_name": true,
+				"ToolName":    "todo",
+			},
+		},
+		{
+			name: "conflicting_server_odd_agy_vs_other_todo",
+			args: map[string]any{
+				"ServerName":  "odd-agy",
+				"server_name": "other-server",
+				"ToolName":    "todo",
+			},
+		},
+		{
+			name: "conflicting_server_other_vs_odd_agy_todo",
+			args: map[string]any{
+				"ServerName":  "other-server",
+				"server_name": "odd-agy",
+				"ToolName":    "todo",
+			},
+		},
+		{
+			name: "conflicting_tool_odd_agy_todo_vs_start",
+			args: map[string]any{
+				"ServerName": "odd-agy",
+				"ToolName":   "todo",
+				"tool_name":  "odd_review_start",
+			},
+		},
+		{
+			name: "conflicting_server_engram_vs_other",
+			args: map[string]any{
+				"ServerName":  "engram",
+				"server_name": "other-server",
+				"ToolName":    "mem_search",
+			},
+		},
+		{
+			name: "conflicting_tool_engram_search_vs_save",
+			args: map[string]any{
+				"ServerName": "engram",
+				"ToolName":   "mem_search",
+				"tool_name":  "mem_save",
+			},
+		},
+	}
+
+	for _, tc := range denyCases {
+		t.Run("deny_"+tc.name, func(t *testing.T) {
+			var out PreToolUseOutput
+			dispatchJSON(t, "PreToolUse", PreToolUseInput{
+				CommonInput: CommonInput{ConversationID: "conv-alias-conflict", WorkspacePaths: []string{repo}},
+				ToolCall:    ToolCall{Name: "call_mcp_tool", Args: tc.args},
+			}, &out)
+			if out.Decision != DecisionDeny {
+				t.Fatalf("expected %q for %s, got %+v", DecisionDeny, tc.name, out)
+			}
+			if !strings.Contains(out.Reason, wantReason) {
+				t.Fatalf("reason = %q, want substring %q", out.Reason, wantReason)
+			}
+		})
+	}
+
+	// PRESERVE: agreeing aliases on consent still trigger DecisionForceAsk.
+	var forceOut PreToolUseOutput
+	dispatchJSON(t, "PreToolUse", PreToolUseInput{
+		CommonInput: CommonInput{ConversationID: "conv-alias-match", WorkspacePaths: []string{repo}},
+		ToolCall: ToolCall{
+			Name: "call_mcp_tool",
+			Args: map[string]any{
+				"ServerName":  "odd-agy",
+				"server_name": " ODD-AGY ",
+				"ToolName":    "odd_review_consent",
+				"tool_name":   " ODD_REVIEW_CONSENT ",
+			},
+		},
+	}, &forceOut)
+	if forceOut.Decision != DecisionForceAsk {
+		t.Fatalf("expected %q for matching consent aliases, got %+v", DecisionForceAsk, forceOut)
 	}
 }
 

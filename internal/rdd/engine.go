@@ -267,14 +267,19 @@ func (e *Engine) Start(req StartRequest) (StartResult, error) {
 	}, nil
 }
 
-// AnswerConsent records the human decision ("granted" or "declined") on a frozen lineage.
+// AnswerConsent records the human decision ("granted" or "declined") on a frozen lineage
+// for legacy callers that omit a consentBinding.
 func (e *Engine) AnswerConsent(lineageID, answer string) (LineageStatus, error) {
-	return e.AnswerConsentWithBinding(lineageID, answer, "")
+	return e.answerConsent(lineageID, answer, "", false)
 }
 
 // AnswerConsentWithBinding records the human decision ("granted" or "declined") on a frozen lineage,
-// verifying consentBinding in constant time when provided.
+// requiring and verifying consentBinding in constant time whenever the lineage has a persisted ConsentBinding.
 func (e *Engine) AnswerConsentWithBinding(lineageID, answer, consentBinding string) (LineageStatus, error) {
+	return e.answerConsent(lineageID, answer, consentBinding, true)
+}
+
+func (e *Engine) answerConsent(lineageID, answer, consentBinding string, requireBinding bool) (LineageStatus, error) {
 	e.mu.Lock()
 	defer e.mu.Unlock()
 
@@ -293,7 +298,18 @@ func (e *Engine) AnswerConsentWithBinding(lineageID, answer, consentBinding stri
 	if st.Status != StatusConsentRequired {
 		return LineageStatus{}, fmt.Errorf("lineage %s is in status %q, expected %q", lineageID, st.Status, StatusConsentRequired)
 	}
-	if consentBinding != "" {
+	if requireBinding {
+		if st.ConsentBinding != "" {
+			if strings.TrimSpace(consentBinding) == "" {
+				return LineageStatus{}, fmt.Errorf("consentBinding is required and must not be empty for lineage %s", lineageID)
+			}
+			if subtle.ConstantTimeCompare([]byte(consentBinding), []byte(st.ConsentBinding)) != 1 {
+				return LineageStatus{}, fmt.Errorf("consentBinding mismatch or stale for lineage %s", lineageID)
+			}
+		} else if consentBinding != "" {
+			return LineageStatus{}, fmt.Errorf("consentBinding mismatch or stale for lineage %s", lineageID)
+		}
+	} else if consentBinding != "" {
 		if st.ConsentBinding == "" || subtle.ConstantTimeCompare([]byte(consentBinding), []byte(st.ConsentBinding)) != 1 {
 			return LineageStatus{}, fmt.Errorf("consentBinding mismatch or stale for lineage %s", lineageID)
 		}
@@ -625,8 +641,8 @@ func (e *Engine) Abandon(lineageID, reason string) (AbandonResult, error) {
 	if st.Status == StatusClosed || st.Authority == AuthorityBurned {
 		return AbandonResult{}, fmt.Errorf("cannot abandon closed/burned lineage %s", lineageID)
 	}
-	if st.Status == StatusAbandoned || st.Status == StatusRecovered {
-		return AbandonResult{}, fmt.Errorf("lineage %s is already in status %q", lineageID, st.Status)
+	if st.Status == StatusDeclined || st.Status == StatusAbandoned || st.Status == StatusRecovered {
+		return AbandonResult{}, fmt.Errorf("lineage %s is already in terminal status %q", lineageID, st.Status)
 	}
 
 	prevStatus := st.Status
@@ -737,7 +753,7 @@ func (e *Engine) Recover(lineageID, reason string) (RecoverResult, error) {
 		if st.Status != StatusClosed && st.Status != StatusDeclined && st.Status != StatusAbandoned && st.Status != StatusRecovered {
 			issues = append(issues, fmt.Sprintf("stale non-terminal status %q", st.Status))
 		}
-		if len(issues) == 0 && (st.Status == StatusAbandoned || st.Status == StatusRecovered) {
+		if len(issues) == 0 && (st.Status == StatusDeclined || st.Status == StatusAbandoned || st.Status == StatusRecovered) {
 			return RecoverResult{}, fmt.Errorf("lineage %s is already terminal (%s) with no integrity issues", lineageID, st.Status)
 		}
 	}

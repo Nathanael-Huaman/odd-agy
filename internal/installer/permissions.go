@@ -800,17 +800,42 @@ func RegisterGlobalMCPServerWithOptions(homeDir, binaryPath string, opts GlobalM
 		}
 	}
 
+	rollbackMCPConfig := func() error {
+		if !mcpChanged {
+			return nil
+		}
+		if exists {
+			if rbErr := writeFileAtomic(p, origBytes, 0o600); rbErr != nil {
+				return rbErr
+			}
+			if backupPath != "" {
+				_ = os.Remove(backupPath)
+			}
+			return nil
+		}
+		if rbErr := os.Remove(p); rbErr != nil && !errors.Is(rbErr, os.ErrNotExist) {
+			return rbErr
+		}
+		return nil
+	}
+
 	if managedChanged || (newEngramManaged && !managedExists) {
 		if newEngramManaged {
 			if !slices.Contains(managedState.ManagedServers, EngramMCPKey) {
 				managedState.ManagedServers = append(managedState.ManagedServers, EngramMCPKey)
 			}
 			if err := writeGlobalMCPManaged(hd, managedState); err != nil {
+				if rbErr := rollbackMCPConfig(); rbErr != nil {
+					return GlobalMCPRegistrationResult{}, fmt.Errorf("%w (rollback %s failed: %v)", err, p, rbErr)
+				}
 				return GlobalMCPRegistrationResult{}, err
 			}
 		} else if managedExists {
 			managedState.ManagedServers = removeString(managedState.ManagedServers, EngramMCPKey)
 			if err := writeGlobalMCPManaged(hd, managedState); err != nil {
+				if rbErr := rollbackMCPConfig(); rbErr != nil {
+					return GlobalMCPRegistrationResult{}, fmt.Errorf("%w (rollback %s failed: %v)", err, p, rbErr)
+				}
 				return GlobalMCPRegistrationResult{}, err
 			}
 		}
@@ -891,6 +916,14 @@ func UnregisterGlobalMCPServer(homeDir string) (GlobalMCPRegistrationResult, err
 	_, hasOdd := servers[ManagedMCPKey]
 	_, hasEngram := servers[EngramMCPKey]
 	removeEngram := engramManaged && hasEngram
+	var engramEnabled bool
+	if !removeEngram {
+		var err error
+		_, engramEnabled, _, err = isEnabledMCPServerEntry(servers[EngramMCPKey], p, EngramMCPKey)
+		if err != nil {
+			return GlobalMCPRegistrationResult{}, err
+		}
+	}
 	if !hasOdd && !removeEngram {
 		if managedExists && engramManaged {
 			managedState.ManagedServers = removeString(managedState.ManagedServers, EngramMCPKey)
@@ -902,7 +935,7 @@ func UnregisterGlobalMCPServer(homeDir string) (GlobalMCPRegistrationResult, err
 			ConfigPath:       p,
 			Changed:          false,
 			Registered:       false,
-			EngramRegistered: hasEngram,
+			EngramRegistered: engramEnabled,
 		}, nil
 	}
 
@@ -937,13 +970,16 @@ func UnregisterGlobalMCPServer(homeDir string) (GlobalMCPRegistrationResult, err
 		}
 	}
 
-	_, engramStillPresent := servers[EngramMCPKey]
+	engramStillRegistered := false
+	if !removeEngram {
+		engramStillRegistered = engramEnabled
+	}
 	return GlobalMCPRegistrationResult{
 		ConfigPath:       p,
 		BackupPath:       backupPath,
 		Changed:          true,
 		Registered:       false,
-		EngramRegistered: engramStillPresent,
+		EngramRegistered: engramStillRegistered,
 		EngramManaged:    false,
 	}, nil
 }

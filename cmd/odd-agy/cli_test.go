@@ -1667,4 +1667,58 @@ func TestPermissionsRejectedSymlinkLeavesSettingsUnchanged(t *testing.T) {
 	})
 }
 
+func TestPermissionsStatusReportsDisabledEngramOwnership(t *testing.T) {
+	dir := t.TempDir()
+
+	t.Run("disabled_user_owned_engram", func(t *testing.T) {
+		fakeHome := t.TempDir()
+		t.Setenv("HOME", fakeHome)
+
+		mcpPath := installer.GlobalMCPConfigPath(fakeHome)
+		if err := os.MkdirAll(filepath.Dir(mcpPath), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(mcpPath, []byte(`{"mcpServers":{"engram":{"command":"/custom/engram","args":["mcp"],"disabled":true}}}`+"\n"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+
+		code, out, errOut := runCLI(t, dir, "permissions", "status")
+		if code != 0 || errOut != "" {
+			t.Fatalf("permissions status => code=%d out=%q err=%q", code, out, errOut)
+		}
+		if !strings.Contains(out, "disabled (user-owned)") {
+			t.Fatalf("expected 'disabled (user-owned)' in permissions status output:\n%s", out)
+		}
+	})
+
+	t.Run("disabled_managed_engram", func(t *testing.T) {
+		fakeHome := t.TempDir()
+		t.Setenv("HOME", fakeHome)
+
+		binDir := t.TempDir()
+		if err := os.WriteFile(filepath.Join(binDir, "engram"), []byte("#!/bin/sh\nexit 0\n"), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		t.Setenv("PATH", binDir)
+
+		code, _, errOut := runCLI(t, dir, "permissions", "enable", "--binary=/custom/odd-agy")
+		if code != 0 || errOut != "" {
+			t.Fatalf("permissions enable => code=%d err=%q", code, errOut)
+		}
+
+		mcpPath := installer.GlobalMCPConfigPath(fakeHome)
+		if err := os.WriteFile(mcpPath, []byte(`{"mcpServers":{"odd-agy":{"command":"/custom/odd-agy","args":["mcp"],"disabled":false},"engram":{"command":"engram","args":["mcp"],"disabled":true}}}`+"\n"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+
+		code, out, errOut := runCLI(t, dir, "permissions", "status")
+		if code != 0 || errOut != "" {
+			t.Fatalf("permissions status => code=%d out=%q err=%q", code, out, errOut)
+		}
+		if !strings.Contains(out, "disabled (managed)") {
+			t.Fatalf("expected 'disabled (managed)' in permissions status output:\n%s", out)
+		}
+	})
+}
+
 

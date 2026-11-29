@@ -3574,13 +3574,20 @@ func TestMCPRDDParityUntrackedScopeForecastConsentBindingAbandonRecover(t *testi
 		t.Fatalf("unexpected ConsentBinding: %q", startRes.ConsentBinding)
 	}
 
-	// Mismatched consentBinding fails closed.
-	if out, badErr := cli.callTool("odd_review_consent", map[string]any{
-		"lineageId":      startRes.LineageID,
-		"answer":         "granted",
-		"consentBinding": "sha256:bad",
-	}); !badErr {
-		t.Fatalf("expected error on mismatched consentBinding, got: %s", out)
+	// Explicit null, empty, whitespace, non-string, and mismatched consentBinding values all fail closed.
+	for _, badBinding := range []any{nil, "", "   ", 123, "sha256:bad"} {
+		if out, badErr := cli.callTool("odd_review_consent", map[string]any{
+			"lineageId":      startRes.LineageID,
+			"answer":         "granted",
+			"consentBinding": badBinding,
+		}); !badErr {
+			t.Fatalf("expected error on consentBinding=%#v, got: %s", badBinding, out)
+		}
+		if stOut, stErr := cli.callTool("odd_review_status", map[string]any{
+			"lineageId": startRes.LineageID,
+		}); stErr || !strings.Contains(stOut, rdd.StatusConsentRequired) {
+			t.Fatalf("expected status to remain consent_required after %#v (err=%v): %s", badBinding, stErr, stOut)
+		}
 	}
 
 	// Matching consentBinding succeeds; scope includes main.go + extra_a.go only.
@@ -3673,6 +3680,66 @@ func TestMCPRDDParityUntrackedScopeForecastConsentBindingAbandonRecover(t *testi
 		"reason":    "cannot recover closed",
 	}); !badErr {
 		t.Fatal("expected odd_review_recover on closed lineage to fail")
+	}
+
+	// 5. Legacy lineage (no persisted consentBinding): explicit "consentBinding": null fails WITHOUT mutating JSON on disk,
+	// while omitting consentBinding succeeds.
+	if err := os.WriteFile(filepath.Join(repo, "main.go"), []byte("package main\n\nfunc main() { println(11) }\n"), 0o644); err != nil {
+		t.Fatalf("edit main.go for legacy test: %v", err)
+	}
+	startLegacyOut, isErr := cli.callTool("odd_review_start", map[string]any{
+		"lenses":       []string{"risk"},
+		"lensesReason": "legacy null consentBinding immutability check",
+	})
+	if isErr {
+		t.Fatalf("odd_review_start legacy failed: %s", startLegacyOut)
+	}
+	var startLegacy rdd.StartResult
+	if err := json.Unmarshal([]byte(startLegacyOut), &startLegacy); err != nil {
+		t.Fatalf("unmarshal startLegacy: %v", err)
+	}
+	legacyPath := filepath.Join(repo, ".git", "odd-agy", "rdd", "lineages", startLegacy.LineageID+".json")
+	rawLegacy, err := os.ReadFile(legacyPath)
+	if err != nil {
+		t.Fatalf("read legacy lineage JSON: %v", err)
+	}
+	var legacyDoc map[string]any
+	if err := json.Unmarshal(rawLegacy, &legacyDoc); err != nil {
+		t.Fatalf("unmarshal legacy lineage JSON: %v", err)
+	}
+	delete(legacyDoc, "consentBinding")
+	origLegacyBytes, err := json.MarshalIndent(legacyDoc, "", "  ")
+	if err != nil {
+		t.Fatalf("marshal legacy lineage JSON: %v", err)
+	}
+	origLegacyBytes = append(origLegacyBytes, '\n')
+	if err := os.WriteFile(legacyPath, origLegacyBytes, 0o644); err != nil {
+		t.Fatalf("write legacy lineage JSON: %v", err)
+	}
+
+	if out, badErr := cli.callTool("odd_review_consent", map[string]any{
+		"lineageId":      startLegacy.LineageID,
+		"answer":         "granted",
+		"consentBinding": nil,
+	}); !badErr {
+		t.Fatalf("expected error for explicit null consentBinding on legacy lineage, got: %s", out)
+	}
+	afterNullBytes, err := os.ReadFile(legacyPath)
+	if err != nil {
+		t.Fatalf("read legacy lineage JSON after null consentBinding: %v", err)
+	}
+	if string(afterNullBytes) != string(origLegacyBytes) {
+		t.Fatalf("explicit null consentBinding mutated legacy lineage JSON:\ngot:\n%s\nwant:\n%s", afterNullBytes, origLegacyBytes)
+	}
+	if stOut, stErr := cli.callTool("odd_review_status", map[string]any{"lineageId": startLegacy.LineageID}); stErr || !strings.Contains(stOut, rdd.StatusConsentRequired) {
+		t.Fatalf("expected legacy lineage to remain consent_required after null consentBinding (err=%v): %s", stErr, stOut)
+	}
+	// PRESERVE: omitting consentBinding still succeeds on legacy lineage.
+	if out, okErr := cli.callTool("odd_review_consent", map[string]any{
+		"lineageId": startLegacy.LineageID,
+		"answer":    "granted",
+	}); okErr || !strings.Contains(out, rdd.StatusCollectingLenses) {
+		t.Fatalf("expected omitted consentBinding to succeed on legacy lineage (err=%v): %s", okErr, out)
 	}
 
 	_ = inW.Close()

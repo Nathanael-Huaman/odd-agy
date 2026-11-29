@@ -1408,3 +1408,41 @@ func TestProjectActionsGlobalMCPSymlinkRejectionDoesNotMutateSettings(t *testing
 	})
 }
 
+func TestGlobalMCPToggleIsEnabledNilLookPathFallback(t *testing.T) {
+	dir := t.TempDir()
+	home := t.TempDir()
+
+	// Point PATH to a temp dir containing a fake engram binary.
+	binDir := t.TempDir()
+	if err := os.WriteFile(filepath.Join(binDir, "engram"), []byte("#!/bin/sh\nexit 0\n"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("PATH", binDir)
+
+	// Enable global MCP permissions and odd-agy MCP server without engram in mcp_config.json.
+	if _, err := installer.GrantGlobalMCPPermissions(home); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := installer.GrantGlobalAppMCPPermissions(home); err != nil {
+		t.Fatal(err)
+	}
+	mcpPath := installer.GlobalMCPConfigPath(home)
+	if err := os.MkdirAll(filepath.Dir(mcpPath), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(mcpPath, []byte(`{"mcpServers":{"odd-agy":{"command":"odd-agy","args":["mcp"],"disabled":false}}}`+"\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	// Construct Model with Options.LookPath == nil directly to verify exec.LookPath fallback.
+	m := Model{
+		cwd:  dir,
+		opts: Options{HomeDir: home},
+	}
+	m.reload()
+
+	if m.globalMCPToggleIsEnabled() {
+		t.Fatalf("globalMCPToggleIsEnabled() = true when Options.LookPath is nil, engram is on PATH, and engram is missing from mcp_config.json; want false")
+	}
+}
+

@@ -508,7 +508,7 @@ func runPermissions(args []string, stdout, stderr io.Writer) int {
 			fmt.Fprintf(stderr, "odd-agy permissions status: %v\n", err)
 			return exitError
 		}
-		engramReg, engramCmd, engramManaged, err := installer.GlobalEngramMCPServerRegistered("")
+		engramPresent, engramReg, engramCmd, engramManaged, err := installer.GlobalEngramMCPStatus("")
 		if err != nil {
 			fmt.Fprintf(stderr, "odd-agy permissions status: %v\n", err)
 			return exitError
@@ -532,6 +532,12 @@ func runPermissions(args []string, stdout, stderr io.Writer) int {
 				ownership = "managed"
 			}
 			engramState = fmt.Sprintf("registered command=%s (%s)", engramCmd, ownership)
+		} else if engramPresent {
+			ownership := "user-owned"
+			if engramManaged {
+				ownership = "managed"
+			}
+			engramState = fmt.Sprintf("disabled (%s)", ownership)
 		}
 		fmt.Fprintf(stdout, "global CLI MCP permissions: %s (%s)\n", permState, installer.GlobalSettingsPath(""))
 		fmt.Fprintf(stdout, "global Desktop App MCP permissions: %s (%s)\n", appPermState, installer.GlobalAppConfigPath(""))
