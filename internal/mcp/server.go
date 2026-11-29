@@ -1599,6 +1599,57 @@ func buildReviewLensPrompt(lineageID, lens, role string) string {
 	)
 }
 
+type externalTaskResponse struct {
+	TaskID             string              `json:"taskId"`
+	Role               string              `json:"role"`
+	Provider           string              `json:"provider,omitempty"`
+	Model              string              `json:"model,omitempty"`
+	Compatibility      string              `json:"compatibility,omitempty"`
+	AllowedSurfaces    []string            `json:"allowedSurfaces,omitempty"`
+	LineageID          string              `json:"lineageId,omitempty"`
+	SubmittedToLineage bool                `json:"submittedToLineage,omitempty"`
+	MessageCount       int                 `json:"messageCount"`
+	Messages           []llm.Message       `json:"messages,omitempty"`
+	Turns              int                 `json:"turns"`
+	Usage              llm.Usage           `json:"usage"`
+	Status             string              `json:"status"`
+	FinalResponse      string              `json:"finalResponse,omitempty"`
+	NativeFallback     *llm.NativeFallback `json:"nativeFallback,omitempty"`
+	NextAction         string              `json:"nextAction,omitempty"`
+	Attempts           []llm.AttemptInfo   `json:"attempts,omitempty"`
+	Error              string              `json:"error,omitempty"`
+	CreatedAt          string              `json:"createdAt"`
+	UpdatedAt          string              `json:"updatedAt"`
+}
+
+func formatExternalTaskResponse(rec llm.TaskRecord, includeMessages bool) externalTaskResponse {
+	resp := externalTaskResponse{
+		TaskID:             rec.TaskID,
+		Role:               rec.Role,
+		Provider:           rec.Provider,
+		Model:              rec.Model,
+		Compatibility:      rec.Compatibility,
+		AllowedSurfaces:    rec.AllowedSurfaces,
+		LineageID:          rec.LineageID,
+		SubmittedToLineage: rec.SubmittedToLineage,
+		MessageCount:       len(rec.Messages),
+		Turns:              rec.Turns,
+		Usage:              rec.Usage,
+		Status:             rec.Status,
+		FinalResponse:      rec.FinalResponse,
+		NativeFallback:     rec.NativeFallback,
+		NextAction:         rec.NextAction,
+		Attempts:           rec.Attempts,
+		Error:              rec.Error,
+		CreatedAt:          rec.CreatedAt,
+		UpdatedAt:          rec.UpdatedAt,
+	}
+	if includeMessages {
+		resp.Messages = rec.Messages
+	}
+	return resp
+}
+
 func (s *Server) handleExternalProfiles(ws *workspaceServices) (callToolResult, *rpcError) {
 	res, err := ws.runner.ProfilesSummary()
 	return toolJSONOrErr(res, err), nil
@@ -1614,6 +1665,7 @@ func (s *Server) handleExternalRun(ctx context.Context, ws *workspaceServices, r
 		MaxTurns        int      `json:"maxTurns"`
 		AllowedSurfaces []string `json:"allowedSurfaces"`
 		WaitSeconds     *int     `json:"waitSeconds"`
+		IncludeMessages bool     `json:"includeMessages"`
 	}
 	if err := json.Unmarshal(rawArgs, &args); err != nil {
 		return toolErr(fmt.Errorf("invalid arguments: %w", err)), nil
@@ -1645,7 +1697,7 @@ func (s *Server) handleExternalRun(ctx context.Context, ws *workspaceServices, r
 	if rec.Status == llm.TaskStatusRunning {
 		rec.NextAction = formatRunningTaskNextAction(rec.TaskID, rec.Turns)
 	}
-	return toolJSONOrErr(rec, nil), nil
+	return toolJSONOrErr(formatExternalTaskResponse(rec, args.IncludeMessages), nil), nil
 }
 
 func (s *Server) handleExternalContinue(ctx context.Context, ws *workspaceServices, rawArgs json.RawMessage) (callToolResult, *rpcError) {
@@ -1655,6 +1707,7 @@ func (s *Server) handleExternalContinue(ctx context.Context, ws *workspaceServic
 		AllowedSurfaces []string `json:"allowedSurfaces"`
 		MaxTurns        int      `json:"maxTurns"`
 		WaitSeconds     *int     `json:"waitSeconds"`
+		IncludeMessages bool     `json:"includeMessages"`
 	}
 	if err := json.Unmarshal(rawArgs, &args); err != nil {
 		return toolErr(fmt.Errorf("invalid arguments: %w", err)), nil
@@ -1683,13 +1736,14 @@ func (s *Server) handleExternalContinue(ctx context.Context, ws *workspaceServic
 	if rec.Status == llm.TaskStatusRunning {
 		rec.NextAction = formatRunningTaskNextAction(rec.TaskID, rec.Turns)
 	}
-	return toolJSONOrErr(rec, nil), nil
+	return toolJSONOrErr(formatExternalTaskResponse(rec, args.IncludeMessages), nil), nil
 }
 
 func (s *Server) handleExternalStatus(ctx context.Context, ws *workspaceServices, rawArgs json.RawMessage) (callToolResult, *rpcError) {
 	var args struct {
-		TaskID      string `json:"taskId"`
-		WaitSeconds *int   `json:"waitSeconds"`
+		TaskID          string `json:"taskId"`
+		WaitSeconds     *int   `json:"waitSeconds"`
+		IncludeMessages bool   `json:"includeMessages"`
 	}
 	if err := json.Unmarshal(rawArgs, &args); err != nil {
 		return toolErr(fmt.Errorf("invalid arguments: %w", err)), nil
@@ -1705,7 +1759,7 @@ func (s *Server) handleExternalStatus(ctx context.Context, ws *workspaceServices
 	if rec.Status == llm.TaskStatusRunning {
 		rec.NextAction = formatRunningTaskNextAction(rec.TaskID, rec.Turns)
 	}
-	return toolJSONOrErr(rec, nil), nil
+	return toolJSONOrErr(formatExternalTaskResponse(rec, args.IncludeMessages), nil), nil
 }
 
 func toolJSONOrErr(v any, err error) callToolResult {
@@ -1968,7 +2022,7 @@ func (s *Server) toolDefinitions() []toolSpec {
 		},
 		{
 			Name:        "odd_external_run",
-			Description: "Run a sandboxed agentic task for a role on configured external OpenAI-compatible providers with bounded-wait chunked polling (returns status=\"running\" + taskId if still active so callers can poll with odd_external_status).",
+			Description: "Run a sandboxed agentic task for a role on configured external OpenAI-compatible providers with bounded-wait chunked polling (returns status=\"running\" + taskId if still active so callers can poll with odd_external_status). Returns a compact response (messageCount + finalResponse) by default while full history remains persisted on disk for odd_external_continue; pass includeMessages: true to inspect full messages.",
 			InputSchema: map[string]any{
 				"type": "object",
 				"properties": map[string]any{
@@ -1980,13 +2034,14 @@ func (s *Server) toolDefinitions() []toolSpec {
 					"maxTurns":        map[string]any{"type": "integer"},
 					"allowedSurfaces": map[string]any{"type": "array", "items": map[string]any{"type": "string"}},
 					"waitSeconds":     map[string]any{"type": "integer", "minimum": 0, "maximum": int(maxMCPWaitTimeout / time.Second), "description": fmt.Sprintf("Optional bounded wait window in seconds (0-%d, default %ds) before returning status=\"running\"", int(maxMCPWaitTimeout/time.Second), defaultMCPWaitSeconds())},
+					"includeMessages": map[string]any{"type": "boolean", "default": false, "description": "Optional (default false). When true, includes the full messages transcript; by default only messageCount and finalResponse are returned while full history stays persisted on disk."},
 				},
 				"required": []string{"role", "task"},
 			},
 		},
 		{
 			Name:        "odd_external_continue",
-			Description: "Resume a persisted external task preserving full history and reasoning_content with bounded-wait chunked polling (returns status=\"running\" + taskId if still active so callers can poll with odd_external_status).",
+			Description: "Resume a persisted external task preserving full history and reasoning_content on disk with bounded-wait chunked polling (returns status=\"running\" + taskId if still active so callers can poll with odd_external_status). Returns a compact response (messageCount + finalResponse) by default; pass includeMessages: true to inspect full messages.",
 			InputSchema: map[string]any{
 				"type": "object",
 				"properties": map[string]any{
@@ -1995,18 +2050,20 @@ func (s *Server) toolDefinitions() []toolSpec {
 					"allowedSurfaces": map[string]any{"type": "array", "items": map[string]any{"type": "string"}},
 					"maxTurns":        map[string]any{"type": "integer"},
 					"waitSeconds":     map[string]any{"type": "integer", "minimum": 0, "maximum": int(maxMCPWaitTimeout / time.Second), "description": fmt.Sprintf("Optional bounded wait window in seconds (0-%d, default %ds) before returning status=\"running\"", int(maxMCPWaitTimeout/time.Second), defaultMCPWaitSeconds())},
+					"includeMessages": map[string]any{"type": "boolean", "default": false, "description": "Optional (default false). When true, includes the full messages transcript; by default only messageCount and finalResponse are returned while full history stays persisted on disk."},
 				},
 				"required": []string{"taskId", "prompt"},
 			},
 		},
 		{
 			Name:        "odd_external_status",
-			Description: "Inspect status and history metadata of a persisted external task, optionally blocking up to waitSeconds for completion.",
+			Description: "Inspect status and metadata of a persisted external task, optionally blocking up to waitSeconds for completion. Returns a compact response (messageCount + finalResponse) by default while full history remains persisted on disk; pass includeMessages: true to inspect full messages.",
 			InputSchema: map[string]any{
 				"type": "object",
 				"properties": map[string]any{
-					"taskId":      map[string]any{"type": "string"},
-					"waitSeconds": map[string]any{"type": "integer", "minimum": 0, "maximum": int(maxMCPWaitTimeout / time.Second), "description": fmt.Sprintf("Optional bounded wait window in seconds (0-%d, default 0 for instant status check)", int(maxMCPWaitTimeout/time.Second))},
+					"taskId":          map[string]any{"type": "string"},
+					"waitSeconds":     map[string]any{"type": "integer", "minimum": 0, "maximum": int(maxMCPWaitTimeout / time.Second), "description": fmt.Sprintf("Optional bounded wait window in seconds (0-%d, default 0 for instant status check)", int(maxMCPWaitTimeout/time.Second))},
+					"includeMessages": map[string]any{"type": "boolean", "default": false, "description": "Optional (default false). When true, includes the full messages transcript; by default only messageCount and finalResponse are returned while full history stays persisted on disk."},
 				},
 				"required": []string{"taskId"},
 			},

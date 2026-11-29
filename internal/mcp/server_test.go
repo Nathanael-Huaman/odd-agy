@@ -4032,4 +4032,347 @@ func TestMCPConsentBindingFailClosedInvariants(t *testing.T) {
 	}
 }
 
+func TestCompactExternalMCPResponses(t *testing.T) {
+	var requestLog []map[string]any
+	var logMu sync.Mutex
+	var step atomic.Int32
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var payload map[string]any
+		if err := json.NewDecoder(r.Body).Decode(&payload); err != nil {
+			http.Error(w, err.Error(), http.StatusBadRequest)
+			return
+		}
+		logMu.Lock()
+		requestLog = append(requestLog, payload)
+		logMu.Unlock()
+
+		n := step.Add(1)
+		w.Header().Set("Content-Type", "application/json")
+		switch n {
+		case 1:
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"id": "c1", "model": "deepseek-v4-pro",
+				"choices": []map[string]any{{
+					"index": 0,
+					"message": map[string]any{
+						"role":              "assistant",
+						"content":           "",
+						"reasoning_content": "reading main.go first",
+						"tool_calls": []map[string]any{{
+							"id":   "call_read_1",
+							"type": "function",
+							"function": map[string]any{
+								"name":      "read_file",
+								"arguments": `{"path":"main.go"}`,
+							},
+						}},
+					},
+					"finish_reason": "tool_calls",
+				}},
+				"usage": map[string]any{"prompt_tokens": 10, "completion_tokens": 5, "total_tokens": 15},
+			})
+		case 2:
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"id": "c2", "model": "deepseek-v4-pro",
+				"choices": []map[string]any{{
+					"index": 0,
+					"message": map[string]any{
+						"role":              "assistant",
+						"content":           "run-1 summary",
+						"reasoning_content": "finished reading main.go",
+					},
+					"finish_reason": "stop",
+				}},
+				"usage": map[string]any{"prompt_tokens": 20, "completion_tokens": 10, "total_tokens": 30},
+			})
+		case 3:
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"id": "c3", "model": "deepseek-v4-pro",
+				"choices": []map[string]any{{
+					"index": 0,
+					"message": map[string]any{
+						"role":              "assistant",
+						"content":           "continue-1 summary",
+						"reasoning_content": "continued cleanly",
+					},
+					"finish_reason": "stop",
+				}},
+				"usage": map[string]any{"prompt_tokens": 30, "completion_tokens": 12, "total_tokens": 42},
+			})
+		default:
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"id": "c4", "model": "deepseek-v4-pro",
+				"choices": []map[string]any{{
+					"index": 0,
+					"message": map[string]any{
+						"role":              "assistant",
+						"content":           "verbose run summary",
+						"reasoning_content": "verbose done",
+					},
+					"finish_reason": "stop",
+				}},
+				"usage": map[string]any{"prompt_tokens": 12, "completion_tokens": 6, "total_tokens": 18},
+			})
+		}
+	}))
+	defer srv.Close()
+
+	repo := initMCPRepo(t)
+	profiles := config.DefaultProfilesConfig()
+	profiles.ActiveProfile = "deepseek-hybrid"
+	ds := profiles.Providers["deepseek"]
+	ds.BaseURL = srv.URL + "/v1"
+	profiles.Providers["deepseek"] = ds
+	if err := config.SaveProfiles(repo, profiles); err != nil {
+		t.Fatalf("SaveProfiles: %v", err)
+	}
+
+	server := NewServer(ServerConfig{
+		Workspace: repo,
+		LookupEnv: func(k string) (string, bool) {
+			if k == "DEEPSEEK_API_KEY" {
+				return "ds-secret", true
+			}
+			return "", false
+		},
+	})
+
+	inR, inW := io.Pipe()
+	outR, outW := io.Pipe()
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	serveDone := make(chan error, 1)
+	go func() {
+		serveDone <- server.Serve(ctx, inR, outW)
+		_ = outW.Close()
+	}()
+
+	cli := &rpcClient{t: t, pw: inW, reader: bufio.NewReader(outR)}
+	if resp := cli.call("initialize", map[string]any{"protocolVersion": "2024-11-05"}); resp["error"] != nil {
+		t.Fatalf("initialize error: %v", resp["error"])
+	}
+	cli.notify("notifications/initialized", map[string]any{})
+
+	// 1. tools/list exposes boolean includeMessages on odd_external_run, odd_external_continue, and odd_external_status.
+	listResp := cli.call("tools/list", map[string]any{})
+	toolsRaw := listResp["result"].(map[string]any)["tools"].([]any)
+	byName := make(map[string]map[string]any)
+	for _, raw := range toolsRaw {
+		obj := raw.(map[string]any)
+		byName[obj["name"].(string)] = obj
+	}
+	for _, toolName := range []string{"odd_external_run", "odd_external_continue", "odd_external_status"} {
+		props := byName[toolName]["inputSchema"].(map[string]any)["properties"].(map[string]any)
+		incProp, ok := props["includeMessages"].(map[string]any)
+		if !ok {
+			t.Fatalf("%s inputSchema missing includeMessages property", toolName)
+		}
+		if incProp["type"] != "boolean" {
+			t.Fatalf("%s includeMessages type = %v, want boolean", toolName, incProp["type"])
+		}
+		if def, hasDef := incProp["default"]; !hasDef || def != false {
+			t.Fatalf("%s includeMessages default = %v (present=%v), want false", toolName, def, hasDef)
+		}
+	}
+
+	assertCompactFields := func(label string, obj map[string]any, wantFinal string) int {
+		t.Helper()
+		if _, hasMessages := obj["messages"]; hasMessages {
+			t.Fatalf("%s default response unexpectedly included 'messages': %+v", label, obj)
+		}
+		mcRaw, hasMC := obj["messageCount"]
+		if !hasMC {
+			t.Fatalf("%s response missing 'messageCount': %+v", label, obj)
+		}
+		mc := int(mcRaw.(float64))
+		if mc <= 0 {
+			t.Fatalf("%s messageCount = %d, want > 0", label, mc)
+		}
+		if obj["finalResponse"] != wantFinal {
+			t.Fatalf("%s finalResponse = %v, want %q", label, obj["finalResponse"], wantFinal)
+		}
+		if obj["status"] != "completed" {
+			t.Fatalf("%s status = %v, want completed", label, obj["status"])
+		}
+		if obj["taskId"] == "" || obj["taskId"] == nil {
+			t.Fatalf("%s missing taskId: %+v", label, obj)
+		}
+		for _, metaKey := range []string{"role", "provider", "model", "createdAt", "updatedAt"} {
+			if v, ok := obj[metaKey].(string); !ok || v == "" {
+				t.Fatalf("%s missing or empty metadata field %q: %+v", label, metaKey, obj)
+			}
+		}
+		if turns, ok := obj["turns"].(float64); !ok || turns <= 0 {
+			t.Fatalf("%s turns = %v, want > 0", label, obj["turns"])
+		}
+		if _, ok := obj["usage"].(map[string]any); !ok {
+			t.Fatalf("%s missing usage object: %+v", label, obj)
+		}
+		return mc
+	}
+
+	// 2. Default odd_external_run returns compact response (omits messages, includes messageCount > 0 and metadata).
+	runOut, isErr := cli.callTool("odd_external_run", map[string]any{
+		"role": "verify",
+		"task": "Verify main.go compactly",
+	})
+	if isErr {
+		t.Fatalf("odd_external_run failed: %s", runOut)
+	}
+	var runObj map[string]any
+	if err := json.Unmarshal([]byte(runOut), &runObj); err != nil {
+		t.Fatalf("unmarshal runOut: %v\n%s", err, runOut)
+	}
+	runMC := assertCompactFields("odd_external_run", runObj, "run-1 summary")
+	taskID := runObj["taskId"].(string)
+
+	// 3. Default odd_external_status returns compact response with matching messageCount.
+	stOut, isErr := cli.callTool("odd_external_status", map[string]any{
+		"taskId": taskID,
+	})
+	if isErr {
+		t.Fatalf("odd_external_status failed: %s", stOut)
+	}
+	var stObj map[string]any
+	if err := json.Unmarshal([]byte(stOut), &stObj); err != nil {
+		t.Fatalf("unmarshal stOut: %v\n%s", err, stOut)
+	}
+	stMC := assertCompactFields("odd_external_status", stObj, "run-1 summary")
+	if stMC != runMC {
+		t.Fatalf("odd_external_status messageCount = %d, want %d", stMC, runMC)
+	}
+
+	// 4. odd_external_status with includeMessages: true includes messages matching messageCount.
+	stVerboseOut, isErr := cli.callTool("odd_external_status", map[string]any{
+		"taskId":          taskID,
+		"includeMessages": true,
+	})
+	if isErr {
+		t.Fatalf("odd_external_status(includeMessages=true) failed: %s", stVerboseOut)
+	}
+	var stVerboseObj map[string]any
+	if err := json.Unmarshal([]byte(stVerboseOut), &stVerboseObj); err != nil {
+		t.Fatalf("unmarshal stVerboseOut: %v\n%s", err, stVerboseOut)
+	}
+	msgsRaw, hasMsgs := stVerboseObj["messages"].([]any)
+	if !hasMsgs {
+		t.Fatalf("odd_external_status(includeMessages=true) missing 'messages': %s", stVerboseOut)
+	}
+	if len(msgsRaw) != runMC || int(stVerboseObj["messageCount"].(float64)) != len(msgsRaw) {
+		t.Fatalf("len(messages)=%d, messageCount=%v, want %d", len(msgsRaw), stVerboseObj["messageCount"], runMC)
+	}
+
+	// 5. Default odd_external_continue returns compact response AND sends full prior persisted history to provider.
+	contOut, isErr := cli.callTool("odd_external_continue", map[string]any{
+		"taskId": taskID,
+		"prompt": "Follow-up question",
+	})
+	if isErr {
+		t.Fatalf("odd_external_continue failed: %s", contOut)
+	}
+	var contObj map[string]any
+	if err := json.Unmarshal([]byte(contOut), &contObj); err != nil {
+		t.Fatalf("unmarshal contOut: %v\n%s", err, contOut)
+	}
+	contMC := assertCompactFields("odd_external_continue", contObj, "continue-1 summary")
+	if contMC <= runMC {
+		t.Fatalf("odd_external_continue messageCount = %d, expected > %d", contMC, runMC)
+	}
+
+	// Verify the 3rd HTTP request (for odd_external_continue) received full persisted history from disk.
+	logMu.Lock()
+	if len(requestLog) < 3 {
+		logMu.Unlock()
+		t.Fatalf("expected at least 3 HTTP requests, got %d", len(requestLog))
+	}
+	contReqMsgs := requestLog[2]["messages"].([]any)
+	logMu.Unlock()
+	if len(contReqMsgs) <= 2 {
+		t.Fatalf("expected continue HTTP request to include full prior history, got %d messages", len(contReqMsgs))
+	}
+	var sawInitialTask, sawPriorAssistantReasoning, sawToolResult, sawFollowUp bool
+	for _, rawM := range contReqMsgs {
+		m := rawM.(map[string]any)
+		content, _ := m["content"].(string)
+		reasoning, _ := m["reasoning_content"].(string)
+		role, _ := m["role"].(string)
+		if role == "user" && strings.Contains(content, "Verify main.go compactly") {
+			sawInitialTask = true
+		}
+		if role == "assistant" && reasoning == "reading main.go first" {
+			sawPriorAssistantReasoning = true
+		}
+		if role == "tool" && strings.Contains(content, "package main") {
+			sawToolResult = true
+		}
+		if role == "user" && strings.Contains(content, "Follow-up question") {
+			sawFollowUp = true
+		}
+	}
+	if !sawInitialTask || !sawPriorAssistantReasoning || !sawToolResult || !sawFollowUp {
+		t.Fatalf("continue request missing prior persisted history: initial=%v reasoning=%v tool=%v followup=%v",
+			sawInitialTask, sawPriorAssistantReasoning, sawToolResult, sawFollowUp)
+	}
+
+	// 6. Explicit includeMessages: false omits messages; includeMessages: true on run and continue includes them.
+	stExplicitFalseOut, isErr := cli.callTool("odd_external_status", map[string]any{
+		"taskId":          taskID,
+		"includeMessages": false,
+	})
+	if isErr {
+		t.Fatalf("odd_external_status(includeMessages=false) failed: %s", stExplicitFalseOut)
+	}
+	var stExplicitFalseObj map[string]any
+	if err := json.Unmarshal([]byte(stExplicitFalseOut), &stExplicitFalseObj); err != nil {
+		t.Fatalf("unmarshal stExplicitFalseOut: %v\n%s", err, stExplicitFalseOut)
+	}
+	if _, hasMsgsFalse := stExplicitFalseObj["messages"]; hasMsgsFalse {
+		t.Fatalf("odd_external_status(includeMessages=false) unexpectedly included 'messages': %s", stExplicitFalseOut)
+	}
+	if int(stExplicitFalseObj["messageCount"].(float64)) != contMC {
+		t.Fatalf("odd_external_status(includeMessages=false) messageCount = %v, want %d", stExplicitFalseObj["messageCount"], contMC)
+	}
+
+	runVerboseOut, isErr := cli.callTool("odd_external_run", map[string]any{
+		"role":            "verify",
+		"task":            "Verbose run",
+		"includeMessages": true,
+	})
+	if isErr {
+		t.Fatalf("odd_external_run(includeMessages=true) failed: %s", runVerboseOut)
+	}
+	var runVerboseObj map[string]any
+	if err := json.Unmarshal([]byte(runVerboseOut), &runVerboseObj); err != nil {
+		t.Fatalf("unmarshal runVerboseOut: %v\n%s", err, runVerboseOut)
+	}
+	runVerboseMsgs, hasRunVerboseMsgs := runVerboseObj["messages"].([]any)
+	if !hasRunVerboseMsgs || len(runVerboseMsgs) == 0 || int(runVerboseObj["messageCount"].(float64)) != len(runVerboseMsgs) {
+		t.Fatalf("odd_external_run(includeMessages=true) messages mismatch: %s", runVerboseOut)
+	}
+	verboseTaskID := runVerboseObj["taskId"].(string)
+
+	contVerboseOut, isErr := cli.callTool("odd_external_continue", map[string]any{
+		"taskId":          verboseTaskID,
+		"prompt":          "Verbose follow-up",
+		"includeMessages": true,
+	})
+	if isErr {
+		t.Fatalf("odd_external_continue(includeMessages=true) failed: %s", contVerboseOut)
+	}
+	var contVerboseObj map[string]any
+	if err := json.Unmarshal([]byte(contVerboseOut), &contVerboseObj); err != nil {
+		t.Fatalf("unmarshal contVerboseOut: %v\n%s", err, contVerboseOut)
+	}
+	contVerboseMsgs, hasContVerboseMsgs := contVerboseObj["messages"].([]any)
+	if !hasContVerboseMsgs || len(contVerboseMsgs) <= len(runVerboseMsgs) || int(contVerboseObj["messageCount"].(float64)) != len(contVerboseMsgs) {
+		t.Fatalf("odd_external_continue(includeMessages=true) messages mismatch: %s", contVerboseOut)
+	}
+
+	_ = inW.Close()
+	if err := <-serveDone; err != nil {
+		t.Fatalf("Serve error: %v", err)
+	}
+}
+
 
