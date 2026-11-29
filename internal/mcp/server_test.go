@@ -3790,3 +3790,246 @@ func TestMCPRDDParityUntrackedScopeForecastConsentBindingAbandonRecover(t *testi
 	}
 }
 
+func TestMCPConsentBindingFailClosedInvariants(t *testing.T) {
+	repo := initMCPRepo(t)
+	if err := os.WriteFile(filepath.Join(repo, "main.go"), []byte("package main\n\nfunc main() { println(42) }\n"), 0o644); err != nil {
+		t.Fatalf("edit main.go: %v", err)
+	}
+
+	server := NewServer(ServerConfig{Workspace: repo})
+	inR, inW := io.Pipe()
+	outR, outW := io.Pipe()
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	serveDone := make(chan error, 1)
+	go func() {
+		serveDone <- server.Serve(ctx, inR, outW)
+		_ = outW.Close()
+	}()
+
+	cli := &rpcClient{t: t, pw: inW, reader: bufio.NewReader(outR)}
+	if resp := cli.call("initialize", map[string]any{"protocolVersion": "2024-11-05"}); resp["error"] != nil {
+		t.Fatalf("initialize error: %v", resp["error"])
+	}
+	cli.notify("notifications/initialized", map[string]any{})
+
+	startReview := func(reason string) rdd.StartResult {
+		t.Helper()
+		out, isErr := cli.callTool("odd_review_start", map[string]any{
+			"lenses":       []string{"risk"},
+			"lensesReason": reason,
+		})
+		if isErr {
+			t.Fatalf("odd_review_start(%q) failed: %s", reason, out)
+		}
+		var res rdd.StartResult
+		if err := json.Unmarshal([]byte(out), &res); err != nil {
+			t.Fatalf("unmarshal StartResult: %v", err)
+		}
+		return res
+	}
+
+	lineagePath := func(lineageID string) string {
+		return filepath.Join(repo, ".git", "odd-agy", "rdd", "lineages", lineageID+".json")
+	}
+
+	assertLineageUnchanged := func(path string, orig []byte, desc string) {
+		t.Helper()
+		after, err := os.ReadFile(path)
+		if err != nil {
+			t.Fatalf("read lineage JSON (%s): %v", desc, err)
+		}
+		if !bytes.Equal(after, orig) {
+			t.Fatalf("%s mutated persisted lineage JSON:\ngot:\n%s\nwant:\n%s", desc, after, orig)
+		}
+	}
+
+	assertStatus := func(lineageID, wantStatus string) {
+		t.Helper()
+		out, isErr := cli.callTool("odd_review_status", map[string]any{
+			"lineageId": lineageID,
+		})
+		if isErr {
+			t.Fatalf("odd_review_status(%s) failed: %s", lineageID, out)
+		}
+		var st rdd.LineageStatus
+		if err := json.Unmarshal([]byte(out), &st); err != nil {
+			t.Fatalf("unmarshal LineageStatus: %v\n%s", err, out)
+		}
+		if st.Status != wantStatus {
+			t.Fatalf("lineage %s status = %q, want %q", lineageID, st.Status, wantStatus)
+		}
+	}
+
+	stripConsentBinding := func(lineageID string) (string, []byte) {
+		t.Helper()
+		path := lineagePath(lineageID)
+		raw, err := os.ReadFile(path)
+		if err != nil {
+			t.Fatalf("read lineage JSON %s: %v", path, err)
+		}
+		var doc map[string]any
+		if err := json.Unmarshal(raw, &doc); err != nil {
+			t.Fatalf("unmarshal lineage JSON %s: %v", path, err)
+		}
+		delete(doc, "consentBinding")
+		updated, err := json.MarshalIndent(doc, "", "  ")
+		if err != nil {
+			t.Fatalf("marshal legacy lineage JSON: %v", err)
+		}
+		updated = append(updated, '\n')
+		if err := os.WriteFile(path, updated, 0o644); err != nil {
+			t.Fatalf("write legacy lineage JSON %s: %v", path, err)
+		}
+		return path, updated
+	}
+
+	// 1. Bound lineage (ConsentBinding != "").
+	boundStart := startReview("bound consentBinding fail-closed matrix")
+	if boundStart.ConsentBinding == "" || !strings.HasPrefix(boundStart.ConsentBinding, "sha256:") {
+		t.Fatalf("expected non-empty sha256 consentBinding, got %q", boundStart.ConsentBinding)
+	}
+	boundPath := lineagePath(boundStart.LineageID)
+	origBoundBytes, err := os.ReadFile(boundPath)
+	if err != nil {
+		t.Fatalf("read bound lineage JSON: %v", err)
+	}
+	assertStatus(boundStart.LineageID, rdd.StatusConsentRequired)
+
+	// Omitting consentBinding fails closed for BOTH "granted" and "declined" without mutating disk state.
+	for _, answer := range []string{"granted", "declined"} {
+		out, isErr := cli.callTool("odd_review_consent", map[string]any{
+			"lineageId": boundStart.LineageID,
+			"answer":    answer,
+		})
+		if !isErr {
+			t.Fatalf("bound lineage: omitting consentBinding with answer=%q unexpectedly succeeded: %s", answer, out)
+		}
+		assertLineageUnchanged(boundPath, origBoundBytes, "bound omit consentBinding ("+answer+")")
+		assertStatus(boundStart.LineageID, rdd.StatusConsentRequired)
+	}
+
+	// Explicit null, non-string types, empty, whitespace, and mismatched token all fail closed without mutating disk state.
+	boundInvalidCases := []struct {
+		name string
+		val  any
+	}{
+		{name: "null", val: nil},
+		{name: "number", val: 123},
+		{name: "boolean", val: true},
+		{name: "object", val: map[string]any{"a": 1}},
+		{name: "array", val: []string{"sha256:abc"}},
+		{name: "empty_string", val: ""},
+		{name: "whitespace", val: "   \t\n"},
+		{name: "mismatched_sha256", val: "sha256:" + strings.Repeat("0", 64)},
+	}
+	for _, tc := range boundInvalidCases {
+		for _, answer := range []string{"granted", "declined"} {
+			out, isErr := cli.callTool("odd_review_consent", map[string]any{
+				"lineageId":      boundStart.LineageID,
+				"answer":         answer,
+				"consentBinding": tc.val,
+			})
+			if !isErr {
+				t.Fatalf("bound lineage: consentBinding=%s (%#v) with answer=%q unexpectedly succeeded: %s", tc.name, tc.val, answer, out)
+			}
+			assertLineageUnchanged(boundPath, origBoundBytes, "bound "+tc.name+" ("+answer+")")
+			assertStatus(boundStart.LineageID, rdd.StatusConsentRequired)
+		}
+	}
+
+	// Providing exact matching ConsentBinding with "declined" transitions to rdd.StatusDeclined.
+	declinedOut, isErr := cli.callTool("odd_review_consent", map[string]any{
+		"lineageId":      boundStart.LineageID,
+		"answer":         "declined",
+		"consentBinding": boundStart.ConsentBinding,
+	})
+	if isErr {
+		t.Fatalf("bound lineage: matching consentBinding with declined failed: %s", declinedOut)
+	}
+	var declinedRes rdd.LineageStatus
+	if err := json.Unmarshal([]byte(declinedOut), &declinedRes); err != nil {
+		t.Fatalf("unmarshal declined LineageStatus: %v\n%s", err, declinedOut)
+	}
+	if declinedRes.Status != rdd.StatusDeclined {
+		t.Fatalf("bound declined status = %q, want %q", declinedRes.Status, rdd.StatusDeclined)
+	}
+	assertStatus(boundStart.LineageID, rdd.StatusDeclined)
+
+	// 2. Legacy unbound lineage (persisted JSON has "consentBinding" key removed).
+	legacyStart1 := startReview("legacy unbound granted matrix")
+	legacy1Path, origLegacy1Bytes := stripConsentBinding(legacyStart1.LineageID)
+	assertStatus(legacyStart1.LineageID, rdd.StatusConsentRequired)
+
+	legacyInvalidCases := []struct {
+		name string
+		val  any
+	}{
+		{name: "null", val: nil},
+		{name: "number", val: 42},
+		{name: "boolean", val: false},
+		{name: "object", val: map[string]any{}},
+		{name: "array", val: []any{}},
+		{name: "whitespace", val: "   "},
+		{name: "stale_sha256", val: "sha256:stale"},
+	}
+	for _, tc := range legacyInvalidCases {
+		for _, answer := range []string{"granted", "declined"} {
+			out, isErr := cli.callTool("odd_review_consent", map[string]any{
+				"lineageId":      legacyStart1.LineageID,
+				"answer":         answer,
+				"consentBinding": tc.val,
+			})
+			if !isErr {
+				t.Fatalf("legacy lineage: consentBinding=%s (%#v) with answer=%q unexpectedly succeeded: %s", tc.name, tc.val, answer, out)
+			}
+			assertLineageUnchanged(legacy1Path, origLegacy1Bytes, "legacy "+tc.name+" ("+answer+")")
+			assertStatus(legacyStart1.LineageID, rdd.StatusConsentRequired)
+		}
+	}
+
+	// Omitting consentBinding succeeds with "granted" -> rdd.StatusCollectingLenses.
+	legacyGrantedOut, isErr := cli.callTool("odd_review_consent", map[string]any{
+		"lineageId": legacyStart1.LineageID,
+		"answer":    "granted",
+	})
+	if isErr {
+		t.Fatalf("legacy lineage: omitted consentBinding with granted failed: %s", legacyGrantedOut)
+	}
+	var legacyGrantedRes rdd.LineageStatus
+	if err := json.Unmarshal([]byte(legacyGrantedOut), &legacyGrantedRes); err != nil {
+		t.Fatalf("unmarshal legacy granted LineageStatus: %v\n%s", err, legacyGrantedOut)
+	}
+	if legacyGrantedRes.Status != rdd.StatusCollectingLenses {
+		t.Fatalf("legacy granted status = %q, want %q", legacyGrantedRes.Status, rdd.StatusCollectingLenses)
+	}
+	assertStatus(legacyStart1.LineageID, rdd.StatusCollectingLenses)
+
+	// Second legacy unbound lineage with omitted consentBinding succeeds with "declined" -> rdd.StatusDeclined.
+	legacyStart2 := startReview("legacy unbound declined")
+	_, _ = stripConsentBinding(legacyStart2.LineageID)
+	assertStatus(legacyStart2.LineageID, rdd.StatusConsentRequired)
+
+	legacyDeclinedOut, isErr := cli.callTool("odd_review_consent", map[string]any{
+		"lineageId": legacyStart2.LineageID,
+		"answer":    "declined",
+	})
+	if isErr {
+		t.Fatalf("legacy lineage 2: omitted consentBinding with declined failed: %s", legacyDeclinedOut)
+	}
+	var legacyDeclinedRes rdd.LineageStatus
+	if err := json.Unmarshal([]byte(legacyDeclinedOut), &legacyDeclinedRes); err != nil {
+		t.Fatalf("unmarshal legacy declined LineageStatus: %v\n%s", err, legacyDeclinedOut)
+	}
+	if legacyDeclinedRes.Status != rdd.StatusDeclined {
+		t.Fatalf("legacy declined status = %q, want %q", legacyDeclinedRes.Status, rdd.StatusDeclined)
+	}
+	assertStatus(legacyStart2.LineageID, rdd.StatusDeclined)
+
+	_ = inW.Close()
+	if err := <-serveDone; err != nil {
+		t.Fatalf("Serve error: %v", err)
+	}
+}
+
+
