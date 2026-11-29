@@ -1102,14 +1102,54 @@ type lensExecResult struct {
 	FallbackToNative   bool   `json:"fallbackToNative,omitempty"`
 }
 
+type reviewStatusSummary struct {
+	LineageID           string        `json:"lineageId"`
+	Status              string        `json:"status"`
+	Revision            int           `json:"revision"`
+	Authority           string        `json:"authority"`
+	NextAction          string        `json:"nextAction"`
+	PendingLenses       []string      `json:"pendingLenses,omitempty"`
+	ManifestSHA256      string        `json:"manifestSha256,omitempty"`
+	CandidateDigest     string        `json:"candidateDigest,omitempty"`
+	DeliveryPolicy      string        `json:"deliveryPolicy,omitempty"`
+	BlockerCount        int           `json:"blockerCount"`
+	AdvisoryCount       int           `json:"advisoryCount"`
+	RefuterVerdictCount int           `json:"refuterVerdictCount"`
+	Blockers            []rdd.Finding `json:"blockers,omitempty"`
+}
+
+func formatReviewStatus(st rdd.LineageStatus, includeFullStatus bool) any {
+	if includeFullStatus {
+		return st
+	}
+	summary := reviewStatusSummary{
+		LineageID:           st.LineageID,
+		Status:              st.Status,
+		Revision:            st.Revision,
+		Authority:           st.Authority,
+		NextAction:          st.NextAction,
+		PendingLenses:       st.PendingLenses,
+		ManifestSHA256:      st.ManifestSHA256,
+		CandidateDigest:     st.CandidateDigest,
+		DeliveryPolicy:      st.DeliveryPolicy,
+		BlockerCount:        len(st.Blockers),
+		AdvisoryCount:       len(st.Advisories),
+		RefuterVerdictCount: len(st.RefuterVerdicts),
+	}
+	if len(st.Blockers) > 0 {
+		summary.Blockers = st.Blockers
+	}
+	return summary
+}
+
 type reviewRunLensesResult struct {
-	LineageID           string            `json:"lineageId"`
-	Status              string            `json:"status,omitempty"`
-	RunningLenses       []string          `json:"runningLenses,omitempty"`
-	ExecutedLenses      []lensExecResult  `json:"executedLenses"`
-	NativeLensesPending []string          `json:"nativeLensesPending"`
-	NextAction          string            `json:"nextAction"`
-	ReviewStatus        rdd.LineageStatus `json:"reviewStatus"`
+	LineageID           string           `json:"lineageId"`
+	Status              string           `json:"status,omitempty"`
+	RunningLenses       []string         `json:"runningLenses,omitempty"`
+	ExecutedLenses      []lensExecResult `json:"executedLenses"`
+	NativeLensesPending []string         `json:"nativeLensesPending"`
+	NextAction          string           `json:"nextAction"`
+	ReviewStatus        any              `json:"reviewStatus"`
 }
 
 func defaultMCPWaitSeconds() int {
@@ -1257,6 +1297,7 @@ func (s *Server) attachOrStartLensBatch(
 	ws *workspaceServices,
 	lineageID string,
 	requestedLenses []string,
+	includeFullStatus bool,
 ) (batch *inFlightLensBatch, st rdd.LineageStatus, nativeOnly *reviewRunLensesResult, err error) {
 	ws.batchMu.Lock()
 	defer ws.batchMu.Unlock()
@@ -1297,7 +1338,7 @@ func (s *Server) attachOrStartLensBatch(
 
 	externalLenses, nativeSet := partitionTargetLenses(profs, targetLenses)
 	if len(externalLenses) == 0 {
-		res := buildNativeOnlyLensesResult(lineageID, st, targetLenses, nativeSet)
+		res := buildNativeOnlyLensesResult(lineageID, st, targetLenses, nativeSet, includeFullStatus)
 		return nil, st, &res, nil
 	}
 
@@ -1452,7 +1493,7 @@ func collectLensExecResults(ws *workspaceServices, entries []lensBatchEntry, bat
 	return executed, runningLenses
 }
 
-func buildNativeOnlyLensesResult(lineageID string, st rdd.LineageStatus, targetLenses []string, nativeSet map[string]bool) reviewRunLensesResult {
+func buildNativeOnlyLensesResult(lineageID string, st rdd.LineageStatus, targetLenses []string, nativeSet map[string]bool, includeFullStatus bool) reviewRunLensesResult {
 	nativePending := make([]string, 0, len(targetLenses))
 	for _, lens := range targetLenses {
 		if nativeSet[lens] {
@@ -1469,11 +1510,11 @@ func buildNativeOnlyLensesResult(lineageID string, st rdd.LineageStatus, targetL
 		ExecutedLenses:      []lensExecResult{},
 		NativeLensesPending: nativePending,
 		NextAction:          nextAction,
-		ReviewStatus:        st,
+		ReviewStatus:        formatReviewStatus(st, includeFullStatus),
 	}
 }
 
-func buildRunningLensesResult(ws *workspaceServices, lineageID string, fallbackStatus rdd.LineageStatus, runningLenses []string, executed []lensExecResult) reviewRunLensesResult {
+func buildRunningLensesResult(ws *workspaceServices, lineageID string, fallbackStatus rdd.LineageStatus, runningLenses []string, executed []lensExecResult, includeFullStatus bool) reviewRunLensesResult {
 	postStatus, postErr := ws.rdd.Status(lineageID)
 	if postErr != nil {
 		postStatus = fallbackStatus
@@ -1485,11 +1526,11 @@ func buildRunningLensesResult(ws *workspaceServices, lineageID string, fallbackS
 		ExecutedLenses:      executed,
 		NativeLensesPending: []string{},
 		NextAction:          formatRunningLensesNextAction(runningLenses, lineageID),
-		ReviewStatus:        postStatus,
+		ReviewStatus:        formatReviewStatus(postStatus, includeFullStatus),
 	}
 }
 
-func buildCompletedLensesResult(ws *workspaceServices, lineageID string, fallbackStatus rdd.LineageStatus, batch *inFlightLensBatch, executed []lensExecResult) reviewRunLensesResult {
+func buildCompletedLensesResult(ws *workspaceServices, lineageID string, fallbackStatus rdd.LineageStatus, batch *inFlightLensBatch, executed []lensExecResult, includeFullStatus bool) reviewRunLensesResult {
 	postStatus, err := ws.rdd.Status(lineageID)
 	if err != nil {
 		postStatus = fallbackStatus
@@ -1533,15 +1574,16 @@ func buildCompletedLensesResult(ws *workspaceServices, lineageID string, fallbac
 		ExecutedLenses:      executed,
 		NativeLensesPending: nativePending,
 		NextAction:          nextAction,
-		ReviewStatus:        postStatus,
+		ReviewStatus:        formatReviewStatus(postStatus, includeFullStatus),
 	}
 }
 
 func (s *Server) handleReviewRunLenses(ctx context.Context, ws *workspaceServices, rawArgs json.RawMessage) (callToolResult, *rpcError) {
 	var args struct {
-		LineageID   string   `json:"lineageId"`
-		Lenses      []string `json:"lenses"`
-		WaitSeconds *int     `json:"waitSeconds"`
+		LineageID         string   `json:"lineageId"`
+		Lenses            []string `json:"lenses"`
+		WaitSeconds       *int     `json:"waitSeconds"`
+		IncludeFullStatus bool     `json:"includeFullStatus"`
 	}
 	if err := json.Unmarshal(rawArgs, &args); err != nil {
 		return toolErr(fmt.Errorf("invalid arguments: %w", err)), nil
@@ -1559,7 +1601,7 @@ func (s *Server) handleReviewRunLenses(ctx context.Context, ws *workspaceService
 		return toolErr(err), nil
 	}
 
-	batch, st, nativeOnly, err := s.attachOrStartLensBatch(ws, lineageID, requestedLenses)
+	batch, st, nativeOnly, err := s.attachOrStartLensBatch(ws, lineageID, requestedLenses, args.IncludeFullStatus)
 	if err != nil {
 		return toolErr(err), nil
 	}
@@ -1575,7 +1617,7 @@ func (s *Server) handleReviewRunLenses(ctx context.Context, ws *workspaceService
 	if !allDone {
 		executed, runningLenses := collectLensExecResults(ws, batch.entries, false)
 		if len(runningLenses) > 0 {
-			return toolJSONOrErr(buildRunningLensesResult(ws, lineageID, st, runningLenses, executed), nil), nil
+			return toolJSONOrErr(buildRunningLensesResult(ws, lineageID, st, runningLenses, executed, args.IncludeFullStatus), nil), nil
 		}
 		select {
 		case <-batch.allDone:
@@ -1586,7 +1628,7 @@ func (s *Server) handleReviewRunLenses(ctx context.Context, ws *workspaceService
 
 	releaseLensBatch(ws, lineageID, batch)
 	executed, _ := collectLensExecResults(ws, batch.entries, true)
-	return toolJSONOrErr(buildCompletedLensesResult(ws, lineageID, st, batch, executed), nil), nil
+	return toolJSONOrErr(buildCompletedLensesResult(ws, lineageID, st, batch, executed, args.IncludeFullStatus), nil), nil
 }
 
 func buildReviewLensPrompt(lineageID, lens, role string) string {
@@ -1786,7 +1828,7 @@ func (s *Server) toolDefinitions() []toolSpec {
 	specs := []toolSpec{
 		{
 			Name:        "todo",
-			Description: "Manage project-scoped ODD todo items (write, add, update, list, clear).",
+			Description: "Manage project-scoped ODD todo items (write, add, update, list, clear). Omit tasks[].id when creating new tasks.",
 			InputSchema: map[string]any{
 				"type": "object",
 				"properties": map[string]any{
@@ -1800,7 +1842,7 @@ func (s *Server) toolDefinitions() []toolSpec {
 						"items": map[string]any{
 							"type": "object",
 							"properties": map[string]any{
-								"id":     map[string]any{"type": "integer"},
+								"id":     map[string]any{"type": "integer", "description": "Optional existing task ID to preserve during write; omit when creating new tasks."},
 								"title":  map[string]any{"type": "string"},
 								"status": map[string]any{"type": "string"},
 								"note":   map[string]any{"type": "string"},
@@ -1950,6 +1992,11 @@ func (s *Server) toolDefinitions() []toolSpec {
 						"minimum":     0,
 						"maximum":     int(maxMCPWaitTimeout / time.Second),
 						"description": fmt.Sprintf("Optional bounded wait window in seconds (0-%d, default %ds) before returning status=\"running\" for chunked re-attachment", int(maxMCPWaitTimeout/time.Second), defaultMCPWaitSeconds()),
+					},
+					"includeFullStatus": map[string]any{
+						"type":        "boolean",
+						"default":     false,
+						"description": "Optional (default false). When true, includes the full rdd.LineageStatus (including advisories, refuterVerdicts, maintenanceHistory, and forecast) in reviewStatus; by default reviewStatus is compact with counts and active blockers only.",
 					},
 				},
 				"required": []string{"lineageId"},

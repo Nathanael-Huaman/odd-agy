@@ -1068,6 +1068,20 @@ func TestMCPToolsListSchemas(t *testing.T) {
 		}
 	}
 
+	// Verify todo schema documents tasks.items.properties.id clearly.
+	todoTool, hasTodo := byName["todo"]
+	if !hasTodo {
+		t.Fatal("tools/list missing todo")
+	}
+	todoProps := todoTool["inputSchema"].(map[string]any)["properties"].(map[string]any)
+	tasksProp := todoProps["tasks"].(map[string]any)
+	tasksItemProps := tasksProp["items"].(map[string]any)["properties"].(map[string]any)
+	taskIDProp := tasksItemProps["id"].(map[string]any)
+	taskIDDesc, _ := taskIDProp["description"].(string)
+	if !strings.Contains(taskIDDesc, "omit when creating new tasks") {
+		t.Fatalf("todo.tasks.items.id description = %q, want guidance containing %q", taskIDDesc, "omit when creating new tasks")
+	}
+
 	// Verify odd_review_run_lenses schema exists and requires lineageId.
 	runLensesTool, hasRunLenses := byName["odd_review_run_lenses"]
 	if !hasRunLenses {
@@ -1080,6 +1094,10 @@ func TestMCPToolsListSchemas(t *testing.T) {
 	}
 	if lensesProp, ok := runLensesProps["lenses"].(map[string]any); !ok || lensesProp["type"] != "array" {
 		t.Fatalf("odd_review_run_lenses missing array lenses property: %+v", runLensesProps)
+	}
+	incFullProp, ok := runLensesProps["includeFullStatus"].(map[string]any)
+	if !ok || incFullProp["type"] != "boolean" || incFullProp["default"] != false {
+		t.Fatalf("odd_review_run_lenses missing boolean includeFullStatus (default false): %+v", runLensesProps)
 	}
 	causEnum := itemProps["causality"].(map[string]any)["enum"].([]any)
 	if len(causEnum) != 3 || causEnum[0] != "candidate" || causEnum[1] != "pre_existing" || causEnum[2] != "unknown" {
@@ -4374,5 +4392,337 @@ func TestCompactExternalMCPResponses(t *testing.T) {
 		t.Fatalf("Serve error: %v", err)
 	}
 }
+
+func TestMCPReviewRunLensesCompactDefaultAndIncludeFullStatus(t *testing.T) {
+	var includeBlocker atomic.Bool
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var payload map[string]any
+		if err := json.NewDecoder(r.Body).Decode(&payload); err != nil {
+			http.Error(w, err.Error(), http.StatusBadRequest)
+			return
+		}
+		msgs := payload["messages"].([]any)
+		var toolCount int
+		for _, rawM := range msgs {
+			if rawM.(map[string]any)["role"] == "tool" {
+				toolCount++
+			}
+		}
+		w.Header().Set("Content-Type", "application/json")
+		if toolCount == 0 {
+			findingsJSON := `{"findings":[{"id":"ADV-1","severity":"WARNING","causality":"candidate","location":"main.go:3","claim":"minor style note"}]}`
+			if includeBlocker.Load() {
+				findingsJSON = `{"findings":[{"id":"ADV-2","severity":"WARNING","causality":"candidate","location":"main.go:3","claim":"minor style note"},{"id":"BLK-1","severity":"SEVERE","causality":"candidate","location":"main.go:3","claim":"unhandled error path"}]}`
+			}
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"id": "m1", "model": "deepseek-v4-pro",
+				"choices": []map[string]any{{
+					"index": 0,
+					"message": map[string]any{
+						"role":              "assistant",
+						"content":           "",
+						"reasoning_content": "submitting findings",
+						"tool_calls": []map[string]any{{
+							"id":   "c1",
+							"type": "function",
+							"function": map[string]any{
+								"name":      "submit_review_findings",
+								"arguments": findingsJSON,
+							},
+						}},
+					},
+					"finish_reason": "tool_calls",
+				}},
+			})
+			return
+		}
+		_ = json.NewEncoder(w).Encode(map[string]any{
+			"id": "m2", "model": "deepseek-v4-pro",
+			"choices": []map[string]any{{
+				"index": 0,
+				"message": map[string]any{
+					"role":              "assistant",
+					"content":           "submitted",
+					"reasoning_content": "done",
+				},
+				"finish_reason": "stop",
+			}},
+		})
+	}))
+	defer srv.Close()
+
+	repo := initMCPRepo(t)
+	if err := os.WriteFile(filepath.Join(repo, "main.go"), []byte("package main\n\nfunc main() { println(42) }\n"), 0o644); err != nil {
+		t.Fatalf("write main.go: %v", err)
+	}
+
+	profiles := config.DefaultProfilesConfig()
+	profiles.ActiveProfile = "deepseek-hybrid"
+	ds := profiles.Providers["deepseek"]
+	ds.BaseURL = srv.URL + "/v1"
+	profiles.Providers["deepseek"] = ds
+	if err := config.SaveProfiles(repo, profiles); err != nil {
+		t.Fatalf("SaveProfiles: %v", err)
+	}
+
+	server := NewServer(ServerConfig{
+		Workspace: repo,
+		LookupEnv: func(k string) (string, bool) {
+			if k == "DEEPSEEK_API_KEY" {
+				return "ds-secret", true
+			}
+			return "", false
+		},
+	})
+	inR, inW := io.Pipe()
+	outR, outW := io.Pipe()
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	serveDone := make(chan error, 1)
+	go func() {
+		serveDone <- server.Serve(ctx, inR, outW)
+		_ = outW.Close()
+	}()
+	cli := &rpcClient{t: t, pw: inW, reader: bufio.NewReader(outR)}
+	_ = cli.call("initialize", map[string]any{"protocolVersion": "2024-11-05"})
+	cli.notify("notifications/initialized", map[string]any{})
+
+	// Case 1: Default compact response with advisory only (no blockers).
+	start1Out, isErr := cli.callTool("odd_review_start", map[string]any{
+		"lenses":       []string{"risk"},
+		"lensesReason": "verify compact reviewStatus summary",
+	})
+	if isErr {
+		t.Fatalf("odd_review_start 1 failed: %s", start1Out)
+	}
+	var start1 rdd.StartResult
+	if err := json.Unmarshal([]byte(start1Out), &start1); err != nil {
+		t.Fatalf("unmarshal start1: %v", err)
+	}
+	if _, isErr := cli.callTool("odd_review_consent", map[string]any{
+		"lineageId":      start1.LineageID,
+		"answer":         "granted",
+		"consentBinding": start1.ConsentBinding,
+	}); isErr {
+		t.Fatal("odd_review_consent 1 failed")
+	}
+
+	run1Out, isErr := cli.callTool("odd_review_run_lenses", map[string]any{
+		"lineageId": start1.LineageID,
+	})
+	if isErr {
+		t.Fatalf("odd_review_run_lenses 1 failed: %s", run1Out)
+	}
+	var run1Obj map[string]any
+	if err := json.Unmarshal([]byte(run1Out), &run1Obj); err != nil {
+		t.Fatalf("unmarshal run1Out: %v\n%s", err, run1Out)
+	}
+	rs1, ok := run1Obj["reviewStatus"].(map[string]any)
+	if !ok {
+		t.Fatalf("run1 reviewStatus missing or not object: %s", run1Out)
+	}
+	for _, omitted := range []string{"advisories", "refuterVerdicts", "maintenanceHistory", "forecast", "lensesReason", "blockers"} {
+		if _, exists := rs1[omitted]; exists {
+			t.Fatalf("compact reviewStatus unexpectedly included %q: %+v", omitted, rs1)
+		}
+	}
+	if rs1["status"] != rdd.StatusApprovedPending {
+		t.Fatalf("rs1.status = %v, want %q", rs1["status"], rdd.StatusApprovedPending)
+	}
+	if int(rs1["advisoryCount"].(float64)) != 1 {
+		t.Fatalf("rs1.advisoryCount = %v, want 1", rs1["advisoryCount"])
+	}
+	if int(rs1["blockerCount"].(float64)) != 0 {
+		t.Fatalf("rs1.blockerCount = %v, want 0", rs1["blockerCount"])
+	}
+	if int(rs1["refuterVerdictCount"].(float64)) != 0 {
+		t.Fatalf("rs1.refuterVerdictCount = %v, want 0", rs1["refuterVerdictCount"])
+	}
+
+	// Abandon lineage 1 before starting lineage 2.
+	if out, isErr := cli.callTool("odd_review_abandon", map[string]any{
+		"lineageId": start1.LineageID,
+		"reason":    "moving to blocker + includeFullStatus test",
+	}); isErr {
+		t.Fatalf("odd_review_abandon 1 failed: %s", out)
+	}
+
+	// Case 2: Blocker present -> compact still omits verbose fields, includes blockers & counts.
+	includeBlocker.Store(true)
+	start2Out, isErr := cli.callTool("odd_review_start", map[string]any{
+		"lenses":       []string{"risk", "readability"},
+		"lensesReason": "verify blockers and includeFullStatus",
+	})
+	if isErr {
+		t.Fatalf("odd_review_start 2 failed: %s", start2Out)
+	}
+	var start2 rdd.StartResult
+	if err := json.Unmarshal([]byte(start2Out), &start2); err != nil {
+		t.Fatalf("unmarshal start2: %v", err)
+	}
+	if _, isErr := cli.callTool("odd_review_consent", map[string]any{
+		"lineageId":      start2.LineageID,
+		"answer":         "granted",
+		"consentBinding": start2.ConsentBinding,
+	}); isErr {
+		t.Fatal("odd_review_consent 2 failed")
+	}
+
+	// Run just "risk" compactly first (readability stays pending).
+	run2CompactOut, isErr := cli.callTool("odd_review_run_lenses", map[string]any{
+		"lineageId": start2.LineageID,
+		"lenses":    []string{"risk"},
+	})
+	if isErr {
+		t.Fatalf("odd_review_run_lenses 2 compact failed: %s", run2CompactOut)
+	}
+	var run2CompactObj map[string]any
+	if err := json.Unmarshal([]byte(run2CompactOut), &run2CompactObj); err != nil {
+		t.Fatalf("unmarshal run2CompactOut: %v\n%s", err, run2CompactOut)
+	}
+	rs2Compact := run2CompactObj["reviewStatus"].(map[string]any)
+	for _, omitted := range []string{"advisories", "refuterVerdicts", "maintenanceHistory", "forecast", "lensesReason"} {
+		if _, exists := rs2Compact[omitted]; exists {
+			t.Fatalf("compact reviewStatus with blocker unexpectedly included %q: %+v", omitted, rs2Compact)
+		}
+	}
+	if int(rs2Compact["blockerCount"].(float64)) != 1 || int(rs2Compact["advisoryCount"].(float64)) != 1 {
+		t.Fatalf("unexpected counts in rs2Compact: %+v", rs2Compact)
+	}
+	if blockers, ok := rs2Compact["blockers"].([]any); !ok || len(blockers) != 1 {
+		t.Fatalf("expected 1 active blocker in compact reviewStatus, got %+v", rs2Compact["blockers"])
+	}
+
+	// Case 3: Run remaining "readability" with includeFullStatus: true -> restores full rdd.LineageStatus.
+	run2FullOut, isErr := cli.callTool("odd_review_run_lenses", map[string]any{
+		"lineageId":         start2.LineageID,
+		"lenses":            []string{"readability"},
+		"includeFullStatus": true,
+	})
+	if isErr {
+		t.Fatalf("odd_review_run_lenses 2 full failed: %s", run2FullOut)
+	}
+	var run2FullObj map[string]any
+	if err := json.Unmarshal([]byte(run2FullOut), &run2FullObj); err != nil {
+		t.Fatalf("unmarshal run2FullOut: %v\n%s", err, run2FullOut)
+	}
+	rs2Full := run2FullObj["reviewStatus"].(map[string]any)
+	if advisories, ok := rs2Full["advisories"].([]any); !ok || len(advisories) == 0 {
+		t.Fatalf("includeFullStatus: true missing advisories: %+v", rs2Full)
+	}
+	if blockers, ok := rs2Full["blockers"].([]any); !ok || len(blockers) == 0 {
+		t.Fatalf("includeFullStatus: true missing blockers: %+v", rs2Full)
+	}
+	if _, ok := rs2Full["forecast"].(map[string]any); !ok {
+		t.Fatalf("includeFullStatus: true missing forecast: %+v", rs2Full)
+	}
+	if rs2Full["lensesReason"] != "verify blockers and includeFullStatus" {
+		t.Fatalf("includeFullStatus: true lensesReason = %v, want %q", rs2Full["lensesReason"], "verify blockers and includeFullStatus")
+	}
+
+	_ = inW.Close()
+	if err := <-serveDone; err != nil {
+		t.Fatalf("Serve error: %v", err)
+	}
+}
+
+func TestMCPTodoWriteIDValidation(t *testing.T) {
+	repo := initMCPRepo(t)
+	server := NewServer(ServerConfig{Workspace: repo})
+
+	inR, inW := io.Pipe()
+	outR, outW := io.Pipe()
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	serveDone := make(chan error, 1)
+	go func() {
+		serveDone <- server.Serve(ctx, inR, outW)
+		_ = outW.Close()
+	}()
+
+	cli := &rpcClient{t: t, pw: inW, reader: bufio.NewReader(outR)}
+	if resp := cli.call("initialize", map[string]any{"protocolVersion": "2024-11-05"}); resp["error"] != nil {
+		t.Fatalf("initialize error: %v", resp["error"])
+	}
+	cli.notify("notifications/initialized", map[string]any{})
+
+	type todoState struct {
+		Tasks []struct {
+			ID     int    `json:"id"`
+			Title  string `json:"title"`
+			Status string `json:"status"`
+		} `json:"tasks"`
+		NextID int `json:"nextId"`
+	}
+
+	assertIntact := func(label string) {
+		t.Helper()
+		listOut, listErr := cli.callTool("todo", map[string]any{"action": "list"})
+		if listErr {
+			t.Fatalf("%s: todo list failed: %s", label, listOut)
+		}
+		var st todoState
+		if err := json.Unmarshal([]byte(listOut), &st); err != nil {
+			t.Fatalf("%s: unmarshal todo list: %v\n%s", label, err, listOut)
+		}
+		if len(st.Tasks) != 2 || st.Tasks[0].ID != 5 || st.Tasks[0].Title != "A" || st.Tasks[1].ID != 6 || st.Tasks[1].Title != "B" || st.NextID != 7 {
+			t.Fatalf("%s: prior tasks mutated: %+v", label, st)
+		}
+	}
+
+	// 1. Empty-list todo write with explicit positive ID and omitted ID.
+	writeOut, isErr := cli.callTool("todo", map[string]any{
+		"action": "write",
+		"tasks": []map[string]any{
+			{"id": 5, "title": "A", "status": "in_progress"},
+			{"title": "B", "status": "pending"},
+		},
+	})
+	if isErr {
+		t.Fatalf("empty-list todo write failed: %s", writeOut)
+	}
+	var st todoState
+	if err := json.Unmarshal([]byte(writeOut), &st); err != nil {
+		t.Fatalf("unmarshal todo write output: %v\n%s", err, writeOut)
+	}
+	if len(st.Tasks) != 2 || st.Tasks[0].ID != 5 || st.Tasks[1].ID != 6 || st.NextID != 7 {
+		t.Fatalf("unexpected empty-list write result: %+v (want IDs [5, 6], nextId 7)", st)
+	}
+
+	// 2. Non-empty todo write with unknown positive ID (id: 99) fails and leaves prior tasks intact.
+	unknownOut, unknownErr := cli.callTool("todo", map[string]any{
+		"action": "write",
+		"tasks": []map[string]any{
+			{"id": 99, "title": "Ghost", "status": "pending"},
+		},
+	})
+	if !unknownErr {
+		t.Fatalf("expected isError=true for unknown positive ID, got: %s", unknownOut)
+	}
+	if !strings.Contains(unknownOut, "omit id when creating new tasks") {
+		t.Fatalf("unknown ID error = %q, want substring %q", unknownOut, "omit id when creating new tasks")
+	}
+	assertIntact("after unknown positive ID")
+
+	// 3. Duplicate positive IDs in todo write fails and leaves prior tasks intact.
+	dupOut, dupErr := cli.callTool("todo", map[string]any{
+		"action": "write",
+		"tasks": []map[string]any{
+			{"id": 5, "title": "Dup 1", "status": "in_progress"},
+			{"id": 5, "title": "Dup 2", "status": "pending"},
+		},
+	})
+	if !dupErr {
+		t.Fatalf("expected isError=true for duplicate positive IDs, got: %s", dupOut)
+	}
+	assertIntact("after duplicate positive IDs")
+
+	_ = inW.Close()
+	if err := <-serveDone; err != nil {
+		t.Fatalf("Serve error: %v", err)
+	}
+}
+
 
 
