@@ -120,11 +120,15 @@ func TestSessionStart_SummaryInjection(t *testing.T) {
 		t.Fatalf("expected 1 injected systemMessage, got %+v", out)
 	}
 	msg := out.InjectSteps[0].SystemMessage.SystemMessage
-	for _, want := range []string{"full-delegation", "true", "deepseek-hybrid", "odd/tasks/feat.md", "2", "mem_context", "mem_search", "mem_get_observation"} {
+	if strings.Contains(msg, "\n") {
+		t.Errorf("SessionStart summary %q must be single-line", msg)
+	}
+	for _, want := range []string{"full-delegation", "true", "deepseek-hybrid", "odd/tasks/feat.md", "2", "engramResume:", "mem_current_project", "project_transition_conflict", "mem_context", "mem_search", "mem_get_observation"} {
 		if !strings.Contains(msg, want) {
 			t.Errorf("SessionStart summary %q missing %q", msg, want)
 		}
 	}
+	assertEngramResumeOrder(t, msg)
 	if strings.Contains(msg, "odd/tasks/done.md") {
 		t.Errorf("SessionStart summary %q should not list closed task file odd/tasks/done.md", msg)
 	}
@@ -141,8 +145,9 @@ func TestSessionStart_SummaryInjection(t *testing.T) {
 	dispatchJSON(t, "SessionStart", InvocationInput{
 		CommonInput: CommonInput{ConversationID: "conv-no-engram", WorkspacePaths: []string{repoNoEngram}},
 	}, &outNoEngram)
-	if strings.Contains(outNoEngram.InjectSteps[0].SystemMessage.SystemMessage, "mem_context") {
-		t.Errorf("SessionStart should not inject Engram resume hint without open tasks or engram config: %q", outNoEngram.InjectSteps[0].SystemMessage.SystemMessage)
+	noEngramMsg := outNoEngram.InjectSteps[0].SystemMessage.SystemMessage
+	if strings.Contains(noEngramMsg, "mem_context") || strings.Contains(noEngramMsg, "mem_current_project") || strings.Contains(noEngramMsg, "engramResume") {
+		t.Errorf("SessionStart should not inject Engram resume hint without open tasks or engram config: %q", noEngramMsg)
 	}
 
 	// No open tasks, engram configured in .agents/mcp_config.json -> injects Engram resume hint.
@@ -152,11 +157,15 @@ func TestSessionStart_SummaryInjection(t *testing.T) {
 		CommonInput: CommonInput{ConversationID: "conv-engram", WorkspacePaths: []string{repoNoEngram}},
 	}, &outEngram)
 	engramMsg := outEngram.InjectSteps[0].SystemMessage.SystemMessage
-	for _, want := range []string{"mem_context", "mem_search", "mem_get_observation", "odd/tasks/*.md"} {
+	if strings.Contains(engramMsg, "\n") {
+		t.Errorf("SessionStart with configured engram %q must be single-line", engramMsg)
+	}
+	for _, want := range []string{"engramResume:", "mem_current_project", "project_transition_conflict", "mem_context", "mem_search", "mem_get_observation", "odd/tasks/*.md"} {
 		if !strings.Contains(engramMsg, want) {
 			t.Errorf("SessionStart with configured engram %q missing %q", engramMsg, want)
 		}
 	}
+	assertEngramResumeOrder(t, engramMsg)
 
 	// Disabled engram in .agents/mcp_config.json without open tasks -> no Engram resume hint.
 	writeFile(t, filepath.Join(repoNoEngram, ".agents", "mcp_config.json"), `{"mcpServers":{"engram":{"command":"engram","args":["mcp"],"disabled":true}}}`+"\n")
@@ -164,8 +173,9 @@ func TestSessionStart_SummaryInjection(t *testing.T) {
 	dispatchJSON(t, "SessionStart", InvocationInput{
 		CommonInput: CommonInput{ConversationID: "conv-disabled-engram", WorkspacePaths: []string{repoNoEngram}},
 	}, &outDisabledEngram)
-	if strings.Contains(outDisabledEngram.InjectSteps[0].SystemMessage.SystemMessage, "mem_context") {
-		t.Errorf("SessionStart should not inject Engram resume hint when engram is disabled: %q", outDisabledEngram.InjectSteps[0].SystemMessage.SystemMessage)
+	disabledEngramMsg := outDisabledEngram.InjectSteps[0].SystemMessage.SystemMessage
+	if strings.Contains(disabledEngramMsg, "mem_context") || strings.Contains(disabledEngramMsg, "mem_current_project") || strings.Contains(disabledEngramMsg, "engramResume") {
+		t.Errorf("SessionStart should not inject Engram resume hint when engram is disabled: %q", disabledEngramMsg)
 	}
 
 	// Corrupt or non-object .agents/mcp_config.json without open tasks -> degrades cleanly without failing or leaking.
@@ -186,6 +196,17 @@ func TestSessionStart_SummaryInjection(t *testing.T) {
 		if strings.Contains(outBad.InjectSteps[0].SystemMessage.SystemMessage, "sk-super-secret-leak") {
 			t.Fatalf("SessionStart leaked secret from mcp_config.json: %q", outBad.InjectSteps[0].SystemMessage.SystemMessage)
 		}
+	}
+}
+
+func assertEngramResumeOrder(t *testing.T, msg string) {
+	t.Helper()
+	idxCurrent := strings.Index(msg, "mem_current_project")
+	idxContext := strings.Index(msg, "mem_context")
+	idxSearch := strings.Index(msg, "mem_search")
+	idxObs := strings.Index(msg, "mem_get_observation")
+	if idxCurrent < 0 || idxContext <= idxCurrent || idxSearch <= idxContext || idxObs <= idxSearch {
+		t.Errorf("SessionStart summary %q must order mem_current_project -> mem_context -> mem_search -> mem_get_observation", msg)
 	}
 }
 
