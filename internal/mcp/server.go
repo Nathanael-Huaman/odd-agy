@@ -918,23 +918,17 @@ func (s *Server) handleReviewConsent(ws *workspaceServices, rawArgs json.RawMess
 	if err := json.Unmarshal(rawArgs, &args); err != nil {
 		return toolErr(fmt.Errorf("invalid arguments: %w", err)), nil
 	}
-	var (
-		res rdd.LineageStatus
-		err error
-	)
-	if len(args.ConsentBinding) > 0 {
-		trimmed := bytes.TrimSpace(args.ConsentBinding)
+	trimmed := bytes.TrimSpace(args.ConsentBinding)
+	var binding string
+	if len(trimmed) > 0 {
 		if bytes.Equal(trimmed, []byte("null")) {
 			return toolErr(errors.New("invalid consentBinding: must be a string, not null")), nil
 		}
-		var binding string
 		if uErr := json.Unmarshal(trimmed, &binding); uErr != nil {
 			return toolErr(fmt.Errorf("invalid consentBinding: %w", uErr)), nil
 		}
-		res, err = ws.rdd.AnswerConsentWithBinding(args.LineageID, args.Answer, binding)
-	} else {
-		res, err = ws.rdd.AnswerConsent(args.LineageID, args.Answer)
 	}
+	res, err := ws.rdd.AnswerConsentWithBinding(args.LineageID, args.Answer, binding)
 	return toolJSONOrErr(res, err), nil
 }
 
@@ -1821,7 +1815,10 @@ func (s *Server) toolDefinitions() []toolSpec {
 				"properties": map[string]any{
 					"lineageId":      map[string]any{"type": "string"},
 					"answer":         map[string]any{"type": "string", "enum": []string{"granted", "declined"}},
-					"consentBinding": map[string]any{"type": "string"},
+					"consentBinding": map[string]any{
+						"type":        "string",
+						"description": "Consent binding token returned by odd_review_start (sha256:...). Required whenever odd_review_start returned a consentBinding; optional only for legacy unbound lineages.",
+					},
 				},
 				"required": []string{"lineageId", "answer"},
 			},

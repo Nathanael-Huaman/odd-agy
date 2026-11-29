@@ -559,13 +559,15 @@ func TestE2EFullProjectLifecycleViaBinaryAndPnpmWrapper(t *testing.T) {
 		"lensesReason": "E2E smoke check on src/app.go change",
 	})
 	lineageID, _ := started["lineageId"].(string)
-	if lineageID == "" || started["consentRequired"] != true {
+	consentBinding, _ := started["consentBinding"].(string)
+	if lineageID == "" || started["consentRequired"] != true || !strings.HasPrefix(consentBinding, "sha256:") {
 		t.Fatalf("unexpected odd_review_start result: %+v", started)
 	}
 
 	consent := client.callTool("odd_review_consent", map[string]any{
-		"lineageId": lineageID,
-		"answer":    "granted",
+		"lineageId":      lineageID,
+		"answer":         "granted",
+		"consentBinding": consentBinding,
 	})
 	if consent["status"] != "collecting_lenses" {
 		t.Fatalf("unexpected consent status: %+v", consent)
