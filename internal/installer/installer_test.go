@@ -3084,6 +3084,195 @@ func TestGlobalEngramMCPRegistrationAndDoctorCheck(t *testing.T) {
 			t.Fatalf("null engram not replaced cleanly: %#v", docNull["mcpServers"])
 		}
 	})
+
+	// 7. R3-001 / R4-004: UnregisterGlobalMCPServer reports EngramRegistered=false for disabled, null, or empty-command user-owned engram.
+	t.Run("unregister_reports_engram_registered_false_when_user_engram_disabled_null_or_empty", func(t *testing.T) {
+		for _, tc := range []struct {
+			name   string
+			engram any
+		}{
+			{
+				name:   "disabled_user_engram",
+				engram: map[string]any{"command": "/user/engram", "args": []string{"mcp"}, "disabled": true},
+			},
+			{
+				name:   "null_user_engram",
+				engram: nil,
+			},
+			{
+				name:   "empty_command_user_engram",
+				engram: map[string]any{"command": "   ", "args": []string{"mcp"}},
+			},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				home := t.TempDir()
+				mcpPath := GlobalMCPConfigPath(home)
+				if err := os.MkdirAll(filepath.Dir(mcpPath), 0o755); err != nil {
+					t.Fatal(err)
+				}
+
+				// Case A: odd-agy present (Changed=true).
+				writeJSONFile(t, mcpPath, map[string]any{
+					"mcpServers": map[string]any{
+						ManagedMCPKey: map[string]any{"command": "odd-agy", "args": []string{"mcp"}, "disabled": false},
+						EngramMCPKey:  tc.engram,
+					},
+				})
+				un1, err := UnregisterGlobalMCPServer(home)
+				if err != nil {
+					t.Fatalf("UnregisterGlobalMCPServer (Changed=true): %v", err)
+				}
+				if !un1.Changed || un1.EngramRegistered {
+					t.Fatalf("UnregisterGlobalMCPServer (Changed=true) = %+v, want Changed=true EngramRegistered=false", un1)
+				}
+
+				// Case B: odd-agy absent (Changed=false).
+				un2, err := UnregisterGlobalMCPServer(home)
+				if err != nil {
+					t.Fatalf("UnregisterGlobalMCPServer (Changed=false): %v", err)
+				}
+				if un2.Changed || un2.EngramRegistered {
+					t.Fatalf("UnregisterGlobalMCPServer (Changed=false) = %+v, want Changed=false EngramRegistered=false", un2)
+				}
+			})
+		}
+	})
+
+	// 8. R4-001: If writeGlobalMCPManaged fails after writing mcp_config.json, mcp_config.json is rolled back cleanly.
+	t.Run("rolls_back_mcp_config_when_write_global_mcp_managed_fails", func(t *testing.T) {
+		if os.Geteuid() == 0 {
+			t.Skip("chmod 0o500 does not block root writes")
+		}
+		binDir := t.TempDir()
+		if err := os.WriteFile(filepath.Join(binDir, "engram"), []byte("#!/bin/sh\nexit 0\n"), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		t.Setenv("PATH", binDir)
+
+		// Subcase A: pre-existing mcp_config.json is rolled back to its original bytes.
+		homeExisting := t.TempDir()
+		mcpPathExisting := GlobalMCPConfigPath(homeExisting)
+		if err := os.MkdirAll(filepath.Dir(mcpPathExisting), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		const origMCP = "{\n  \"customTop\": \"keep\",\n  \"mcpServers\": {}\n}\n"
+		if err := os.WriteFile(mcpPathExisting, []byte(origMCP), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		configDirExisting := filepath.Join(homeExisting, ".config")
+		if err := os.MkdirAll(configDirExisting, 0o500); err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { _ = os.Chmod(configDirExisting, 0o700) })
+
+		if _, err := RegisterGlobalMCPServer(homeExisting, "/opt/odd-agy"); err == nil {
+			t.Fatalf("expected RegisterGlobalMCPServer to fail when ~/.config is read-only")
+		}
+		gotMCP, err := os.ReadFile(mcpPathExisting)
+		if err != nil {
+			t.Fatalf("read mcp_config.json after rollback: %v", err)
+		}
+		if string(gotMCP) != origMCP {
+			t.Fatalf("mcp_config.json not rolled back:\ngot:\n%s\nwant:\n%s", string(gotMCP), origMCP)
+		}
+
+		// Subcase B: non-existent mcp_config.json is removed on rollback.
+		homeNew := t.TempDir()
+		configDirNew := filepath.Join(homeNew, ".config")
+		if err := os.MkdirAll(configDirNew, 0o500); err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { _ = os.Chmod(configDirNew, 0o700) })
+
+		if _, err := RegisterGlobalMCPServer(homeNew, "/opt/odd-agy"); err == nil {
+			t.Fatalf("expected RegisterGlobalMCPServer to fail when ~/.config is read-only")
+		}
+		if _, err := os.Stat(GlobalMCPConfigPath(homeNew)); !errors.Is(err, os.ErrNotExist) {
+			t.Fatalf("expected newly created mcp_config.json to be removed on rollback, stat err=%v", err)
+		}
+	})
+
+	// 9. R4-002: Doctor reports accurate non-misleading status for user-owned disabled engram (no 'odd-agy permissions enable').
+	t.Run("doctor_user_owned_disabled_engram_status", func(t *testing.T) {
+		ws := t.TempDir()
+		home := t.TempDir()
+		if _, err := Init(ws, InitOptions{
+			HomeDir:  home,
+			LookPath: fakeLookPath(map[string]string{"agy": "/bin/agy"}),
+		}); err != nil {
+			t.Fatalf("Init: %v", err)
+		}
+
+		mcpPath := GlobalMCPConfigPath(home)
+		if err := os.MkdirAll(filepath.Dir(mcpPath), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		writeJSONFile(t, mcpPath, map[string]any{
+			"mcpServers": map[string]any{
+				"engram": map[string]any{
+					"command":  "/custom/engram",
+					"args":     []string{"mcp"},
+					"disabled": true,
+				},
+			},
+		})
+
+		rep, err := Doctor(ws, DoctorOptions{
+			HomeDir:  home,
+			LookPath: fakeLookPath(map[string]string{"agy": "/bin/agy", "engram": "/bin/engram"}),
+		})
+		if err != nil {
+			t.Fatalf("Doctor: %v", err)
+		}
+		var engramCheck Check
+		var found bool
+		for _, c := range rep.Checks {
+			if c.Name == "engram-mcp-registration" {
+				engramCheck = c
+				found = true
+				break
+			}
+		}
+		if !found {
+			t.Fatalf("missing engram-mcp-registration check: %+v", rep.Checks)
+		}
+		if strings.Contains(engramCheck.Detail, "odd-agy permissions enable") {
+			t.Fatalf("user-owned disabled engram check should NOT recommend 'odd-agy permissions enable': %+v", engramCheck)
+		}
+		if !strings.Contains(engramCheck.Detail, "disabled") || !strings.Contains(engramCheck.Detail, "user") {
+			t.Fatalf("user-owned disabled engram check detail = %q, want mention of user and disabled", engramCheck.Detail)
+		}
+	})
+}
+
+func TestUnregisterGlobalMCPServerMalformedEngramDoesNotMutateDisk(t *testing.T) {
+	home := t.TempDir()
+	mcpPath := GlobalMCPConfigPath(home)
+	if err := os.MkdirAll(filepath.Dir(mcpPath), 0o755); err != nil {
+		t.Fatal(err)
+	}
+
+	const origRaw = "{\n  \"mcpServers\": {\n    \"odd-agy\": {\n      \"command\": \"odd-agy\",\n      \"args\": [\"mcp\"],\n      \"disabled\": false\n    },\n    \"engram\": \"not-an-object\"\n  }\n}\n"
+	if err := os.WriteFile(mcpPath, []byte(origRaw), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	if _, err := UnregisterGlobalMCPServer(home); err == nil {
+		t.Fatalf("expected UnregisterGlobalMCPServer to fail on non-object mcpServers.engram")
+	}
+
+	gotRaw, err := os.ReadFile(mcpPath)
+	if err != nil {
+		t.Fatalf("read mcp_config.json: %v", err)
+	}
+	if string(gotRaw) != origRaw {
+		t.Fatalf("mcp_config.json mutated on error:\ngot:\n%s\nwant:\n%s", string(gotRaw), origRaw)
+	}
+	if matches, err := filepath.Glob(mcpPath + ".odd-agy.bak.*"); err != nil {
+		t.Fatal(err)
+	} else if len(matches) != 0 {
+		t.Fatalf("expected zero backup files created on error, got %v", matches)
+	}
 }
 
 

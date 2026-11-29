@@ -1266,13 +1266,15 @@ func TestStartForecastAndConsentBinding(t *testing.T) {
 		t.Fatalf("Status.Forecast unexpected: %+v", statusBefore.Forecast)
 	}
 
-	// Mismatched ConsentBinding fails closed and leaves status consent_required.
-	if _, err := eng.AnswerConsentWithBinding(stNative.LineageID, "granted", "sha256:0000"); err == nil {
-		t.Fatal("expected AnswerConsentWithBinding to fail closed on mismatched binding")
-	}
-	statusAfterMismatch, err := eng.Status(stNative.LineageID)
-	if err != nil || statusAfterMismatch.Status != StatusConsentRequired {
-		t.Fatalf("expected status to remain consent_required after mismatch, got (%+v, %v)", statusAfterMismatch, err)
+	// Empty, whitespace, and mismatched ConsentBinding values all fail closed and leave status consent_required.
+	for _, badBinding := range []string{"", "   ", "sha256:0000"} {
+		if _, err := eng.AnswerConsentWithBinding(stNative.LineageID, "granted", badBinding); err == nil {
+			t.Fatalf("expected AnswerConsentWithBinding(%q) to fail closed when persisted ConsentBinding is non-empty", badBinding)
+		}
+		statusAfterBad, err := eng.Status(stNative.LineageID)
+		if err != nil || statusAfterBad.Status != StatusConsentRequired || statusAfterBad.ConsentBinding != stNative.ConsentBinding {
+			t.Fatalf("expected status=consent_required and unchanged ConsentBinding after %q, got (%+v, %v)", badBinding, statusAfterBad, err)
+		}
 	}
 
 	// Matching ConsentBinding succeeds.
@@ -1539,6 +1541,43 @@ func TestAbandonAndRecoverLifecycle(t *testing.T) {
 	}
 	if err := os.WriteFile(consumedFile, origConsumed, 0o644); err != nil {
 		t.Fatalf("restore consumed-digests.json: %v", err)
+	}
+
+	// 6. Intact StatusDeclined lineage is terminal: Abandon and Recover must reject it and preserve its JSON byte-identically.
+	sDeclined, err := eng.Start(StartRequest{Lenses: []string{"risk"}, LensesReason: "declined terminal check"})
+	if err != nil {
+		t.Fatalf("Start sDeclined: %v", err)
+	}
+	if decSt, err := eng.AnswerConsent(sDeclined.LineageID, "declined"); err != nil || decSt.Status != StatusDeclined {
+		t.Fatalf("AnswerConsent(declined) = (%+v, %v), want StatusDeclined", decSt, err)
+	}
+	linPathDeclined := filepath.Join(dir, ".git", "odd-agy", "rdd", "lineages", sDeclined.LineageID+".json")
+	origDeclinedJSON, err := os.ReadFile(linPathDeclined)
+	if err != nil {
+		t.Fatalf("read declined lineage JSON: %v", err)
+	}
+	if _, err := eng.Abandon(sDeclined.LineageID, "cannot abandon declined"); err == nil {
+		t.Fatal("expected Abandon on terminal StatusDeclined lineage to fail")
+	}
+	afterAbandonJSON, err := os.ReadFile(linPathDeclined)
+	if err != nil {
+		t.Fatalf("read declined lineage JSON after Abandon: %v", err)
+	}
+	if string(afterAbandonJSON) != string(origDeclinedJSON) {
+		t.Fatalf("Abandon modified declined lineage JSON:\ngot:\n%s\nwant:\n%s", afterAbandonJSON, origDeclinedJSON)
+	}
+	if _, err := eng.Recover(sDeclined.LineageID, "cannot recover intact declined"); err == nil {
+		t.Fatal("expected Recover on intact terminal StatusDeclined lineage to fail")
+	}
+	afterRecoverJSON, err := os.ReadFile(linPathDeclined)
+	if err != nil {
+		t.Fatalf("read declined lineage JSON after Recover: %v", err)
+	}
+	if string(afterRecoverJSON) != string(origDeclinedJSON) {
+		t.Fatalf("Recover overwrote intact declined lineage JSON:\ngot:\n%s\nwant:\n%s", afterRecoverJSON, origDeclinedJSON)
+	}
+	if stDec, err := eng.Status(sDeclined.LineageID); err != nil || stDec.Status != StatusDeclined {
+		t.Fatalf("Status after rejected Abandon/Recover = (%+v, %v), want StatusDeclined", stDec, err)
 	}
 }
 

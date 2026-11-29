@@ -884,10 +884,12 @@ func (m Model) globalMCPToggleIsEnabled() bool {
 	if !m.globalPermsEnabled || !m.globalAppPermsEnabled || !m.globalMCPRegistered {
 		return false
 	}
-	if m.opts.LookPath != nil {
-		if _, err := m.opts.LookPath("engram"); err == nil && !m.globalEngramPresent {
-			return false
-		}
+	lookPath := m.opts.LookPath
+	if lookPath == nil {
+		lookPath = exec.LookPath
+	}
+	if _, err := lookPath("engram"); err == nil && !m.globalEngramPresent {
+		return false
 	}
 	return true
 }

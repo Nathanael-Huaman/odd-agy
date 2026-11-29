@@ -911,14 +911,30 @@ func (s *Server) handleReviewStart(ws *workspaceServices, rawArgs json.RawMessag
 
 func (s *Server) handleReviewConsent(ws *workspaceServices, rawArgs json.RawMessage) (callToolResult, *rpcError) {
 	var args struct {
-		LineageID      string `json:"lineageId"`
-		Answer         string `json:"answer"`
-		ConsentBinding string `json:"consentBinding"`
+		LineageID      string          `json:"lineageId"`
+		Answer         string          `json:"answer"`
+		ConsentBinding json.RawMessage `json:"consentBinding"`
 	}
 	if err := json.Unmarshal(rawArgs, &args); err != nil {
 		return toolErr(fmt.Errorf("invalid arguments: %w", err)), nil
 	}
-	res, err := ws.rdd.AnswerConsentWithBinding(args.LineageID, args.Answer, args.ConsentBinding)
+	var (
+		res rdd.LineageStatus
+		err error
+	)
+	if len(args.ConsentBinding) > 0 {
+		trimmed := bytes.TrimSpace(args.ConsentBinding)
+		if bytes.Equal(trimmed, []byte("null")) {
+			return toolErr(errors.New("invalid consentBinding: must be a string, not null")), nil
+		}
+		var binding string
+		if uErr := json.Unmarshal(trimmed, &binding); uErr != nil {
+			return toolErr(fmt.Errorf("invalid consentBinding: %w", uErr)), nil
+		}
+		res, err = ws.rdd.AnswerConsentWithBinding(args.LineageID, args.Answer, binding)
+	} else {
+		res, err = ws.rdd.AnswerConsent(args.LineageID, args.Answer)
+	}
 	return toolJSONOrErr(res, err), nil
 }
 

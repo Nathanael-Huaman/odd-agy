@@ -310,7 +310,7 @@ func checkGlobalEngramMCPRegistration(homeDir string, engramOnPath bool) Check {
 			Detail: "skipped: engram binary not found on PATH",
 		}
 	}
-	registered, cmd, _, err := GlobalEngramMCPServerRegistered(homeDir)
+	present, enabled, cmd, managed, err := GlobalEngramMCPStatus(homeDir)
 	if err != nil {
 		return Check{
 			Name:   "engram-mcp-registration",
@@ -318,11 +318,18 @@ func checkGlobalEngramMCPRegistration(homeDir string, engramOnPath bool) Check {
 			Detail: err.Error(),
 		}
 	}
-	if registered {
+	if enabled {
 		return Check{
 			Name:   "engram-mcp-registration",
 			Status: CheckOK,
 			Detail: fmt.Sprintf("engram MCP server registered in ~/.gemini/config/mcp_config.json (command=%s)", cmd),
+		}
+	}
+	if present && !managed {
+		return Check{
+			Name:   "engram-mcp-registration",
+			Status: CheckOK,
+			Detail: "\"engram\" MCP server is configured by user as disabled in ~/.gemini/config/mcp_config.json",
 		}
 	}
 	return Check{

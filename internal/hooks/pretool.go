@@ -23,6 +23,10 @@ func handlePreToolUse(in PreToolUseInput) (PreToolUseOutput, error) {
 		return PreToolUseOutput{}, err
 	}
 
+	if reason := checkCallMCPToolAliasConflict(in.ToolCall.Name, in.ToolCall.Args); reason != "" {
+		return PreToolUseOutput{Decision: DecisionDeny, Reason: reason}, nil
+	}
+
 	if mcpTool, isCallMCP, ok := resolveOddAgyMCPTool(in.ToolCall.Name, in.ToolCall.Args); ok {
 		switch mcpTool {
 		case "odd_review_consent":
@@ -1188,16 +1192,13 @@ func resolveOddAgyMCPTool(rawToolName string, args map[string]any) (toolName str
 			return name, false, true
 		}
 	case lower == "call_mcp_tool":
-		server := strings.ToLower(strings.TrimSpace(getStringArg(args, "ServerName")))
-		if server == "" {
-			server = strings.ToLower(strings.TrimSpace(getStringArg(args, "server_name")))
+		server, ok := resolveCallMCPAlias(args, "ServerName", "server_name")
+		if !ok {
+			return "", false, false
 		}
 		if server == "odd-agy" {
-			name := strings.ToLower(strings.TrimSpace(getStringArg(args, "ToolName")))
-			if name == "" {
-				name = strings.ToLower(strings.TrimSpace(getStringArg(args, "tool_name")))
-			}
-			if name != "" {
+			name, ok := resolveCallMCPAlias(args, "ToolName", "tool_name")
+			if ok && name != "" {
 				return name, true, true
 			}
 		}
@@ -1228,19 +1229,57 @@ func resolveEngramMCPTool(rawToolName string, args map[string]any) (toolName str
 			return name, true
 		}
 	case lower == "call_mcp_tool":
-		server := strings.ToLower(strings.TrimSpace(getStringArg(args, "ServerName")))
-		if server == "" {
-			server = strings.ToLower(strings.TrimSpace(getStringArg(args, "server_name")))
+		server, ok := resolveCallMCPAlias(args, "ServerName", "server_name")
+		if !ok {
+			return "", false
 		}
 		if server == "engram" {
-			name := strings.ToLower(strings.TrimSpace(getStringArg(args, "ToolName")))
-			if name == "" {
-				name = strings.ToLower(strings.TrimSpace(getStringArg(args, "tool_name")))
-			}
-			if name != "" {
+			name, ok := resolveCallMCPAlias(args, "ToolName", "tool_name")
+			if ok && name != "" {
 				return name, true
 			}
 		}
+	}
+	return "", false
+}
+
+func checkCallMCPToolAliasConflict(rawToolName string, args map[string]any) string {
+	if !strings.EqualFold(strings.TrimSpace(rawToolName), "call_mcp_tool") {
+		return ""
+	}
+	if hasConflictingCallMCPAlias(args, "ServerName", "server_name") || hasConflictingCallMCPAlias(args, "ToolName", "tool_name") {
+		return "Conflicting ServerName/server_name or ToolName/tool_name aliases in call_mcp_tool are not allowed"
+	}
+	return ""
+}
+
+func hasConflictingCallMCPAlias(args map[string]any, pascalKey, snakeKey string) bool {
+	v1, ok1 := lookupArg(args, pascalKey)
+	v2, ok2 := lookupArg(args, snakeKey)
+	if !ok1 || !ok2 {
+		return false
+	}
+	s1, isStr1 := v1.(string)
+	s2, isStr2 := v2.(string)
+	if !isStr1 || !isStr2 {
+		return v1 != nil || v2 != nil
+	}
+	n1 := strings.ToLower(strings.TrimSpace(s1))
+	n2 := strings.ToLower(strings.TrimSpace(s2))
+	return n1 != "" && n2 != "" && n1 != n2
+}
+
+func resolveCallMCPAlias(args map[string]any, pascalKey, snakeKey string) (string, bool) {
+	pascalVal := strings.ToLower(strings.TrimSpace(getStringArg(args, pascalKey)))
+	snakeVal := strings.ToLower(strings.TrimSpace(getStringArg(args, snakeKey)))
+	if pascalVal != "" && snakeVal != "" && pascalVal != snakeVal {
+		return "", false
+	}
+	if pascalVal != "" {
+		return pascalVal, true
+	}
+	if snakeVal != "" {
+		return snakeVal, true
 	}
 	return "", false
 }
