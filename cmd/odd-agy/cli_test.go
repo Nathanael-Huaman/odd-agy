@@ -1721,4 +1721,79 @@ func TestPermissionsStatusReportsDisabledEngramOwnership(t *testing.T) {
 	})
 }
 
+func TestEngramPluginWarningsInCLI(t *testing.T) {
+	dir := t.TempDir()
+	fakeHome := t.TempDir()
+	t.Setenv("HOME", fakeHome)
+
+	binDir := t.TempDir()
+	if err := os.WriteFile(filepath.Join(binDir, "agy"), []byte("#!/bin/sh\nexit 0\n"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(binDir, "engram"), []byte("#!/bin/sh\nexit 0\n"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("PATH", binDir)
+
+	pluginDir := filepath.Join(fakeHome, ".gemini", "antigravity-cli", "plugins", "gentle-ai-engram")
+	if err := os.MkdirAll(pluginDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(pluginDir, "plugin.json"), []byte(`{"name":"gentle-ai"}`), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	const secretVal = "secret-cli-plugin-env-xyz"
+	if err := os.WriteFile(filepath.Join(pluginDir, "mcp_config.json"), []byte(`{"mcpServers":{"engram":{"command":"engram","args":["mcp"],"env":{"KEY":"`+secretVal+`"}}}}`), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	// 1. permissions status warns with exact plugin name/server and path.
+	code, out, errOut := runCLI(t, dir, "permissions", "status")
+	if code != 0 || errOut != "" {
+		t.Fatalf("permissions status => code=%d out=%q err=%q", code, out, errOut)
+	}
+	if !strings.Contains(out, "warning: duplicate Engram MCP plugin(s) detected:") ||
+		!strings.Contains(out, "gentle-ai_engram") || !strings.Contains(out, pluginDir) {
+		t.Fatalf("expected duplicate Engram plugin warning in permissions status output:\n%s", out)
+	}
+	if strings.Contains(out, secretVal) {
+		t.Fatalf("permissions status leaked plugin env secret:\n%s", out)
+	}
+
+	// 2. init --allow-mcp registers engram, preserves plugin dir, and prints duplicate plugin warning.
+	code, out, errOut = runCLI(t, dir, "init", "--allow-mcp")
+	if code != 0 || errOut != "" {
+		t.Fatalf("init --allow-mcp => code=%d out=%q err=%q", code, out, errOut)
+	}
+	if !strings.Contains(out, "warning: duplicate Engram MCP plugin(s) detected:") ||
+		!strings.Contains(out, "gentle-ai_engram") || !strings.Contains(out, pluginDir) {
+		t.Fatalf("expected duplicate Engram plugin warning in init --allow-mcp output:\n%s", out)
+	}
+	if _, err := os.Stat(pluginDir); err != nil {
+		t.Fatalf("plugin directory deleted by init --allow-mcp: %v", err)
+	}
+
+	// 3. permissions enable & allow-mcp print duplicate plugin warning.
+	for _, sub := range []string{"enable", "allow-mcp"} {
+		code, out, errOut = runCLI(t, dir, "permissions", sub)
+		if code != 0 || errOut != "" {
+			t.Fatalf("permissions %s => code=%d out=%q err=%q", sub, code, out, errOut)
+		}
+		if !strings.Contains(out, "warning: duplicate Engram MCP plugin(s) detected:") ||
+			!strings.Contains(out, "gentle-ai_engram") || !strings.Contains(out, pluginDir) {
+			t.Fatalf("expected duplicate Engram plugin warning in permissions %s output:\n%s", sub, out)
+		}
+	}
+
+	// 4. doctor surfaces engram-plugin-collision warning.
+	code, out, errOut = runCLI(t, dir, "doctor")
+	if code != 0 || errOut != "" {
+		t.Fatalf("doctor => code=%d out=%q err=%q", code, out, errOut)
+	}
+	if !strings.Contains(out, "engram-plugin-collision") || !strings.Contains(out, "gentle-ai_engram") || !strings.Contains(out, pluginDir) {
+		t.Fatalf("expected engram-plugin-collision warning in doctor output:\n%s", out)
+	}
+}
+
+
 

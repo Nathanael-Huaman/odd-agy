@@ -248,6 +248,7 @@ func runInit(args []string, stdout, stderr io.Writer, cwd string) int {
 	if allowMCP {
 		fmt.Fprintf(stdout, "initialized %d asset(s) under .agents/ (manifest=%s preservedConfig=%t engramMCP=%t globalMCP=enabled settings=%s appConfig=%s mcpConfig=%s)\n",
 			len(res.InstalledFiles), res.ManifestPath, res.PreservedConfig, res.AddedEngramMCP, res.GlobalSettingsPath, res.GlobalAppConfigPath, res.GlobalMCPConfigPath)
+		printEngramPluginWarning(stdout, res.EngramPluginCollisions)
 		return exitOK
 	}
 	fmt.Fprintf(stdout, "initialized %d asset(s) under .agents/ (manifest=%s preservedConfig=%t engramMCP=%t)\n",
@@ -543,6 +544,10 @@ func runPermissions(args []string, stdout, stderr io.Writer) int {
 		fmt.Fprintf(stdout, "global Desktop App MCP permissions: %s (%s)\n", appPermState, installer.GlobalAppConfigPath(""))
 		fmt.Fprintf(stdout, "global MCP registration: %s (%s)\n", regState, installer.GlobalMCPConfigPath(""))
 		fmt.Fprintf(stdout, "global Engram MCP registration: %s (%s)\n", engramState, installer.GlobalMCPConfigPath(""))
+		homeDir, _ := os.UserHomeDir()
+		if collisions, err := installer.DetectEngramMCPPlugins(homeDir); err == nil {
+			printEngramPluginWarning(stdout, collisions)
+		}
 		return exitOK
 
 	case "enable", "allow-mcp":
@@ -567,6 +572,7 @@ func runPermissions(args []string, stdout, stderr io.Writer) int {
 			fmt.Fprintf(stdout, " mcpBackup=%s", regRes.BackupPath)
 		}
 		fmt.Fprintln(stdout, ")")
+		printEngramPluginWarning(stdout, regRes.EngramPluginCollisions)
 		return exitOK
 
 	case "disable", "revoke-mcp":
@@ -594,6 +600,14 @@ func runPermissions(args []string, stdout, stderr io.Writer) int {
 		fmt.Fprintf(stderr, "odd-agy permissions: invalid subcommand %q (expected \"status\", \"enable\", \"disable\", \"allow-mcp\", or \"revoke-mcp\")\n", sub)
 		return exitUsage
 	}
+}
+
+func printEngramPluginWarning(w io.Writer, plugins []installer.EngramMCPPlugin) {
+	if len(plugins) == 0 {
+		return
+	}
+	fmt.Fprintf(w, "warning: duplicate Engram MCP plugin(s) detected: %s (remove the duplicate plugin directory so Antigravity only runs engram from ~/.gemini/config/mcp_config.json)\n",
+		installer.FormatEngramMCPPlugins(plugins))
 }
 
 func runHook(args []string, stdin io.Reader, stdout, stderr io.Writer) int {

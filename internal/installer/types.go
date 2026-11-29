@@ -35,18 +35,27 @@ type InitOptions struct {
 	LookPath         func(string) (string, error)
 }
 
+// EngramMCPPlugin describes an Engram MCP server provided by a third-party Antigravity plugin.
+type EngramMCPPlugin struct {
+	PluginName string
+	ServerName string
+	PluginDir  string
+	ConfigPath string
+}
+
 // InitResult summarizes files installed and preserved during Init.
 type InitResult struct {
-	InstalledFiles      []string
-	PreservedConfig     bool
-	AddedEngramMCP      bool
-	ManifestPath        string
-	GlobalMCPAllowed    bool
-	GlobalAppMCPAllowed bool
-	GlobalMCPRegistered bool
-	GlobalSettingsPath  string
-	GlobalAppConfigPath string
-	GlobalMCPConfigPath string
+	InstalledFiles         []string
+	PreservedConfig        bool
+	AddedEngramMCP         bool
+	ManifestPath           string
+	GlobalMCPAllowed       bool
+	GlobalAppMCPAllowed    bool
+	GlobalMCPRegistered    bool
+	GlobalSettingsPath     string
+	GlobalAppConfigPath    string
+	GlobalMCPConfigPath    string
+	EngramPluginCollisions []EngramMCPPlugin
 }
 
 // SyncOptions configures managed asset synchronization under <workspace>/.agents/.

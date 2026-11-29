@@ -233,6 +233,7 @@ func Init(workspaceRoot string, opts InitOptions) (InitResult, error) {
 		out.GlobalSettingsPath = permRes.SettingsPath
 		out.GlobalAppConfigPath = permRes.AppConfigPath
 		out.GlobalMCPConfigPath = regRes.ConfigPath
+		out.EngramPluginCollisions = regRes.EngramPluginCollisions
 	}
 
 	return out, nil
