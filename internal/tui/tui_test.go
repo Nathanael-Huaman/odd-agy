@@ -1586,5 +1586,133 @@ func TestEngramPluginWarningInTUIEmptyHomeDirFallback(t *testing.T) {
 	}
 }
 
+func TestProjectActionsStatuslineToggle(t *testing.T) {
+	t.Run("enable_and_disable_via_actions_menu", func(t *testing.T) {
+		dir := t.TempDir()
+		home := t.TempDir()
+		m := NewModel(dir, testOptions(home, nil, nil))
+
+		// Navigate to Item 5: Project Actions
+		for i := 0; i < 5; i++ {
+			m = sendKey(t, m, tea.KeyMsg{Type: tea.KeyDown})
+		}
+		m = sendKey(t, m, tea.KeyMsg{Type: tea.KeyEnter})
+
+		v := m.View()
+		if !strings.Contains(v, "Enable agy live statusline") || !strings.Contains(v, "Statusline") || !strings.Contains(v, "disabled") {
+			t.Fatalf("expected Enable agy live statusline and disabled Statusline status in Project Actions:\n%s", v)
+		}
+
+		// Move down to Item 5: Enable agy live statusline
+		for i := 0; i < 5; i++ {
+			m = sendKey(t, m, tea.KeyMsg{Type: tea.KeyDown})
+		}
+		if m.cursor != 5 {
+			t.Fatalf("cursor = %d, want 5", m.cursor)
+		}
+		m = sendKey(t, m, tea.KeyMsg{Type: tea.KeyEnter})
+
+		st, err := installer.CheckStatusline(home)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if !st.ManagedByOddAgy || !st.Enabled || !st.StackWithDefault {
+			t.Fatalf("expected statusline enabled after TUI toggle, got %+v", st)
+		}
+		vAfterEnable := m.View()
+		if !strings.Contains(vAfterEnable, "Disable agy live statusline") || !strings.Contains(vAfterEnable, "enabled") {
+			t.Fatalf("expected Disable agy live statusline label and enabled status:\n%s", vAfterEnable)
+		}
+
+		// Toggle again -> Disable agy live statusline
+		m = sendKey(t, m, tea.KeyMsg{Type: tea.KeyEnter})
+		st, err = installer.CheckStatusline(home)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if st.Configured || st.Enabled || st.ManagedByOddAgy {
+			t.Fatalf("expected statusline disabled after second TUI toggle, got %+v", st)
+		}
+		if !strings.Contains(m.View(), "Enable agy live statusline") {
+			t.Fatalf("expected Enable agy live statusline label after disable:\n%s", m.View())
+		}
+	})
+
+	t.Run("custom_conflict_preserved_and_errors_cleanly", func(t *testing.T) {
+		dir := t.TempDir()
+		home := t.TempDir()
+		p := installer.GlobalSettingsPath(home)
+		if err := os.MkdirAll(filepath.Dir(p), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		const custom = `{"statusLine":{"type":"command","command":"/usr/local/bin/custom-status.sh","enabled":true}}`
+		if err := os.WriteFile(p, []byte(custom), 0o600); err != nil {
+			t.Fatal(err)
+		}
+
+		m := NewModel(dir, testOptions(home, nil, nil))
+		for i := 0; i < 5; i++ {
+			m = sendKey(t, m, tea.KeyMsg{Type: tea.KeyDown})
+		}
+		m = sendKey(t, m, tea.KeyMsg{Type: tea.KeyEnter})
+		if !strings.Contains(m.View(), "custom") {
+			t.Fatalf("expected custom statusline indicator in Project Actions:\n%s", m.View())
+		}
+
+		for i := 0; i < 5; i++ {
+			m = sendKey(t, m, tea.KeyMsg{Type: tea.KeyDown})
+		}
+		m = sendKey(t, m, tea.KeyMsg{Type: tea.KeyEnter})
+		if m.errMsg == "" {
+			t.Fatalf("expected errMsg when toggling with custom conflict, view:\n%s", m.View())
+		}
+		if got, _ := os.ReadFile(p); string(got) != custom {
+			t.Fatalf("custom settings.json mutated on TUI toggle: %q", string(got))
+		}
+	})
+
+	t.Run("empty_homedir_fallback", func(t *testing.T) {
+		dir := t.TempDir()
+		tmpHome := t.TempDir()
+		t.Setenv("HOME", tmpHome)
+
+		if _, err := installer.EnableStatusline(tmpHome, installer.StatuslineEnableOptions{}); err != nil {
+			t.Fatal(err)
+		}
+
+		mDirect := Model{
+			cwd:          dir,
+			opts:         Options{HomeDir: ""},
+			probeResults: make(map[string]llm.ProbeResult),
+		}
+		mDirect.reload()
+		if !mDirect.statuslineState.ManagedByOddAgy || !mDirect.statuslineState.Enabled {
+			t.Fatalf("expected reload() with empty HomeDir to load statuslineState, got %+v (err=%v)", mDirect.statuslineState, mDirect.statuslineErr)
+		}
+
+		for i := 0; i < 5; i++ {
+			mDirect = sendKey(t, mDirect, tea.KeyMsg{Type: tea.KeyDown})
+		}
+		mDirect = sendKey(t, mDirect, tea.KeyMsg{Type: tea.KeyEnter})
+		if !strings.Contains(mDirect.View(), "Disable agy live statusline") {
+			t.Fatalf("expected Disable agy live statusline with empty HomeDir fallback:\n%s", mDirect.View())
+		}
+
+		// Toggle off with empty HomeDir fallback.
+		for i := 0; i < 5; i++ {
+			mDirect = sendKey(t, mDirect, tea.KeyMsg{Type: tea.KeyDown})
+		}
+		mDirect = sendKey(t, mDirect, tea.KeyMsg{Type: tea.KeyEnter})
+		st, err := installer.CheckStatusline(tmpHome)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if st.Configured {
+			t.Fatalf("expected statusline disabled via empty HomeDir fallback, got %+v", st)
+		}
+	})
+}
+
+
 
 

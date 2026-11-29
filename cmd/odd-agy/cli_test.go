@@ -1848,5 +1848,256 @@ func TestEngramPluginWarningsInCLI(t *testing.T) {
 	}
 }
 
+func TestStatuslineCommand(t *testing.T) {
+	dir := t.TempDir()
+	t.Setenv("NO_COLOR", "")
 
+	// Initialize an ODD workspace + git repo.
+	if err := os.MkdirAll(filepath.Join(dir, ".git"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(dir, ".git", "HEAD"), []byte("ref: refs/heads/feat/sl\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	code, _, errOut := runCLI(t, dir, "init", "--delegation=organic", "--profile=agy-oauth")
+	if code != 0 || errOut != "" {
+		t.Fatalf("init => code=%d err=%q", code, errOut)
+	}
+
+	payload, _ := json.Marshal(map[string]any{
+		"cwd":                dir,
+		"conversation_title": "Build statusline",
+		"cost":               map[string]any{"total_usd": 0.12},
+	})
+
+	// 1. Default statusline emits ANSI color and trailing newline, exit 0.
+	code, out, errOut := runCLIWithIO(t, dir, string(payload), "statusline")
+	if code != 0 || errOut != "" {
+		t.Fatalf("statusline => code=%d out=%q err=%q", code, out, errOut)
+	}
+	if !strings.Contains(out, "\x1b[") || !strings.HasSuffix(out, "\n") {
+		t.Fatalf("expected ANSI colors and trailing newline, got %q", out)
+	}
+	if !strings.Contains(out, "organic") || !strings.Contains(out, "feat/sl") || !strings.Contains(out, "$0.12") {
+		t.Fatalf("unexpected statusline output: %q", out)
+	}
+
+	// 2. --no-color strips ANSI codes.
+	code, out, errOut = runCLIWithIO(t, dir, string(payload), "statusline", "--no-color")
+	if code != 0 || errOut != "" {
+		t.Fatalf("statusline --no-color => code=%d out=%q err=%q", code, out, errOut)
+	}
+	if strings.Contains(out, "\x1b[") {
+		t.Fatalf("--no-color emitted ANSI codes: %q", out)
+	}
+	wantPlain := "ODD organic · agy-oauth · RDD on · ⎇ feat/sl · $0.12\n"
+	if out != wantPlain {
+		t.Fatalf("statusline --no-color = %q, want %q", out, wantPlain)
+	}
+
+	// 3. NO_COLOR env var disables ANSI codes.
+	t.Setenv("NO_COLOR", "1")
+	code, out, errOut = runCLIWithIO(t, dir, string(payload), "statusline")
+	if code != 0 || errOut != "" {
+		t.Fatalf("statusline with NO_COLOR => code=%d out=%q err=%q", code, out, errOut)
+	}
+	if strings.Contains(out, "\x1b[") || out != wantPlain {
+		t.Fatalf("statusline with NO_COLOR = %q, want %q", out, wantPlain)
+	}
+	t.Setenv("NO_COLOR", "")
+
+	// 4. --title emits plain text window title (zero ANSI codes).
+	code, out, errOut = runCLIWithIO(t, dir, string(payload), "statusline", "--title")
+	if code != 0 || errOut != "" {
+		t.Fatalf("statusline --title => code=%d out=%q err=%q", code, out, errOut)
+	}
+	if strings.Contains(out, "\x1b[") {
+		t.Fatalf("--title emitted ANSI codes: %q", out)
+	}
+	wantTitle := filepath.Base(dir) + " · Build statusline\n"
+	if out != wantTitle {
+		t.Fatalf("statusline --title = %q, want %q", out, wantTitle)
+	}
+
+	// 5. Malformed JSON stdin returns exit 0 and degrades gracefully using targetCwd.
+	code, out, errOut = runCLIWithIO(t, dir, "{malformed json", "statusline", "--no-color")
+	if code != 0 || errOut != "" {
+		t.Fatalf("statusline malformed stdin => code=%d out=%q err=%q", code, out, errOut)
+	}
+	if !strings.Contains(out, "ODD organic") || !strings.Contains(out, "⎇ feat/sl") {
+		t.Fatalf("expected graceful fallback render on malformed stdin, got %q", out)
+	}
+
+	// 6. Help output documents statusline.
+	code, helpOut, _ := runCLI(t, dir, "--help")
+	if code != 0 || !strings.Contains(helpOut, "statusline") || !strings.Contains(helpOut, "statusline [enable|disable|status]") {
+		t.Fatalf("help output missing statusline subcommands:\n%s", helpOut)
+	}
+}
+
+func TestStatuslineManageCommands(t *testing.T) {
+	dir := t.TempDir()
+	fakeHome := t.TempDir()
+	t.Setenv("HOME", fakeHome)
+
+	// 1. statusline status when disabled
+	code, out, errOut := runCLI(t, dir, "statusline", "status")
+	if code != 0 || errOut != "" {
+		t.Fatalf("statusline status => code=%d out=%q err=%q", code, out, errOut)
+	}
+	if !strings.Contains(out, "statusline: disabled") || !strings.Contains(out, "settings.json") {
+		t.Fatalf("unexpected statusline status output:\n%s", out)
+	}
+
+	// 2. statusline enable --with-title --replace-default
+	code, out, errOut = runCLI(t, dir, "statusline", "enable", "--with-title", "--replace-default")
+	if code != 0 || errOut != "" {
+		t.Fatalf("statusline enable => code=%d out=%q err=%q", code, out, errOut)
+	}
+	if !strings.Contains(out, "enabled") || !strings.Contains(out, "stack_with_default=false") || !strings.Contains(out, "withTitle=true") {
+		t.Fatalf("unexpected statusline enable output:\n%s", out)
+	}
+
+	st, err := installer.CheckStatusline(fakeHome)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !st.ManagedByOddAgy || !st.Enabled || st.StackWithDefault || !st.TitleManagedByOddAgy || !st.TitleEnabled {
+		t.Fatalf("unexpected state after CLI enable: %+v", st)
+	}
+
+	// 3. statusline status reflects enabled state
+	code, out, errOut = runCLI(t, dir, "statusline", "status")
+	if code != 0 || errOut != "" {
+		t.Fatalf("statusline status enabled => code=%d out=%q err=%q", code, out, errOut)
+	}
+	if !strings.Contains(out, "statusline: enabled") || !strings.Contains(out, "title: enabled") {
+		t.Fatalf("unexpected statusline status enabled output:\n%s", out)
+	}
+
+	// 4. statusline disable
+	code, out, errOut = runCLI(t, dir, "statusline", "disable")
+	if code != 0 || errOut != "" {
+		t.Fatalf("statusline disable => code=%d out=%q err=%q", code, out, errOut)
+	}
+	if !strings.Contains(out, "disabled") {
+		t.Fatalf("unexpected statusline disable output:\n%s", out)
+	}
+	st, err = installer.CheckStatusline(fakeHome)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if st.Configured || st.TitleConfigured {
+		t.Fatalf("expected clean state after CLI disable, got %+v", st)
+	}
+
+	// 5. Custom conflict blocks enable & disable without --force, succeeds with --force
+	settingsPath := installer.GlobalSettingsPath(fakeHome)
+	if err := os.WriteFile(settingsPath, []byte(`{"statusLine":{"type":"command","command":"/custom/sl.sh","enabled":true}}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	code, _, errOut = runCLI(t, dir, "statusline", "enable")
+	if code != exitError || errOut == "" {
+		t.Fatalf("statusline enable on custom conflict => code=%d err=%q, want exitError", code, errOut)
+	}
+	code, _, errOut = runCLI(t, dir, "statusline", "disable")
+	if code != exitError || errOut == "" {
+		t.Fatalf("statusline disable on custom conflict => code=%d err=%q, want exitError", code, errOut)
+	}
+	code, _, errOut = runCLI(t, dir, "statusline", "enable", "--force")
+	if code != 0 || errOut != "" {
+		t.Fatalf("statusline enable --force => code=%d err=%q", code, errOut)
+	}
+	code, _, errOut = runCLI(t, dir, "statusline", "disable", "--force")
+	if code != 0 || errOut != "" {
+		t.Fatalf("statusline disable --force => code=%d err=%q", code, errOut)
+	}
+
+	// 5b. statusline disable --force preserves custom title; --force --with-title removes both
+	if err := os.WriteFile(settingsPath, []byte(`{"statusLine":{"type":"command","command":"/custom/sl.sh","enabled":true},"title":{"type":"command","command":"/custom/title.sh","enabled":true}}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	code, _, errOut = runCLI(t, dir, "statusline", "disable", "--force")
+	if code != 0 || errOut != "" {
+		t.Fatalf("statusline disable --force with custom title => code=%d err=%q", code, errOut)
+	}
+	st, err = installer.CheckStatusline(fakeHome)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if st.Configured || !st.TitleCustomConflict || st.TitleCommand != "/custom/title.sh" {
+		t.Fatalf("expected custom title preserved after disable --force, got %+v", st)
+	}
+	code, _, errOut = runCLI(t, dir, "statusline", "disable", "--with-title")
+	if code != exitError || errOut == "" {
+		t.Fatalf("statusline disable --with-title without --force on custom title => code=%d err=%q, want exitError", code, errOut)
+	}
+	code, _, errOut = runCLI(t, dir, "statusline", "disable", "--force", "--with-title")
+	if code != 0 || errOut != "" {
+		t.Fatalf("statusline disable --force --with-title => code=%d err=%q", code, errOut)
+	}
+	st, err = installer.CheckStatusline(fakeHome)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if st.Configured || st.TitleConfigured {
+		t.Fatalf("expected both statusLine and title removed after disable --force --with-title, got %+v", st)
+	}
+
+	// 6. Invalid flag / subcommand exits 2
+	for _, args := range [][]string{
+		{"statusline", "bogus"},
+		{"statusline", "enable", "--bogus"},
+		{"statusline", "disable", "--bogus"},
+		{"statusline", "status", "extra"},
+	} {
+		code, _, errOut = runCLI(t, dir, args...)
+		if code != exitUsage || errOut == "" {
+			t.Fatalf("args %v => code=%d err=%q, want exitUsage", args, code, errOut)
+		}
+	}
+}
+
+func TestStatuslineStatusSanitizesEscapes(t *testing.T) {
+	dir := t.TempDir()
+	fakeHome := t.TempDir()
+	t.Setenv("HOME", fakeHome)
+
+	settingsPath := installer.GlobalSettingsPath(fakeHome)
+	if err := os.MkdirAll(filepath.Dir(settingsPath), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	payload := map[string]any{
+		"statusLine": map[string]any{
+			"type":    "command",
+			"command": "\x1b[31m/custom/sl.sh\x1b[0m\x1b]0;pwn\x07",
+			"enabled": true,
+		},
+		"title": map[string]any{
+			"type":    "command",
+			"command": "\x1b[32m/custom/title.sh\x1b]2;evil\x07\x08",
+			"enabled": true,
+		},
+	}
+	raw, err := json.Marshal(payload)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(settingsPath, raw, 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	code, out, errOut := runCLI(t, dir, "statusline", "status")
+	if code != 0 || errOut != "" {
+		t.Fatalf("statusline status => code=%d out=%q err=%q", code, out, errOut)
+	}
+	if !strings.Contains(out, "command=/custom/sl.sh") || !strings.Contains(out, "command=/custom/title.sh") {
+		t.Fatalf("expected sanitized commands in output, got:\n%s", out)
+	}
+	for _, forbidden := range []string{"\x1b", "\x07", "\x08", "[31m", "[32m", "pwn", "evil"} {
+		if strings.Contains(out, forbidden) {
+			t.Fatalf("statusline status leaked escape/control sequence %q in output:\n%s", forbidden, out)
+		}
+	}
+}
 

@@ -16,6 +16,7 @@ import (
 	"github.com/Nathanael-Huaman/odd-agy/internal/installer"
 	"github.com/Nathanael-Huaman/odd-agy/internal/llm"
 	"github.com/Nathanael-Huaman/odd-agy/internal/mcp"
+	"github.com/Nathanael-Huaman/odd-agy/internal/statusline"
 	"github.com/Nathanael-Huaman/odd-agy/internal/tui"
 	"github.com/Nathanael-Huaman/odd-agy/internal/upstream"
 	"github.com/Nathanael-Huaman/odd-agy/internal/version"
@@ -122,6 +123,8 @@ func RunWithIO(args []string, stdin io.Reader, stdout, stderr io.Writer, cwd str
 		return runProfile(rest, stdout, stderr, targetCwd)
 	case "upstream":
 		return runUpstream(rest, stdout, stderr, targetCwd)
+	case "statusline":
+		return runStatusline(rest, stdin, stdout, stderr, targetCwd)
 	default:
 		fmt.Fprintf(stderr, "odd-agy: unknown command %q (run 'odd-agy --help' for usage)\n", cmd)
 		return exitUsage
@@ -1005,6 +1008,155 @@ func printUpstreamGroup(w io.Writer, label string, entries []upstream.EntryResul
 	}
 }
 
+func runStatusline(args []string, stdin io.Reader, stdout, stderr io.Writer, cwd string) int {
+	if len(args) > 0 && !strings.HasPrefix(args[0], "-") {
+		sub := args[0]
+		rest := args[1:]
+		switch sub {
+		case "enable":
+			var opts installer.StatuslineEnableOptions
+			for _, arg := range rest {
+				switch arg {
+				case "--force":
+					opts.Force = true
+				case "--with-title":
+					opts.WithTitle = true
+				case "--replace-default":
+					opts.ReplaceDefault = true
+				default:
+					fmt.Fprintf(stderr, "odd-agy statusline enable: unknown or unexpected argument %q\n", arg)
+					return exitUsage
+				}
+			}
+			st, err := installer.EnableStatusline("", opts)
+			if err != nil {
+				fmt.Fprintf(stderr, "odd-agy statusline enable: %v\n", err)
+				return exitError
+			}
+			fmt.Fprintf(stdout, "statusline enabled (settings=%s stack_with_default=%t withTitle=%t",
+				st.SettingsPath, st.StackWithDefault, st.TitleManagedByOddAgy && st.TitleEnabled)
+			if st.BackupPath != "" {
+				fmt.Fprintf(stdout, " backup=%s", st.BackupPath)
+			}
+			fmt.Fprintln(stdout, ")")
+			return exitOK
+
+		case "disable":
+			var opts installer.StatuslineDisableOptions
+			for _, arg := range rest {
+				switch arg {
+				case "--force":
+					opts.Force = true
+				case "--with-title":
+					opts.WithTitle = true
+				default:
+					fmt.Fprintf(stderr, "odd-agy statusline disable: unknown or unexpected argument %q\n", arg)
+					return exitUsage
+				}
+			}
+			st, err := installer.DisableStatusline("", opts)
+			if err != nil {
+				fmt.Fprintf(stderr, "odd-agy statusline disable: %v\n", err)
+				return exitError
+			}
+			fmt.Fprintf(stdout, "statusline disabled (settings=%s", st.SettingsPath)
+			if st.BackupPath != "" {
+				fmt.Fprintf(stdout, " backup=%s", st.BackupPath)
+			}
+			fmt.Fprintln(stdout, ")")
+			return exitOK
+
+		case "status":
+			if len(rest) > 0 {
+				fmt.Fprintf(stderr, "odd-agy statusline status: unexpected arguments %v\n", rest)
+				return exitUsage
+			}
+			st, err := installer.CheckStatusline("")
+			if err != nil {
+				fmt.Fprintf(stderr, "odd-agy statusline status: %v\n", err)
+				return exitError
+			}
+			settingsPath := installer.SanitizeDisplay(st.SettingsPath)
+			cmd := installer.SanitizeDisplay(st.Command)
+			titleCmd := installer.SanitizeDisplay(st.TitleCommand)
+			switch {
+			case st.ManagedByOddAgy && st.Enabled:
+				fmt.Fprintf(stdout, "statusline: enabled (managed, command=%s, stack_with_default=%t) (%s)\n",
+					cmd, st.StackWithDefault, settingsPath)
+			case st.ManagedByOddAgy && !st.Enabled:
+				fmt.Fprintf(stdout, "statusline: disabled (managed, command=%s) (%s)\n",
+					cmd, settingsPath)
+			case st.CustomConflict:
+				fmt.Fprintf(stdout, "statusline: custom (not managed by odd-agy, command=%s, enabled=%t) (%s)\n",
+					cmd, st.Enabled, settingsPath)
+			default:
+				fmt.Fprintf(stdout, "statusline: disabled (%s)\n", settingsPath)
+			}
+			switch {
+			case st.TitleManagedByOddAgy && st.TitleEnabled:
+				fmt.Fprintf(stdout, "title: enabled (managed, command=%s) (%s)\n", titleCmd, settingsPath)
+			case st.TitleManagedByOddAgy && !st.TitleEnabled:
+				fmt.Fprintf(stdout, "title: disabled (managed, command=%s) (%s)\n", titleCmd, settingsPath)
+			case st.TitleCustomConflict:
+				fmt.Fprintf(stdout, "title: custom (not managed by odd-agy, command=%s, enabled=%t) (%s)\n",
+					titleCmd, st.TitleEnabled, settingsPath)
+			default:
+				fmt.Fprintf(stdout, "title: disabled (%s)\n", settingsPath)
+			}
+			return exitOK
+
+		default:
+			fmt.Fprintf(stderr, "odd-agy statusline: unknown or unexpected argument %q\n", sub)
+			return exitUsage
+		}
+	}
+
+	titleMode := false
+	noColor := os.Getenv("NO_COLOR") != ""
+
+	for i := 0; i < len(args); i++ {
+		arg := args[i]
+		switch arg {
+		case "--title":
+			titleMode = true
+		case "--no-color":
+			noColor = true
+		default:
+			fmt.Fprintf(stderr, "odd-agy statusline: unknown or unexpected argument %q\n", arg)
+			return exitUsage
+		}
+	}
+
+	var stdinBytes []byte
+	if stdin != nil {
+		skipRead := false
+		if f, ok := stdin.(*os.File); ok {
+			if fi, err := f.Stat(); err == nil && fi.Mode()&os.ModeCharDevice != 0 {
+				skipRead = true
+			}
+		}
+		if !skipRead {
+			stdinBytes, _ = io.ReadAll(io.LimitReader(stdin, 1<<20))
+		}
+	}
+
+	opts := statusline.Options{
+		FallbackCWD: cwd,
+		NoColor:     noColor,
+	}
+
+	var out string
+	if titleMode {
+		out = statusline.RenderTitle(stdinBytes, opts)
+	} else {
+		out = statusline.Render(stdinBytes, opts)
+	}
+	if out != "" {
+		fmt.Fprintln(stdout, out)
+	}
+	return exitOK
+}
+
 func sanitizeProviderErr(p config.ProviderConfig, err error) string {
 	if p.BaseURLEnv != "" {
 		if val, ok := os.LookupEnv(p.BaseURLEnv); ok && strings.TrimSpace(val) != "" {
@@ -1039,6 +1191,9 @@ Commands:
   hook <SessionStart|PreToolUse|PostToolUse|PreInvocation|Stop>
                                             Dispatch an Antigravity lifecycle hook via stdin/stdout JSON
   mcp                                       Run the unified stdio MCP server (todo, RDD, external runner)
+  statusline [enable|disable|status]        Manage opt-in live statusline in ~/.gemini/antigravity-cli/settings.json
+                                            (enable: [--force] [--with-title] [--replace-default]; disable: [--force] [--with-title])
+  statusline [--title] [--no-color]         Render compact statusline (or plain-text window title) from agy stdin JSON
   upstream check [--lock=...] [--source-dir=...] [--ref=...]
                                             Check tracked Gentle Shell/AI upstream drift
   upstream sync [--ref=...] [--lock=...] [--source-dir=...]
