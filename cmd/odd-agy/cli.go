@@ -248,6 +248,7 @@ func runInit(args []string, stdout, stderr io.Writer, cwd string) int {
 	if allowMCP {
 		fmt.Fprintf(stdout, "initialized %d asset(s) under .agents/ (manifest=%s preservedConfig=%t engramMCP=%t globalMCP=enabled settings=%s appConfig=%s mcpConfig=%s)\n",
 			len(res.InstalledFiles), res.ManifestPath, res.PreservedConfig, res.AddedEngramMCP, res.GlobalSettingsPath, res.GlobalAppConfigPath, res.GlobalMCPConfigPath)
+		printEngramPluginWarning(stdout, res.EngramPluginCollisions, res.GlobalEngramMCPRegistered)
 		return exitOK
 	}
 	fmt.Fprintf(stdout, "initialized %d asset(s) under .agents/ (manifest=%s preservedConfig=%t engramMCP=%t)\n",
@@ -543,6 +544,12 @@ func runPermissions(args []string, stdout, stderr io.Writer) int {
 		fmt.Fprintf(stdout, "global Desktop App MCP permissions: %s (%s)\n", appPermState, installer.GlobalAppConfigPath(""))
 		fmt.Fprintf(stdout, "global MCP registration: %s (%s)\n", regState, installer.GlobalMCPConfigPath(""))
 		fmt.Fprintf(stdout, "global Engram MCP registration: %s (%s)\n", engramState, installer.GlobalMCPConfigPath(""))
+		homeDir, _ := os.UserHomeDir()
+		collisions, pluginErr := installer.DetectEngramMCPPlugins(homeDir)
+		printEngramPluginWarning(stdout, collisions, engramReg)
+		if pluginErr != nil {
+			fmt.Fprintf(stderr, "warning: could not inspect all ~/.gemini/*/plugins entries for Engram MCP plugins: %v\n", pluginErr)
+		}
 		return exitOK
 
 	case "enable", "allow-mcp":
@@ -567,6 +574,7 @@ func runPermissions(args []string, stdout, stderr io.Writer) int {
 			fmt.Fprintf(stdout, " mcpBackup=%s", regRes.BackupPath)
 		}
 		fmt.Fprintln(stdout, ")")
+		printEngramPluginWarning(stdout, regRes.EngramPluginCollisions, regRes.EngramRegistered)
 		return exitOK
 
 	case "disable", "revoke-mcp":
@@ -594,6 +602,18 @@ func runPermissions(args []string, stdout, stderr io.Writer) int {
 		fmt.Fprintf(stderr, "odd-agy permissions: invalid subcommand %q (expected \"status\", \"enable\", \"disable\", \"allow-mcp\", or \"revoke-mcp\")\n", sub)
 		return exitUsage
 	}
+}
+
+func printEngramPluginWarning(w io.Writer, plugins []installer.EngramMCPPlugin, engramActive bool) {
+	if len(plugins) == 0 {
+		return
+	}
+	summary := installer.FormatEngramMCPPlugins(plugins)
+	if engramActive {
+		fmt.Fprintf(w, "warning: duplicate Engram MCP plugin(s) detected: %s (remove the duplicate plugin directory so Antigravity only runs engram from ~/.gemini/config/mcp_config.json)\n", summary)
+		return
+	}
+	fmt.Fprintf(w, "warning: pre-existing Engram MCP plugin(s) detected: %s (will duplicate engram once global MCP is enabled; remove the plugin directory if you only want odd-agy-managed engram)\n", summary)
 }
 
 func runHook(args []string, stdin io.Reader, stdout, stderr io.Writer) int {

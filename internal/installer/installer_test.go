@@ -7,6 +7,7 @@ import (
 	"errors"
 	"os"
 	"path/filepath"
+	"runtime"
 	"slices"
 	"strings"
 	"testing"
@@ -3274,5 +3275,530 @@ func TestUnregisterGlobalMCPServerMalformedEngramDoesNotMutateDisk(t *testing.T)
 		t.Fatalf("expected zero backup files created on error, got %v", matches)
 	}
 }
+
+func TestDetectEngramMCPPlugins(t *testing.T) {
+	t.Run("empty_home_and_missing_roots_return_empty_nil", func(t *testing.T) {
+		got, err := DetectEngramMCPPlugins("")
+		if err != nil || len(got) != 0 {
+			t.Fatalf("DetectEngramMCPPlugins(\"\") = (%+v, %v), want (empty, nil)", got, err)
+		}
+
+		home := t.TempDir()
+		got, err = DetectEngramMCPPlugins(home)
+		if err != nil || len(got) != 0 {
+			t.Fatalf("DetectEngramMCPPlugins(emptyHome) = (%+v, %v), want (empty, nil)", got, err)
+		}
+	})
+
+	t.Run("scans_both_roots_matches_key_and_command_basename_skips_disabled_and_falls_back_safely", func(t *testing.T) {
+		home := t.TempDir()
+		cliPlugins := filepath.Join(home, ".gemini", "antigravity-cli", "plugins")
+		cfgPlugins := filepath.Join(home, ".gemini", "config", "plugins")
+		if err := os.MkdirAll(cliPlugins, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.MkdirAll(cfgPlugins, 0o755); err != nil {
+			t.Fatal(err)
+		}
+
+		// Non-directory entry under plugin root must be ignored.
+		if err := os.WriteFile(filepath.Join(cliPlugins, "README.txt"), []byte("ignore me"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+
+		// 1. CLI plugin with plugin.json name + mcp_config.json + secret env (must never leak) + duplicate server across .mcp.json.
+		p1 := filepath.Join(cliPlugins, "gentle-ai-engram")
+		if err := os.MkdirAll(p1, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(p1, "plugin.json"), []byte(`{"name":"gentle-ai"}`), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		p1Cfg := filepath.Join(p1, "mcp_config.json")
+		if err := os.WriteFile(p1Cfg, []byte(`{
+			"mcpServers": {
+				"engram": {
+					"command": "engram",
+					"args": ["mcp"],
+					"env": {"PLUGIN_SECRET": "super-secret-plugin-token"}
+				},
+				"disabled-engram": {
+					"command": "engram",
+					"disabled": true
+				},
+				"null-engram": null,
+				"empty-cmd-engram": {
+					"command": "   "
+				},
+				"engram-http": {
+					"url": "http://127.0.0.1:7437/mcp"
+				},
+				"engram-sse": {
+					"serverUrl": "http://127.0.0.1:7437/sse"
+				},
+				"engram-empty-url": {
+					"url": "   "
+				},
+				"engram-http-disabled": {
+					"url": "http://127.0.0.1:7437/mcp",
+					"disabled": true
+				},
+				"other": {
+					"command": "other-tool"
+				}
+			}
+		}`), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		// Same server key in .mcp.json must be deduplicated by (PluginDir, ServerName).
+		if err := os.WriteFile(filepath.Join(p1, ".mcp.json"), []byte(`{"mcpServers":{"engram":{"command":"engram"}}}`), 0o644); err != nil {
+			t.Fatal(err)
+		}
+
+		// 2. Config plugin without plugin.json (falls back to entry name) + mcp.json matching command basename with .EXE.
+		p2 := filepath.Join(cfgPlugins, "custom-mem")
+		if err := os.MkdirAll(p2, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		p2Cfg := filepath.Join(p2, "mcp.json")
+		if err := os.WriteFile(p2Cfg, []byte(`{
+			"mcpServers": {
+				"memory-store": {
+					"command": "C:\\tools\\ENGRAM.EXE",
+					"args": ["mcp"]
+				}
+			}
+		}`), 0o644); err != nil {
+			t.Fatal(err)
+		}
+
+		// 3. Malformed JSON fallback when plugin dir or plugin.json name contains "engram".
+		p3 := filepath.Join(cliPlugins, "broken-engram-plugin")
+		if err := os.MkdirAll(p3, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		p3Cfg := filepath.Join(p3, ".mcp.json")
+		if err := os.WriteFile(p3Cfg, []byte(`{not valid json`), 0o644); err != nil {
+			t.Fatal(err)
+		}
+
+		// 4. Engram-named dir with valid mcpServers where engram is explicitly disabled -> must NOT fall back.
+		p4 := filepath.Join(cliPlugins, "disabled-engram-plugin")
+		if err := os.MkdirAll(p4, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(p4, "mcp_config.json"), []byte(`{"mcpServers":{"engram":{"command":"engram","disabled":true}}}`), 0o644); err != nil {
+			t.Fatal(err)
+		}
+
+		// 5. Engram-named dir with NO MCP config file -> skipped.
+		p5 := filepath.Join(cliPlugins, "empty-engram-dir")
+		if err := os.MkdirAll(p5, 0o755); err != nil {
+			t.Fatal(err)
+		}
+
+		got, err := DetectEngramMCPPlugins(home)
+		if err != nil {
+			t.Fatalf("DetectEngramMCPPlugins: %v", err)
+		}
+		want := []EngramMCPPlugin{
+			{
+				PluginName: "broken-engram-plugin",
+				ServerName: "engram",
+				PluginDir:  p3,
+				ConfigPath: p3Cfg,
+			},
+			{
+				PluginName: "gentle-ai",
+				ServerName: "engram",
+				PluginDir:  p1,
+				ConfigPath: p1Cfg,
+			},
+			{
+				PluginName: "gentle-ai",
+				ServerName: "engram-http",
+				PluginDir:  p1,
+				ConfigPath: p1Cfg,
+			},
+			{
+				PluginName: "gentle-ai",
+				ServerName: "engram-sse",
+				PluginDir:  p1,
+				ConfigPath: p1Cfg,
+			},
+			{
+				PluginName: "custom-mem",
+				ServerName: "memory-store",
+				PluginDir:  p2,
+				ConfigPath: p2Cfg,
+			},
+		}
+		if !slices.Equal(got, want) {
+			t.Fatalf("DetectEngramMCPPlugins:\ngot:  %+v\nwant: %+v", got, want)
+		}
+	})
+
+	t.Run("ignores_symlinks_and_bounds_oversized_configs", func(t *testing.T) {
+		home := t.TempDir()
+		outside := t.TempDir()
+
+		outsidePlugin := filepath.Join(outside, "outside-engram")
+		if err := os.MkdirAll(outsidePlugin, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		outsideCfg := filepath.Join(outsidePlugin, "mcp_config.json")
+		if err := os.WriteFile(outsideCfg, []byte(`{"mcpServers":{"engram":{"command":"engram"}}}`), 0o644); err != nil {
+			t.Fatal(err)
+		}
+
+		// Symlinked plugin root under config/plugins must be ignored.
+		cfgBase := filepath.Join(home, ".gemini", "config")
+		if err := os.MkdirAll(cfgBase, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Symlink(outside, filepath.Join(cfgBase, "plugins")); err != nil {
+			t.Fatal(err)
+		}
+
+		cliPlugins := filepath.Join(home, ".gemini", "antigravity-cli", "plugins")
+		if err := os.MkdirAll(cliPlugins, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		// Symlinked plugin dir must be ignored.
+		if err := os.Symlink(outsidePlugin, filepath.Join(cliPlugins, "sym-plugin")); err != nil {
+			t.Fatal(err)
+		}
+		// Plugin dir with symlinked config file must be ignored.
+		symCfgDir := filepath.Join(cliPlugins, "sym-cfg")
+		if err := os.MkdirAll(symCfgDir, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Symlink(outsideCfg, filepath.Join(symCfgDir, "mcp_config.json")); err != nil {
+			t.Fatal(err)
+		}
+		// Oversized config (> 1 MiB) in a non-engram plugin must not OOM or fail.
+		hugeDir := filepath.Join(cliPlugins, "huge-other")
+		if err := os.MkdirAll(hugeDir, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		hugeData := append([]byte(`{"mcpServers":{"other":{"command":"other","pad":"`), make([]byte, (1<<20)+1024)...)
+		for i := len(`{"mcpServers":{"other":{"command":"other","pad":"`); i < len(hugeData); i++ {
+			hugeData[i] = 'a'
+		}
+		hugeData = append(hugeData, []byte(`"}}}`)...)
+		if err := os.WriteFile(filepath.Join(hugeDir, "mcp_config.json"), hugeData, 0o644); err != nil {
+			t.Fatal(err)
+		}
+
+		got, err := DetectEngramMCPPlugins(home)
+		if err != nil {
+			t.Fatalf("DetectEngramMCPPlugins: %v", err)
+		}
+		if len(got) != 0 {
+			t.Fatalf("expected symlinks and oversized non-engram configs ignored, got %+v", got)
+		}
+	})
+}
+
+func TestGlobalEngramMCPPluginCollisionDoctorAndRegistration(t *testing.T) {
+	ws := t.TempDir()
+	home := t.TempDir()
+
+	if _, err := Init(ws, InitOptions{
+		HomeDir:  home,
+		LookPath: fakeLookPath(map[string]string{"agy": "/bin/agy"}),
+	}); err != nil {
+		t.Fatalf("Init: %v", err)
+	}
+
+	pluginDir := filepath.Join(home, ".gemini", "antigravity-cli", "plugins", "gentle-ai-engram")
+	if err := os.MkdirAll(pluginDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(pluginDir, "plugin.json"), []byte(`{"name":"gentle-ai"}`), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	const pluginSecret = "secret-plugin-env-value-999"
+	if err := os.WriteFile(filepath.Join(pluginDir, "mcp_config.json"), []byte(`{"mcpServers":{"engram":{"command":"engram","args":["mcp"],"env":{"TOKEN":"`+pluginSecret+`"}}}}`), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	// 1. Before global MCP enablement, Doctor reports warn on engram-plugin-collision (pre-existing plugin) and does not leak secrets.
+	repPre, err := Doctor(ws, DoctorOptions{
+		HomeDir:  home,
+		LookPath: fakeLookPath(map[string]string{"agy": "/bin/agy", "engram": "/bin/engram"}),
+	})
+	if err != nil {
+		t.Fatalf("Doctor pre: %v", err)
+	}
+	var regIdx, colIdx = -1, -1
+	for i, c := range repPre.Checks {
+		if strings.Contains(c.Detail, pluginSecret) {
+			t.Fatalf("Doctor leaked plugin env secret in check %s: %s", c.Name, c.Detail)
+		}
+		if c.Name == "engram-mcp-registration" {
+			regIdx = i
+		}
+		if c.Name == "engram-plugin-collision" {
+			colIdx = i
+		}
+	}
+	if regIdx < 0 || colIdx != regIdx+1 {
+		t.Fatalf("expected engram-plugin-collision right after engram-mcp-registration, got regIdx=%d colIdx=%d checks=%+v", regIdx, colIdx, repPre.Checks)
+	}
+	preCheck := repPre.Checks[colIdx]
+	if preCheck.Status != CheckWarn || !strings.Contains(preCheck.Detail, "gentle-ai_engram") || !strings.Contains(preCheck.Detail, pluginDir) {
+		t.Fatalf("pre-enablement engram-plugin-collision = %+v, want CheckWarn with gentle-ai_engram and %s", preCheck, pluginDir)
+	}
+	if strings.Contains(preCheck.Detail, "active alongside") {
+		t.Fatalf("pre-enablement check should distinguish pre-existing plugin from active duplicate: %s", preCheck.Detail)
+	}
+
+	// 2. Init with AllowGlobalMCP STILL registers "engram", preserves plugin dir, and populates EngramPluginCollisions.
+	initRes, err := Init(ws, InitOptions{
+		AllowGlobalMCP: true,
+		HomeDir:        home,
+		LookPath:       fakeLookPath(map[string]string{"agy": "/bin/agy", "engram": "/bin/engram"}),
+	})
+	if err != nil {
+		t.Fatalf("Init AllowGlobalMCP: %v", err)
+	}
+	if !initRes.GlobalMCPRegistered || len(initRes.EngramPluginCollisions) != 1 || initRes.EngramPluginCollisions[0].PluginDir != pluginDir {
+		t.Fatalf("unexpected initRes: %+v", initRes)
+	}
+	if _, err := os.Stat(pluginDir); err != nil {
+		t.Fatalf("third-party plugin directory was unexpectedly deleted: %v", err)
+	}
+
+	// 3. Re-running EnableGlobalMCPWithOptions (no-change path) also populates EngramPluginCollisions.
+	_, regRes, err := EnableGlobalMCPWithOptions(home, "/opt/odd-agy", GlobalMCPOptions{
+		LookPath: fakeLookPath(map[string]string{"engram": "/bin/engram"}),
+	})
+	if err != nil {
+		t.Fatalf("EnableGlobalMCPWithOptions: %v", err)
+	}
+	if !regRes.EngramRegistered || len(regRes.EngramPluginCollisions) != 1 || regRes.EngramPluginCollisions[0].PluginDir != pluginDir {
+		t.Fatalf("unexpected regRes collisions: %+v", regRes)
+	}
+
+	// 4. After global MCP enablement, Doctor distinguishes active duplicate alongside mcp_config.json.
+	repActive, err := Doctor(ws, DoctorOptions{
+		HomeDir:  home,
+		LookPath: fakeLookPath(map[string]string{"agy": "/bin/agy", "engram": "/bin/engram"}),
+	})
+	if err != nil {
+		t.Fatalf("Doctor active: %v", err)
+	}
+	activeCheck := repActive.Checks[colIdx]
+	if activeCheck.Status != CheckWarn || !strings.Contains(activeCheck.Detail, "active") || !strings.Contains(activeCheck.Detail, pluginDir) {
+		t.Fatalf("active engram-plugin-collision = %+v, want CheckWarn mentioning active and %s", activeCheck, pluginDir)
+	}
+}
+
+func TestDetectEngramMCPPluginsHardeningAndSanitization(t *testing.T) {
+	t.Run("sanitizes_ansi_osc_and_control_chars_in_FormatEngramMCPPlugins_and_Doctor", func(t *testing.T) {
+		ws := t.TempDir()
+		home := t.TempDir()
+		if _, err := Init(ws, InitOptions{
+			HomeDir:  home,
+			LookPath: fakeLookPath(map[string]string{"agy": "/bin/agy"}),
+		}); err != nil {
+			t.Fatalf("Init: %v", err)
+		}
+
+		pluginDir := filepath.Join(home, ".gemini", "antigravity-cli", "plugins", "crafted-plugin")
+		if err := os.MkdirAll(pluginDir, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(pluginDir, "plugin.json"), []byte("{\"name\":\"\\u001b[31mred\\u001b[0m\\n[ok]   fake\\u001b]0;spoof\\u0007\\u007f\"}"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(pluginDir, "mcp_config.json"), []byte("{\"mcpServers\":{\"engram\\u001b[32m\\r\\n[ok]\\u009b2J\":{\"command\":\"engram\"}}}"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+
+		plugins, err := DetectEngramMCPPlugins(home)
+		if err != nil {
+			t.Fatalf("DetectEngramMCPPlugins: %v", err)
+		}
+		if len(plugins) != 1 {
+			t.Fatalf("expected 1 plugin, got %+v", plugins)
+		}
+
+		formatted := FormatEngramMCPPlugins(plugins)
+		for _, forbidden := range []string{"\x1b", "\n", "\r", "\t", "\x07", "\x7f", "\u009b"} {
+			if strings.Contains(formatted, forbidden) {
+				t.Fatalf("FormatEngramMCPPlugins left control sequence %q in %q", forbidden, formatted)
+			}
+		}
+		if !strings.Contains(formatted, "red [ok] fake_engram [ok]2J at "+pluginDir) {
+			t.Fatalf("unexpected sanitized format output: %q", formatted)
+		}
+
+		rep, err := Doctor(ws, DoctorOptions{
+			HomeDir:  home,
+			LookPath: fakeLookPath(map[string]string{"agy": "/bin/agy"}),
+		})
+		if err != nil {
+			t.Fatalf("Doctor: %v", err)
+		}
+		for _, c := range rep.Checks {
+			if c.Name == "engram-plugin-collision" {
+				if c.Status != CheckWarn {
+					t.Fatalf("expected CheckWarn, got %+v", c)
+				}
+				for _, forbidden := range []string{"\x1b", "\n", "\r", "\t", "\x07", "\x7f", "\u009b"} {
+					if strings.Contains(c.Detail, forbidden) {
+						t.Fatalf("Doctor leaked control char %q in %q", forbidden, c.Detail)
+					}
+				}
+				if !strings.Contains(c.Detail, "red [ok] fake_engram [ok]2J") {
+					t.Fatalf("Doctor detail missing sanitized name: %q", c.Detail)
+				}
+			}
+		}
+	})
+
+	t.Run("ignores_symlinked_gemini_ancestor_and_non_regular_config", func(t *testing.T) {
+		home := t.TempDir()
+		outside := t.TempDir()
+		outsideGemini := filepath.Join(outside, "gemini")
+		outsidePlugin := filepath.Join(outsideGemini, "antigravity-cli", "plugins", "outside-engram")
+		if err := os.MkdirAll(outsidePlugin, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(outsidePlugin, "mcp_config.json"), []byte(`{"mcpServers":{"engram":{"command":"engram"}}}`), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Symlink(outsideGemini, filepath.Join(home, ".gemini")); err != nil {
+			t.Fatal(err)
+		}
+
+		got, err := DetectEngramMCPPlugins(home)
+		if err != nil || len(got) != 0 {
+			t.Fatalf("DetectEngramMCPPlugins with symlinked .gemini = (%+v, %v), want (empty, nil)", got, err)
+		}
+
+		// Non-regular config (directory named mcp_config.json) inside real .gemini must be ignored even with engram dir name.
+		home2 := t.TempDir()
+		dirCfg := filepath.Join(home2, ".gemini", "antigravity-cli", "plugins", "engram-dir-cfg", "mcp_config.json")
+		if err := os.MkdirAll(dirCfg, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		got2, err := DetectEngramMCPPlugins(home2)
+		if err != nil || len(got2) != 0 {
+			t.Fatalf("DetectEngramMCPPlugins with dir mcp_config.json = (%+v, %v), want (empty, nil)", got2, err)
+		}
+	})
+
+	t.Run("surfaces_EACCES_while_returning_partial_detections_and_Doctor_warns", func(t *testing.T) {
+		if os.Geteuid() == 0 || runtime.GOOS == "windows" {
+			t.Skip("chmod 0000 does not restrict root or Windows")
+		}
+
+		ws := t.TempDir()
+		if _, err := Init(ws, InitOptions{
+			HomeDir:  t.TempDir(),
+			LookPath: fakeLookPath(map[string]string{"agy": "/bin/agy"}),
+		}); err != nil {
+			t.Fatalf("Init: %v", err)
+		}
+
+		// Case 1: Only unreadable root -> 0 plugins + error; Doctor must CheckWarn (not CheckOK).
+		homeErrOnly := t.TempDir()
+		unreadableRoot := filepath.Join(homeErrOnly, ".gemini", "antigravity-cli", "plugins")
+		if err := os.MkdirAll(unreadableRoot, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Chmod(unreadableRoot, 0o000); err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { _ = os.Chmod(unreadableRoot, 0o755) })
+
+		pluginsOnlyErr, err := DetectEngramMCPPlugins(homeErrOnly)
+		if err == nil || len(pluginsOnlyErr) != 0 {
+			t.Fatalf("DetectEngramMCPPlugins(unreadableRoot) = (%+v, %v), want (empty, non-nil err)", pluginsOnlyErr, err)
+		}
+		repOnlyErr, err := Doctor(ws, DoctorOptions{
+			HomeDir:  homeErrOnly,
+			LookPath: fakeLookPath(map[string]string{"agy": "/bin/agy"}),
+		})
+		if err != nil {
+			t.Fatalf("Doctor(homeErrOnly): %v", err)
+		}
+		var errCheck Check
+		for _, c := range repOnlyErr.Checks {
+			if c.Name == "engram-plugin-collision" {
+				errCheck = c
+				break
+			}
+		}
+		if errCheck.Status != CheckWarn || !strings.Contains(errCheck.Detail, "could not inspect") {
+			t.Fatalf("Doctor with EACCES plugin root = %+v, want CheckWarn surfacing inspect error", errCheck)
+		}
+
+		// Case 2: One unreadable root + one readable root with an Engram plugin + unreadable config in non-engram dir -> partial detections + error.
+		homePartial := t.TempDir()
+		badRoot := filepath.Join(homePartial, ".gemini", "antigravity-cli", "plugins")
+		if err := os.MkdirAll(badRoot, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Chmod(badRoot, 0o000); err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { _ = os.Chmod(badRoot, 0o755) })
+
+		goodPlugin := filepath.Join(homePartial, ".gemini", "config", "plugins", "good-engram")
+		if err := os.MkdirAll(goodPlugin, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(goodPlugin, "mcp_config.json"), []byte(`{"mcpServers":{"engram":{"command":"engram"}}}`), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		unreadableCfgDir := filepath.Join(homePartial, ".gemini", "config", "plugins", "other-plugin")
+		if err := os.MkdirAll(unreadableCfgDir, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		unreadableCfg := filepath.Join(unreadableCfgDir, "mcp_config.json")
+		if err := os.WriteFile(unreadableCfg, []byte(`{"mcpServers":{}}`), 0o000); err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { _ = os.Chmod(unreadableCfg, 0o644) })
+
+		partial, scanErr := DetectEngramMCPPlugins(homePartial)
+		if scanErr == nil {
+			t.Fatalf("expected non-nil scanErr for unreadable root/config")
+		}
+		if len(partial) != 1 || partial[0].PluginDir != goodPlugin {
+			t.Fatalf("expected partial detection %s alongside error, got %+v", goodPlugin, partial)
+		}
+
+		repPartial, err := Doctor(ws, DoctorOptions{
+			HomeDir:  homePartial,
+			LookPath: fakeLookPath(map[string]string{"agy": "/bin/agy"}),
+		})
+		if err != nil {
+			t.Fatalf("Doctor(homePartial): %v", err)
+		}
+		var partialCheck Check
+		for _, c := range repPartial.Checks {
+			if c.Name == "engram-plugin-collision" {
+				partialCheck = c
+				break
+			}
+		}
+		if partialCheck.Status != CheckWarn || !strings.Contains(partialCheck.Detail, goodPlugin) || !strings.Contains(partialCheck.Detail, "partial scan error") {
+			t.Fatalf("Doctor partial check = %+v, want CheckWarn with both %s and partial scan error", partialCheck, goodPlugin)
+		}
+	})
+
+	t.Run("doctor_empty_homedir_returns_explicit_skip_detail", func(t *testing.T) {
+		c := checkEngramPluginCollision("")
+		if c.Status != CheckOK || c.Detail != "home directory unavailable; skipped ~/.gemini/*/plugins Engram check" {
+			t.Fatalf("checkEngramPluginCollision(\"\") = %+v, want explicit skip detail", c)
+		}
+	})
+}
+
 
 

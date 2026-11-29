@@ -92,10 +92,13 @@ func Doctor(workspaceRoot string, opts DoctorOptions) (DoctorReport, error) {
 	// 9. Global ~/.gemini/config/mcp_config.json Engram registration check
 	checks = append(checks, checkGlobalEngramMCPRegistration(homeDir, engramOnPath))
 
-	// 9. Active profile provider readiness (never leaks API key values)
+	// 10. Global ~/.gemini/*/plugins duplicate Engram MCP plugin check
+	checks = append(checks, checkEngramPluginCollision(homeDir))
+
+	// 11. Active profile provider readiness (never leaks API key values)
 	checks = append(checks, checkProviderReadiness(profCfg, profOK, lookupEnv))
 
-	// 10. Global ~/.gemini/ gentle-ai collision check
+	// 12. Global ~/.gemini/ gentle-ai collision check
 	checks = append(checks, checkGlobalCollision(homeDir))
 
 	return DoctorReport{Checks: checks}, nil
@@ -336,6 +339,49 @@ func checkGlobalEngramMCPRegistration(homeDir string, engramOnPath bool) Check {
 		Name:   "engram-mcp-registration",
 		Status: CheckWarn,
 		Detail: "engram binary is on PATH, but \"engram\" MCP server is not registered in ~/.gemini/config/mcp_config.json (run 'odd-agy permissions enable')",
+	}
+}
+
+func checkEngramPluginCollision(homeDir string) Check {
+	if strings.TrimSpace(homeDir) == "" {
+		return Check{
+			Name:   "engram-plugin-collision",
+			Status: CheckOK,
+			Detail: "home directory unavailable; skipped ~/.gemini/*/plugins Engram check",
+		}
+	}
+
+	plugins, err := DetectEngramMCPPlugins(homeDir)
+	if len(plugins) == 0 && err != nil {
+		return Check{
+			Name:   "engram-plugin-collision",
+			Status: CheckWarn,
+			Detail: fmt.Sprintf("could not inspect ~/.gemini/*/plugins for Engram MCP plugins: %v", err),
+		}
+	}
+	if len(plugins) == 0 {
+		return Check{
+			Name:   "engram-plugin-collision",
+			Status: CheckOK,
+			Detail: "no duplicate Engram MCP plugins detected in ~/.gemini/*/plugins",
+		}
+	}
+
+	summary := FormatEngramMCPPlugins(plugins)
+	_, engramEnabled, _, _, statusErr := GlobalEngramMCPStatus(homeDir)
+	var detail string
+	if statusErr == nil && engramEnabled {
+		detail = fmt.Sprintf("duplicate Engram MCP plugin(s) active alongside ~/.gemini/config/mcp_config.json: %s (remove the duplicate plugin directory so Antigravity only runs engram from ~/.gemini/config/mcp_config.json)", summary)
+	} else {
+		detail = fmt.Sprintf("pre-existing Engram MCP plugin(s) detected: %s (will duplicate engram once global MCP is enabled via 'odd-agy permissions enable'; remove the plugin directory if you only want odd-agy-managed engram)", summary)
+	}
+	if err != nil {
+		detail += fmt.Sprintf("; partial scan error: %v", err)
+	}
+	return Check{
+		Name:   "engram-plugin-collision",
+		Status: CheckWarn,
+		Detail: detail,
 	}
 }
 

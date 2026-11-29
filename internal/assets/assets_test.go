@@ -198,6 +198,9 @@ func TestRulesContractAndBudget(t *testing.T) {
 
 	tracking := string(byPath["rules/odd-03-tracking.md"].Content)
 	for _, needle := range []string{
+		"mem_current_project",
+		"project_transition_conflict",
+		"engram init <project>",
 		"mem_search",
 		"mem_get_observation",
 		"mem_update",
@@ -217,6 +220,27 @@ func TestRulesContractAndBudget(t *testing.T) {
 		if !strings.Contains(tracking, needle) {
 			t.Errorf("odd-03-tracking.md missing %q", needle)
 		}
+	}
+	idxResume := strings.Index(tracking, "**Resume Protocol**")
+	idxClosure := strings.Index(tracking, "**Closure & Compaction Recovery**")
+	if idxResume < 0 || idxClosure <= idxResume {
+		t.Fatalf("odd-03-tracking.md missing ordered Resume Protocol / Closure sections")
+	}
+	resumeSection := tracking[idxResume:idxClosure]
+	idxResumeCurrent := strings.Index(resumeSection, "mem_current_project")
+	idxResumeContext := strings.Index(resumeSection, "mem_context")
+	idxResumeSearch := strings.Index(resumeSection, "mem_search")
+	idxResumeObs := strings.Index(resumeSection, "mem_get_observation")
+	if idxResumeCurrent < 0 || idxResumeContext <= idxResumeCurrent || idxResumeSearch <= idxResumeContext || idxResumeObs <= idxResumeSearch {
+		t.Errorf("odd-03-tracking.md Resume Protocol must order mem_current_project -> mem_context -> mem_search -> mem_get_observation, got %q", resumeSection)
+	}
+	for _, needle := range []string{"workspace", "unique", "ambiguous", "project_transition_conflict", "no-project", "mem_list_projects", "ask_question", "project", "engram init <project>"} {
+		if !strings.Contains(strings.ToLower(resumeSection), strings.ToLower(needle)) {
+			t.Errorf("odd-03-tracking.md Resume Protocol missing %q: %q", needle, resumeSection)
+		}
+	}
+	if count := strings.Count(resumeSection, "mem_context"); count != 1 {
+		t.Errorf("odd-03-tracking.md Resume Protocol should reference mem_context once cleanly without repetition, got %d in %q", count, resumeSection)
 	}
 	idxTrackFeature := strings.Index(tracking, "chain_strategy=feature-branch-chain")
 	idxTrackMain := strings.Index(tracking, "chain_strategy=stacked-to-main")

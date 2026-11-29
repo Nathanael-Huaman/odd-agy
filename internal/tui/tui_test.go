@@ -1446,3 +1446,145 @@ func TestGlobalMCPToggleIsEnabledNilLookPathFallback(t *testing.T) {
 	}
 }
 
+func TestEngramPluginWarningInTUI(t *testing.T) {
+	dir := t.TempDir()
+	home := t.TempDir()
+
+	pluginDir := filepath.Join(home, ".gemini", "antigravity-cli", "plugins", "gentle-ai-engram")
+	if err := os.MkdirAll(pluginDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(pluginDir, "plugin.json"), []byte(`{"name":"gentle-ai"}`), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	// Two enabled Engram server entries inside a SINGLE plugin directory must still count as 1 unique plugin dir.
+	if err := os.WriteFile(filepath.Join(pluginDir, "mcp_config.json"), []byte(`{"mcpServers":{"engram":{"command":"engram","args":["mcp"]},"engram-http":{"url":"http://127.0.0.1:7437/mcp"}}}`), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	m := NewModel(dir, testOptions(home, nil, nil))
+	if len(m.engramPluginCollisions) != 2 || m.engramPluginCollisions[0].PluginDir != pluginDir {
+		t.Fatalf("expected 2 server entries from 1 pluginDir on NewModel, got %+v", m.engramPluginCollisions)
+	}
+
+	// Navigate to Project Actions.
+	for i := 0; i < 5; i++ {
+		m = sendKey(t, m, tea.KeyMsg{Type: tea.KeyDown})
+	}
+	m = sendKey(t, m, tea.KeyMsg{Type: tea.KeyEnter})
+
+	// Before global MCP enablement, renderActions reports pre-existing plugin(s).
+	view := m.View()
+	if !strings.Contains(view, "pre-existing plugin(s) detected:") || !strings.Contains(view, "gentle-ai_engram") || !strings.Contains(view, pluginDir) {
+		t.Fatalf("expected pre-existing Engram plugin warning in Project Actions view:\n%s", view)
+	}
+
+	// Enable global MCP -> statusMsg counts 1 unique plugin directory (not 2 servers) and switches to duplicate wording.
+	for i := 0; i < 4; i++ {
+		m = sendKey(t, m, tea.KeyMsg{Type: tea.KeyDown})
+	}
+	m = sendKey(t, m, tea.KeyMsg{Type: tea.KeyEnter})
+
+	if !strings.Contains(m.statusMsg, "1 duplicate Engram plugin(s) detected") {
+		t.Fatalf("expected '1 duplicate Engram plugin(s) detected' in statusMsg, got %q", m.statusMsg)
+	}
+	viewAfter := m.View()
+	if !strings.Contains(viewAfter, "duplicate plugin(s) detected:") {
+		t.Fatalf("expected active duplicate Engram plugin warning in Project Actions view after enable:\n%s", viewAfter)
+	}
+	if _, err := os.Stat(pluginDir); err != nil {
+		t.Fatalf("third-party plugin dir deleted by TUI enable: %v", err)
+	}
+	reg, _, _, err := installer.GlobalEngramMCPServerRegistered(home)
+	if err != nil || !reg {
+		t.Fatalf("expected global engram MCP registered despite duplicate plugin, got (%t, %v)", reg, err)
+	}
+
+	// When engram is NOT on PATH, enabling odd-agy MCP still keeps pre-existing wording.
+	homeNoEngram := t.TempDir()
+	pluginDir2 := filepath.Join(homeNoEngram, ".gemini", "antigravity-cli", "plugins", "gentle-ai-engram")
+	if err := os.MkdirAll(pluginDir2, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(pluginDir2, "mcp_config.json"), []byte(`{"mcpServers":{"engram":{"command":"engram"}}}`), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	optsNoEngram := testOptions(homeNoEngram, nil, nil)
+	optsNoEngram.LookPath = func(bin string) (string, error) {
+		if bin == "agy" {
+			return "/usr/local/bin/agy", nil
+		}
+		return "", os.ErrNotExist
+	}
+	m2 := NewModel(t.TempDir(), optsNoEngram)
+	for i := 0; i < 5; i++ {
+		m2 = sendKey(t, m2, tea.KeyMsg{Type: tea.KeyDown})
+	}
+	m2 = sendKey(t, m2, tea.KeyMsg{Type: tea.KeyEnter})
+	for i := 0; i < 4; i++ {
+		m2 = sendKey(t, m2, tea.KeyMsg{Type: tea.KeyDown})
+	}
+	m2 = sendKey(t, m2, tea.KeyMsg{Type: tea.KeyEnter})
+	if !strings.Contains(m2.statusMsg, "1 pre-existing Engram plugin(s) detected") {
+		t.Fatalf("expected '1 pre-existing Engram plugin(s) detected' when engram not registered, got %q", m2.statusMsg)
+	}
+
+	// Partial EACCES in one plugin root must not drop detections from the other readable root on reload().
+	if os.Geteuid() != 0 && runtime.GOOS != "windows" {
+		badRoot := filepath.Join(homeNoEngram, ".gemini", "config", "plugins")
+		if err := os.MkdirAll(badRoot, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Chmod(badRoot, 0o000); err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { _ = os.Chmod(badRoot, 0o755) })
+		m2.reload()
+		if len(m2.engramPluginCollisions) != 1 || m2.engramPluginCollisions[0].PluginDir != pluginDir2 {
+			t.Fatalf("reload() dropped partial engramPluginCollisions on EACCES: got %+v", m2.engramPluginCollisions)
+		}
+	}
+}
+
+func TestEngramPluginWarningInTUIEmptyHomeDirFallback(t *testing.T) {
+	dir := t.TempDir()
+	tmpHome := t.TempDir()
+	t.Setenv("HOME", tmpHome)
+
+	pluginDir := filepath.Join(tmpHome, ".gemini", "antigravity-cli", "plugins", "gentle-ai-engram")
+	if err := os.MkdirAll(pluginDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(pluginDir, "plugin.json"), []byte(`{"name":"gentle-ai"}`), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(pluginDir, "mcp_config.json"), []byte(`{"mcpServers":{"engram":{"command":"engram","args":["mcp"]}}}`), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	// Verify both NewModel(dir, Options{HomeDir: ""}) and direct Model{opts: Options{HomeDir: ""}} + reload().
+	mNew := NewModel(dir, Options{HomeDir: ""})
+	if len(mNew.engramPluginCollisions) != 1 || mNew.engramPluginCollisions[0].PluginDir != pluginDir {
+		t.Fatalf("NewModel with empty HomeDir: got collisions=%+v, want %s", mNew.engramPluginCollisions, pluginDir)
+	}
+
+	mDirect := Model{
+		cwd:  dir,
+		opts: Options{HomeDir: ""},
+	}
+	mDirect.reload()
+	if len(mDirect.engramPluginCollisions) != 1 || mDirect.engramPluginCollisions[0].PluginDir != pluginDir {
+		t.Fatalf("direct Model.reload() with empty HomeDir: got collisions=%+v, want %s", mDirect.engramPluginCollisions, pluginDir)
+	}
+
+	for i := 0; i < 5; i++ {
+		mDirect = sendKey(t, mDirect, tea.KeyMsg{Type: tea.KeyDown})
+	}
+	mDirect = sendKey(t, mDirect, tea.KeyMsg{Type: tea.KeyEnter})
+	if view := mDirect.View(); !strings.Contains(view, "gentle-ai_engram") || !strings.Contains(view, pluginDir) {
+		t.Fatalf("expected duplicate Engram warning in renderActions with empty HomeDir fallback:\n%s", view)
+	}
+}
+
+
+

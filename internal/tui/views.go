@@ -314,6 +314,17 @@ func (m Model) renderActions(b *strings.Builder) {
 	b.WriteString(fmt.Sprintf("  App Perms   (%s): %s\n", installer.GlobalAppConfigPath(m.opts.HomeDir), appPermState))
 	b.WriteString(fmt.Sprintf("  MCP server  (%s): %s\n", installer.GlobalMCPConfigPath(m.opts.HomeDir), regState))
 	b.WriteString(fmt.Sprintf("  Engram MCP  (%s): %s\n", installer.GlobalMCPConfigPath(m.opts.HomeDir), engramState))
+	if len(m.engramPluginCollisions) > 0 {
+		summary := installer.FormatEngramMCPPlugins(m.engramPluginCollisions)
+		var warnMsg string
+		if m.globalEngramRegistered {
+			warnMsg = fmt.Sprintf("  Engram Warn : duplicate plugin(s) detected: %s (remove duplicate plugin directory)", summary)
+		} else {
+			warnMsg = fmt.Sprintf("  Engram Warn : pre-existing plugin(s) detected: %s (will duplicate engram if enabled globally)", summary)
+		}
+		b.WriteString(warnStyle.Render(warnMsg))
+		b.WriteByte('\n')
+	}
 
 	if m.doctorReport != nil {
 		b.WriteByte('\n')

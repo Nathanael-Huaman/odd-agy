@@ -74,6 +74,7 @@ type Model struct {
 	globalEngramRegistered bool
 	globalEngramCommand    string
 	globalEngramManaged    bool
+	engramPluginCollisions []installer.EngramMCPPlugin
 
 	screen        screenKind
 	cursor        int
@@ -174,6 +175,12 @@ func (m *Model) reload() {
 		m.globalEngramCommand = ""
 		m.globalEngramManaged = false
 	}
+	homeDir := strings.TrimSpace(m.opts.HomeDir)
+	if homeDir == "" {
+		homeDir, _ = os.UserHomeDir()
+	}
+	collisions, _ := installer.DetectEngramMCPPlugins(homeDir)
+	m.engramPluginCollisions = collisions
 
 	cfg, err := config.LoadConfig(m.cwd)
 	if err != nil {
@@ -875,6 +882,13 @@ func (m Model) handleActionsKey(key string) (tea.Model, tea.Cmd) {
 			} else {
 				m.statusMsg = fmt.Sprintf("Allowed & registered MCP globally (%s, %s, %s)", permRes.SettingsPath, permRes.AppConfigPath, regRes.ConfigPath)
 			}
+			if pluginCount := countUniqueEngramPluginDirs(regRes.EngramPluginCollisions); pluginCount > 0 {
+				if regRes.EngramRegistered {
+					m.statusMsg += fmt.Sprintf(" — warning: %d duplicate Engram plugin(s) detected (remove duplicate plugin directory)", pluginCount)
+				} else {
+					m.statusMsg += fmt.Sprintf(" — warning: %d pre-existing Engram plugin(s) detected (will duplicate engram if enabled globally)", pluginCount)
+				}
+			}
 		}
 	}
 	return m, nil
@@ -919,6 +933,17 @@ func (m *Model) persistProfileChange(baseStatus string) error {
 		m.statusMsg = baseStatus
 	}
 	return nil
+}
+
+func countUniqueEngramPluginDirs(plugins []installer.EngramMCPPlugin) int {
+	if len(plugins) == 0 {
+		return 0
+	}
+	seen := make(map[string]struct{}, len(plugins))
+	for _, p := range plugins {
+		seen[p.PluginDir] = struct{}{}
+	}
+	return len(seen)
 }
 
 func boolOnOff(v bool) string {

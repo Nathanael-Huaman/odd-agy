@@ -55,13 +55,14 @@ type GlobalPermissionsResult struct {
 
 // GlobalMCPRegistrationResult summarizes a Register or Unregister operation on ~/.gemini/config/mcp_config.json.
 type GlobalMCPRegistrationResult struct {
-	ConfigPath       string
-	BackupPath       string
-	Command          string
-	Changed          bool
-	Registered       bool
-	EngramRegistered bool
-	EngramManaged    bool
+	ConfigPath             string
+	BackupPath             string
+	Command                string
+	Changed                bool
+	Registered             bool
+	EngramRegistered       bool
+	EngramManaged          bool
+	EngramPluginCollisions []EngramMCPPlugin
 }
 
 // SessionSettingsPath returns the path to .agents/odd/agy-session-settings.json under workspaceRoot.
@@ -763,13 +764,15 @@ func RegisterGlobalMCPServerWithOptions(homeDir, binaryPath string, opts GlobalM
 	mcpChanged := !oddMatches || !engramMatches
 
 	if !mcpChanged && !managedChanged {
+		collisions, _ := DetectEngramMCPPlugins(hd)
 		return GlobalMCPRegistrationResult{
-			ConfigPath:       p,
-			Command:          cmd,
-			Changed:          false,
-			Registered:       true,
-			EngramRegistered: engramCurrentlyRegistered,
-			EngramManaged:    newEngramManaged,
+			ConfigPath:             p,
+			Command:                cmd,
+			Changed:                false,
+			Registered:             true,
+			EngramRegistered:       engramCurrentlyRegistered,
+			EngramManaged:          newEngramManaged,
+			EngramPluginCollisions: collisions,
 		}, nil
 	}
 
@@ -845,14 +848,16 @@ func RegisterGlobalMCPServerWithOptions(homeDir, binaryPath string, opts GlobalM
 	if err != nil {
 		return GlobalMCPRegistrationResult{}, err
 	}
+	collisions, _ := DetectEngramMCPPlugins(hd)
 	return GlobalMCPRegistrationResult{
-		ConfigPath:       p,
-		BackupPath:       backupPath,
-		Command:          cmd,
-		Changed:          mcpChanged,
-		Registered:       true,
-		EngramRegistered: engramNowRegistered,
-		EngramManaged:    newEngramManaged,
+		ConfigPath:             p,
+		BackupPath:             backupPath,
+		Command:                cmd,
+		Changed:                mcpChanged,
+		Registered:             true,
+		EngramRegistered:       engramNowRegistered,
+		EngramManaged:          newEngramManaged,
+		EngramPluginCollisions: collisions,
 	}, nil
 }
 
