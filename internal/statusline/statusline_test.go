@@ -2,6 +2,7 @@ package statusline
 
 import (
 	"encoding/json"
+	"math"
 	"os"
 	"path/filepath"
 	"regexp"
@@ -568,6 +569,467 @@ func TestPerformanceUnder50ms(t *testing.T) {
 	avg := time.Since(start) / 20
 	if avg >= 50*time.Millisecond {
 		t.Fatalf("average render took %v, expected < 50ms", avg)
+	}
+}
+
+func TestNormalizeModelKey(t *testing.T) {
+	cases := []struct {
+		raw  string
+		want string
+	}{
+		{"  Gemini 4 Neon (High) ", "gemini 4 neon"},
+		{"Claude Opus 4.6 (xhigh)", "claude opus 4.6"},
+		{"Claude Sonnet 4.6 (Medium) (Max)", "claude sonnet 4.6"},
+		{"  GPT-4o   (LOW) ", "gpt-4o"},
+		{"anthropic/claude-sonnet-4-6", "anthropic/claude-sonnet-4-6"},
+	}
+	for _, tc := range cases {
+		if got := NormalizeModelKey(tc.raw); got != tc.want {
+			t.Errorf("NormalizeModelKey(%q) = %q, want %q", tc.raw, got, tc.want)
+		}
+	}
+}
+
+func TestContextWindowPercentageAndColors(t *testing.T) {
+	t.Run("explicit_used_percentage_color_thresholds", func(t *testing.T) {
+		root, _ := setupODDWorkspace(t, "full-delegation", true, "")
+		cases := []struct {
+			name      string
+			pct       float64
+			wantLabel string
+			wantColor string
+		}{
+			{"green_low", 42.4, "ctx 42%", ansiGreen},
+			{"green_zero_with_size", 0, "ctx 0%", ansiGreen},
+			{"yellow_65", 65.0, "ctx 65%", ansiYellow},
+			{"yellow_84", 84.4, "ctx 84%", ansiYellow},
+			{"red_round_85", 84.6, "ctx 85%", ansiRed},
+			{"red_clamp_100", 125.0, "ctx 100%", ansiRed},
+		}
+		for _, tc := range cases {
+			t.Run(tc.name, func(t *testing.T) {
+				stdin := mustJSON(t, map[string]any{
+					"cwd": root,
+					"context_window": map[string]any{
+						"context_window_size": 200000,
+						"used_percentage":     tc.pct,
+					},
+				})
+				out := Render([]byte(stdin), Options{NoColor: false, PricingHomeDir: t.TempDir()})
+				wantColored := tc.wantColor + tc.wantLabel + ansiReset
+				if !strings.Contains(out, wantColored) {
+					t.Fatalf("got %q, want colored %q", out, wantColored)
+				}
+			})
+		}
+	})
+
+	t.Run("zero_used_percentage_on_empty_context_window_is_omitted", func(t *testing.T) {
+		root, _ := setupODDWorkspace(t, "full-delegation", true, "")
+		stdin := mustJSON(t, map[string]any{
+			"cwd": root,
+			"context_window": map[string]any{
+				"used_percentage": 0,
+			},
+		})
+		out := Render([]byte(stdin), Options{NoColor: true, PricingHomeDir: t.TempDir()})
+		if strings.Contains(out, "ctx") {
+			t.Fatalf("expected no ctx segment for empty context_window, got %q", out)
+		}
+	})
+
+	t.Run("computed_from_current_usage_and_total_fallback", func(t *testing.T) {
+		nonODD := t.TempDir()
+		// current_usage: (50k + 10k + 10k) / 100k = 70% -> yellow
+		stdinCur := mustJSON(t, map[string]any{
+			"cwd": nonODD,
+			"model": map[string]any{
+				"display_name": "Gemini 4 Neon (High)",
+			},
+			"context_window": map[string]any{
+				"context_window_size": 100000,
+				"current_usage": map[string]any{
+					"input_tokens":                 50000,
+					"output_tokens":                20000,
+					"cache_creation_input_tokens":  10000,
+					"cache_read_input_tokens":      10000,
+				},
+			},
+		})
+		outCur := Render([]byte(stdinCur), Options{NoColor: false, PricingHomeDir: t.TempDir()})
+		if !strings.Contains(outCur, ansiYellow+"ctx 70%"+ansiReset) {
+			t.Fatalf("expected yellow ctx 70%% in %q", outCur)
+		}
+		if !strings.Contains(stripANSI(outCur), "Gemini 4 Neon (High) · ctx 70%") {
+			t.Fatalf("expected ctx after model in non-ODD: %q", stripANSI(outCur))
+		}
+
+		// Fallback to total_input_tokens + total_output_tokens when current_usage is nil.
+		stdinTot := mustJSON(t, map[string]any{
+			"cwd": nonODD,
+			"context_window": map[string]any{
+				"context_window_size": 100000,
+				"total_input_tokens":  80000,
+				"total_output_tokens": 10000,
+			},
+		})
+		outTot := Render([]byte(stdinTot), Options{NoColor: false, PricingHomeDir: t.TempDir()})
+		if !strings.Contains(outTot, ansiRed+"ctx 90%"+ansiReset) {
+			t.Fatalf("expected red ctx 90%% in %q", outTot)
+		}
+	})
+
+	t.Run("segment_order_in_odd_and_non_odd", func(t *testing.T) {
+		root, _ := setupODDWorkspace(t, "organic", false, "")
+		stdinODD := mustJSON(t, map[string]any{
+			"cwd": root,
+			"context_window": map[string]any{
+				"context_window_size": 200000,
+				"used_percentage":     50,
+			},
+			"cost": map[string]any{
+				"total_usd": 0.42,
+			},
+		})
+		outODD := Render([]byte(stdinODD), Options{NoColor: true, PricingHomeDir: t.TempDir()})
+		wantODD := "ODD organic · RDD off · ⎇ main · ctx 50% · $0.42"
+		if outODD != wantODD {
+			t.Fatalf("ODD order = %q, want %q", outODD, wantODD)
+		}
+
+		nonODD := t.TempDir()
+		if err := os.MkdirAll(filepath.Join(nonODD, ".git"), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(nonODD, ".git", "HEAD"), []byte("ref: refs/heads/feat/x\n"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		stdinNonODD := mustJSON(t, map[string]any{
+			"cwd": nonODD,
+			"model": map[string]any{
+				"display_name": "Gemini 4 Neon (High)",
+			},
+			"context_window": map[string]any{
+				"context_window_size": 200000,
+				"total_input_tokens":  100000,
+				"total_output_tokens": 10000,
+				"used_percentage":     55,
+			},
+		})
+		outNonODD := Render([]byte(stdinNonODD), Options{NoColor: true, PricingHomeDir: t.TempDir()})
+		wantNonODD := "⎇ feat/x · Gemini 4 Neon (High) · ctx 55% · ~$0.23"
+		if outNonODD != wantNonODD {
+			t.Fatalf("non-ODD order = %q, want %q", outNonODD, wantNonODD)
+		}
+	})
+}
+
+func TestCostAuthoritativeEstimatedAndTokenFallback(t *testing.T) {
+	home := t.TempDir()
+	root, _ := setupODDWorkspace(t, "organic", false, "")
+
+	// Authoritative cost with estimated=true -> ~$0.42
+	stdinEst := mustJSON(t, map[string]any{
+		"cwd": root,
+		"cost": map[string]any{
+			"total_usd": 0.42,
+			"estimated": true,
+		},
+	})
+	if got := Render([]byte(stdinEst), Options{NoColor: true, PricingHomeDir: home}); !strings.HasSuffix(got, "· ~$0.42") {
+		t.Fatalf("estimated cost = %q, want suffix ~$0.42", got)
+	}
+
+	// Sub-cent estimated cost -> ~$0.0045
+	stdinSubCent := mustJSON(t, map[string]any{
+		"cwd": root,
+		"model": map[string]any{
+			"id":           "opaque-internal-id",
+			"display_name": "Gemini 4 Neon (High)",
+		},
+		"context_window": map[string]any{
+			"context_window_size": 200000,
+			"total_input_tokens":  2000,
+			"total_output_tokens": 200,
+			"used_percentage":     1,
+		},
+	})
+	// 2000 * 1.25 / 1M + 200 * 10.00 / 1M = 0.0025 + 0.0020 = 0.0045
+	if got := Render([]byte(stdinSubCent), Options{NoColor: true, PricingHomeDir: home}); !strings.HasSuffix(got, "· ctx 1% · ~$0.0045") {
+		t.Fatalf("ODD Ultra sub-cent estimated cost = %q, want suffix '· ctx 1%% · ~$0.0045'", got)
+	}
+
+	// Negative cost is ignored and does not emit negative USD.
+	stdinNeg := mustJSON(t, map[string]any{
+		"cwd": root,
+		"cost": map[string]any{
+			"total_usd": -2.50,
+		},
+	})
+	if got := Render([]byte(stdinNeg), Options{NoColor: true, PricingHomeDir: home}); strings.Contains(got, "$") {
+		t.Fatalf("negative cost should be ignored, got %q", got)
+	}
+
+	// NaN / Inf CostInfo and NaN UsedPercentage are safely ignored.
+	if _, _, ok := EstimateCostUSD(Payload{Cost: &CostInfo{TotalUSD: math.NaN()}}, home); ok {
+		t.Fatalf("NaN TotalUSD should return ok=false")
+	}
+	if _, _, ok := EstimateCostUSD(Payload{Cost: &CostInfo{TotalUSD: math.Inf(1)}}, home); ok {
+		t.Fatalf("Inf TotalUSD should return ok=false")
+	}
+	if isValidTariff(ModelTariff{InputPer1M: math.NaN(), OutputPer1M: 1}) {
+		t.Fatalf("NaN tariff must be rejected")
+	}
+	if isValidTariff(ModelTariff{InputPer1M: 1, OutputPer1M: math.Inf(1)}) {
+		t.Fatalf("Inf tariff must be rejected")
+	}
+	nanVal := math.NaN()
+	if seg := formatContextSegment(&ContextWindowInfo{UsedPercentage: &nanVal}, true); seg != "" {
+		t.Fatalf("NaN UsedPercentage with zero context_window_size must return empty, got %q", seg)
+	}
+
+	// No double counting: total_input_tokens + total_output_tokens take precedence over current_usage.
+	pDouble := Payload{
+		Model: &ModelInfo{ID: "claude-sonnet-4-6", DisplayName: "Claude Sonnet 4.6"},
+		ContextWindow: &ContextWindowInfo{
+			TotalInputTokens:  1_000_000,
+			TotalOutputTokens: 100_000,
+			CurrentUsage: &TokenUsageInfo{
+				InputTokens:              500_000,
+				OutputTokens:             50_000,
+				CacheCreationInputTokens: 200_000,
+				CacheReadInputTokens:     300_000,
+			},
+		},
+	}
+	usd, est, ok := EstimateCostUSD(pDouble, home)
+	// claude-sonnet-4: $3/1M in + $15/1M out => $3.00 + $1.50 = $4.50 (not double counted)
+	if !ok || !est || usd < 4.499 || usd > 4.501 {
+		t.Fatalf("EstimateCostUSD double-count check = (%v, %v, %v), want (~4.5, true, true)", usd, est, ok)
+	}
+
+	// Fallback to current_usage when total_input_tokens == 0 && total_output_tokens == 0.
+	pCurOnly := Payload{
+		Model: &ModelInfo{ID: "claude-sonnet-4"},
+		ContextWindow: &ContextWindowInfo{
+			CurrentUsage: &TokenUsageInfo{
+				InputTokens:              1_000_000, // $3.00
+				OutputTokens:             100_000,   // $1.50
+				CacheReadInputTokens:     1_000_000, // $0.30 (CacheReadPer1M)
+				CacheCreationInputTokens: 1_000_000, // $3.75 (CacheWritePer1M)
+			},
+		},
+	}
+	usdCur, estCur, okCur := EstimateCostUSD(pCurOnly, home)
+	if !okCur || !estCur || usdCur < 8.549 || usdCur > 8.551 {
+		t.Fatalf("EstimateCostUSD current_usage fallback = (%v, %v, %v), want (~8.55, true, true)", usdCur, estCur, okCur)
+	}
+
+	// Provider prefix and date suffix fallback.
+	pPrefixed := Payload{
+		Model: &ModelInfo{ID: "anthropic/claude-sonnet-4-20250514"},
+		ContextWindow: &ContextWindowInfo{
+			TotalInputTokens:  1_000_000,
+			TotalOutputTokens: 0,
+		},
+	}
+	usdPre, estPre, okPre := EstimateCostUSD(pPrefixed, home)
+	if !okPre || !estPre || usdPre < 2.999 || usdPre > 3.001 {
+		t.Fatalf("EstimateCostUSD prefix fallback = (%v, %v, %v), want (~3.0, true, true)", usdPre, estPre, okPre)
+	}
+}
+
+func TestPricesFileOverridesAliasesCyclesSymlinksAndCorrupt(t *testing.T) {
+	t.Run("prices_file_path_and_builtin_validity", func(t *testing.T) {
+		home := filepath.Join(string(filepath.Separator), "tmp", "user-home")
+		want := filepath.Join(home, ".gemini", "antigravity-cli", "odd-agy-prices.json")
+		if got := PricesFilePath(home); got != want {
+			t.Fatalf("PricesFilePath(%q) = %q, want %q", home, got, want)
+		}
+
+		def := DefaultPricesConfig()
+		if def.SchemaVersion != 1 {
+			t.Fatalf("SchemaVersion = %d, want 1", def.SchemaVersion)
+		}
+		if len(def.Catalog) == 0 || len(def.Aliases) == 0 {
+			t.Fatalf("expected non-empty default Catalog and Aliases")
+		}
+		for k, tr := range def.Catalog {
+			if !isValidTariff(tr) {
+				t.Fatalf("invalid built-in tariff %q: %+v", k, tr)
+			}
+		}
+	})
+
+	t.Run("custom_prices_catalog_and_alias_cycle_safety", func(t *testing.T) {
+		home := t.TempDir()
+		pPath := PricesFilePath(home)
+		if err := os.MkdirAll(filepath.Dir(pPath), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		pf := PricesFile{
+			SchemaVersion: 1,
+			Aliases: map[string]string{
+				"cycle-a":      "cycle-b",
+				"cycle-b":      "cycle-a",
+				"custom-alias": "custom-model",
+				"hop-1":        "hop-2",
+				"hop-2":        "custom-model",
+			},
+			Prices: map[string]ModelTariff{
+				"custom-model":  {InputPer1M: 10.0, OutputPer1M: 20.0},
+				"gemini-2.5-pro": {InputPer1M: 99.0, OutputPer1M: 99.0},
+				"bad-neg":       {InputPer1M: -5.0, OutputPer1M: 1.0},
+			},
+			Catalog: map[string]ModelTariff{
+				"catalog-only": {InputPer1M: 2.0, OutputPer1M: 4.0},
+			},
+		}
+		b, _ := json.Marshal(pf)
+		if err := os.WriteFile(pPath, b, 0o600); err != nil {
+			t.Fatal(err)
+		}
+
+		// Alias cycle must terminate cleanly with ok=false.
+		if _, _, ok := EstimateCostUSD(Payload{
+			Model:         &ModelInfo{ID: "cycle-a"},
+			ContextWindow: &ContextWindowInfo{TotalInputTokens: 1_000_000},
+		}, home); ok {
+			t.Fatalf("expected alias cycle to return ok=false")
+		}
+
+		// Multi-hop alias -> custom prices override.
+		usd, est, ok := EstimateCostUSD(Payload{
+			Model:         &ModelInfo{ID: "hop-1"},
+			ContextWindow: &ContextWindowInfo{TotalInputTokens: 1_000_000, TotalOutputTokens: 500_000},
+		}, home)
+		if !ok || !est || usd < 19.999 || usd > 20.001 {
+			t.Fatalf("multi-hop custom override = (%v, %v, %v), want (~20.0, true, true)", usd, est, ok)
+		}
+
+		// Custom prices overrides built-in catalog via built-in alias.
+		usdOv, _, okOv := EstimateCostUSD(Payload{
+			Model:         &ModelInfo{DisplayName: "Gemini 4 Neon (High)"},
+			ContextWindow: &ContextWindowInfo{TotalInputTokens: 1_000_000},
+		}, home)
+		if !okOv || usdOv < 98.999 || usdOv > 99.001 {
+			t.Fatalf("custom prices override of builtin = (%v, %v), want (~99.0, true)", usdOv, okOv)
+		}
+
+		// Catalog entry used when not in Prices.
+		usdCat, _, okCat := EstimateCostUSD(Payload{
+			Model:         &ModelInfo{ID: "catalog-only"},
+			ContextWindow: &ContextWindowInfo{TotalInputTokens: 1_000_000},
+		}, home)
+		if !okCat || usdCat < 1.999 || usdCat > 2.001 {
+			t.Fatalf("custom catalog = (%v, %v), want (~2.0, true)", usdCat, okCat)
+		}
+
+		// Negative tariff rejected.
+		if _, _, okNeg := EstimateCostUSD(Payload{
+			Model:         &ModelInfo{ID: "bad-neg"},
+			ContextWindow: &ContextWindowInfo{TotalInputTokens: 1_000_000},
+		}, home); okNeg {
+			t.Fatalf("expected negative tariff to be rejected")
+		}
+	})
+
+	t.Run("symlink_rejected_and_corrupt_json_falls_back_to_builtin", func(t *testing.T) {
+		// Symlinked prices file must be ignored, falling back to built-in tariffs.
+		homeSym := t.TempDir()
+		pPath := PricesFilePath(homeSym)
+		if err := os.MkdirAll(filepath.Dir(pPath), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		target := filepath.Join(homeSym, "target.json")
+		targetBytes, _ := json.Marshal(PricesFile{
+			SchemaVersion: 1,
+			Prices:        map[string]ModelTariff{"gemini-2.5-pro": {InputPer1M: 999.0, OutputPer1M: 999.0}},
+		})
+		if err := os.WriteFile(target, targetBytes, 0o600); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Symlink(target, pPath); err == nil {
+			usd, _, ok := EstimateCostUSD(Payload{
+				Model:         &ModelInfo{ID: "gemini-2.5-pro"},
+				ContextWindow: &ContextWindowInfo{TotalInputTokens: 1_000_000},
+			}, homeSym)
+			if !ok || usd < 1.249 || usd > 1.251 {
+				t.Fatalf("symlinked prices file must be skipped in favor of built-in 1.25, got (%v, %v)", usd, ok)
+			}
+		}
+
+		// Symlinked parent directory (.gemini/antigravity-cli) must also be skipped.
+		homeDirSym := t.TempDir()
+		realDir := filepath.Join(homeDirSym, "real-ag")
+		if err := os.MkdirAll(realDir, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(realDir, "odd-agy-prices.json"), targetBytes, 0o600); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.MkdirAll(filepath.Join(homeDirSym, ".gemini"), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Symlink(realDir, filepath.Join(homeDirSym, ".gemini", "antigravity-cli")); err == nil {
+			usd, _, ok := EstimateCostUSD(Payload{
+				Model:         &ModelInfo{ID: "gemini-2.5-pro"},
+				ContextWindow: &ContextWindowInfo{TotalInputTokens: 1_000_000},
+			}, homeDirSym)
+			if !ok || usd < 1.249 || usd > 1.251 {
+				t.Fatalf("symlinked parent dir must be skipped in favor of built-in 1.25, got (%v, %v)", usd, ok)
+			}
+		}
+
+		// Corrupt JSON falls back silently to built-ins.
+		homeCorrupt := t.TempDir()
+		corruptPath := PricesFilePath(homeCorrupt)
+		if err := os.MkdirAll(filepath.Dir(corruptPath), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(corruptPath, []byte("{not valid json"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		usdCor, _, okCor := EstimateCostUSD(Payload{
+			Model:         &ModelInfo{ID: "gemini-2.5-pro"},
+			ContextWindow: &ContextWindowInfo{TotalInputTokens: 1_000_000},
+		}, homeCorrupt)
+		if !okCor || usdCor < 1.249 || usdCor > 1.251 {
+			t.Fatalf("corrupt prices file must fall back to built-in 1.25, got (%v, %v)", usdCor, okCor)
+		}
+	})
+}
+
+func TestCostEstimationPerformanceUnder50ms(t *testing.T) {
+	home := t.TempDir()
+	pPath := PricesFilePath(home)
+	if err := os.MkdirAll(filepath.Dir(pPath), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	b, _ := json.Marshal(DefaultPricesConfig())
+	if err := os.WriteFile(pPath, b, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	root, _ := setupODDWorkspace(t, "full-delegation", true, "agy-oauth")
+	stdin := []byte(mustJSON(t, map[string]any{
+		"cwd": root,
+		"model": map[string]any{
+			"display_name": "Gemini 4 Neon (High)",
+		},
+		"context_window": map[string]any{
+			"context_window_size": 200000,
+			"total_input_tokens":  120000,
+			"total_output_tokens": 15000,
+		},
+	}))
+
+	start := time.Now()
+	for i := 0; i < 20; i++ {
+		_ = Render(stdin, Options{PricingHomeDir: home})
+	}
+	avg := time.Since(start) / 20
+	if avg >= 50*time.Millisecond {
+		t.Fatalf("average render with cost estimation took %v, expected < 50ms", avg)
 	}
 }
 

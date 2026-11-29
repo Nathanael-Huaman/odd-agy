@@ -4,6 +4,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"io"
+	"math"
 	"os"
 	"path/filepath"
 	"strings"
@@ -45,22 +46,42 @@ type CostInfo struct {
 	Estimated   bool    `json:"estimated"`
 }
 
+// TokenUsageInfo holds per-turn or current token usage metrics from the agy payload.
+type TokenUsageInfo struct {
+	InputTokens              int64 `json:"input_tokens"`
+	OutputTokens             int64 `json:"output_tokens"`
+	CacheCreationInputTokens int64 `json:"cache_creation_input_tokens"`
+	CacheReadInputTokens     int64 `json:"cache_read_input_tokens"`
+}
+
+// ContextWindowInfo holds context window sizing and token totals from the agy payload.
+type ContextWindowInfo struct {
+	TotalInputTokens    int64           `json:"total_input_tokens"`
+	TotalOutputTokens   int64           `json:"total_output_tokens"`
+	ContextWindowSize   int64           `json:"context_window_size"`
+	UsedPercentage      *float64        `json:"used_percentage"`
+	RemainingPercentage *float64        `json:"remaining_percentage"`
+	CurrentUsage        *TokenUsageInfo `json:"current_usage"`
+}
+
 // Payload represents the official agy statusline JSON payload read from stdin.
 // Sensitive or unused fields such as email and transcript_path are intentionally omitted.
 type Payload struct {
-	CWD               string         `json:"cwd"`
-	ConversationTitle string         `json:"conversation_title"`
-	Model             *ModelInfo     `json:"model"`
-	Workspace         *WorkspaceInfo `json:"workspace"`
-	AgentState        string         `json:"agent_state"`
-	TerminalWidth     int            `json:"terminal_width"`
-	Cost              *CostInfo      `json:"cost"`
+	CWD               string             `json:"cwd"`
+	ConversationTitle string             `json:"conversation_title"`
+	Model             *ModelInfo         `json:"model"`
+	Workspace         *WorkspaceInfo     `json:"workspace"`
+	AgentState        string             `json:"agent_state"`
+	TerminalWidth     int                `json:"terminal_width"`
+	Cost              *CostInfo          `json:"cost"`
+	ContextWindow     *ContextWindowInfo `json:"context_window"`
 }
 
 // Options configures statusline and title rendering.
 type Options struct {
-	FallbackCWD string
-	NoColor     bool
+	FallbackCWD    string
+	NoColor        bool
+	PricingHomeDir string
 }
 
 type oddConfig struct {
@@ -105,6 +126,12 @@ func ParsePayload(stdin []byte) Payload {
 
 // Render builds a single-line statusline for the agy status payload and workspace on disk.
 func Render(stdin []byte, opts Options) string {
+	if strings.TrimSpace(opts.PricingHomeDir) == "" {
+		if home, err := os.UserHomeDir(); err == nil {
+			opts.PricingHomeDir = home
+		}
+	}
+
 	p := ParsePayload(stdin)
 	workspace := resolveWorkspace(p, opts.FallbackCWD)
 	gitDir, gitRoot, branch := resolveGit(workspace)
@@ -181,7 +208,7 @@ func renderODD(p Payload, opts Options, oddRoot, gitDir, branch string) string {
 	todos := readTodoSummary(oddRoot, gitDir)
 	rddLabel, rddColor := readRDDStatus(gitDir, cfg.RDDEnabled)
 
-	segments := make([]string, 0, 6)
+	segments := make([]string, 0, 7)
 
 	if mode := sanitizeText(cfg.DelegationMode); mode != "" {
 		segments = append(segments, colorize("ODD "+mode, ansiCyan, opts.NoColor))
@@ -204,21 +231,18 @@ func renderODD(p Payload, opts Options, oddRoot, gitDir, branch string) string {
 	if branch != "" {
 		segments = append(segments, colorize("⎇ "+branch, ansiBlue, opts.NoColor))
 	}
-	if p.Cost != nil && p.Cost.TotalUSD > 0 {
-		var costText string
-		if p.Cost.TotalUSD >= 0.01 {
-			costText = fmt.Sprintf("$%.2f", p.Cost.TotalUSD)
-		} else {
-			costText = fmt.Sprintf("$%.4f", p.Cost.TotalUSD)
-		}
-		segments = append(segments, colorize(costText, ansiDim, opts.NoColor))
+	if ctxSeg := formatContextSegment(p.ContextWindow, opts.NoColor); ctxSeg != "" {
+		segments = append(segments, ctxSeg)
+	}
+	if costSeg := formatCostSegment(p, opts); costSeg != "" {
+		segments = append(segments, costSeg)
 	}
 
 	return strings.Join(segments, " · ")
 }
 
 func renderNonODD(p Payload, opts Options, branch string) string {
-	segments := make([]string, 0, 2)
+	segments := make([]string, 0, 4)
 	if branch != "" {
 		segments = append(segments, colorize("⎇ "+branch, ansiBlue, opts.NoColor))
 	}
@@ -232,7 +256,76 @@ func renderNonODD(p Payload, opts Options, branch string) string {
 	if modelName != "" {
 		segments = append(segments, colorize(modelName, ansiDim, opts.NoColor))
 	}
+	if ctxSeg := formatContextSegment(p.ContextWindow, opts.NoColor); ctxSeg != "" {
+		segments = append(segments, ctxSeg)
+	}
+	if costSeg := formatCostSegment(p, opts); costSeg != "" {
+		segments = append(segments, costSeg)
+	}
 	return strings.Join(segments, " · ")
+}
+
+func formatContextSegment(cw *ContextWindowInfo, noColor bool) string {
+	if cw == nil {
+		return ""
+	}
+	var pctFloat float64
+	hasPct := false
+
+	if cw.UsedPercentage != nil && !math.IsNaN(*cw.UsedPercentage) && !math.IsInf(*cw.UsedPercentage, 0) {
+		if *cw.UsedPercentage <= 0 && cw.ContextWindowSize <= 0 && cw.TotalInputTokens <= 0 && cw.TotalOutputTokens <= 0 && cw.CurrentUsage == nil {
+			return ""
+		}
+		pctFloat = *cw.UsedPercentage
+		hasPct = true
+	} else if cw.ContextWindowSize > 0 {
+		var used int64
+		if cw.CurrentUsage != nil {
+			used = clampNonNegInt64(cw.CurrentUsage.InputTokens) +
+				clampNonNegInt64(cw.CurrentUsage.CacheCreationInputTokens) +
+				clampNonNegInt64(cw.CurrentUsage.CacheReadInputTokens)
+		} else {
+			used = clampNonNegInt64(cw.TotalInputTokens) + clampNonNegInt64(cw.TotalOutputTokens)
+		}
+		pctFloat = float64(used) / float64(cw.ContextWindowSize) * 100.0
+		hasPct = true
+	}
+
+	if !hasPct || math.IsNaN(pctFloat) || math.IsInf(pctFloat, 0) {
+		return ""
+	}
+	if pctFloat < 0 {
+		pctFloat = 0
+	} else if pctFloat > 100 {
+		pctFloat = 100
+	}
+	pct := int(math.Round(pctFloat))
+
+	color := ansiGreen
+	if pct >= 85 {
+		color = ansiRed
+	} else if pct >= 65 {
+		color = ansiYellow
+	}
+	return colorize(fmt.Sprintf("ctx %d%%", pct), color, noColor)
+}
+
+func formatCostSegment(p Payload, opts Options) string {
+	usd, estimated, ok := EstimateCostUSD(p, opts.PricingHomeDir)
+	if !ok || !isFinitePositive(usd) {
+		return ""
+	}
+	prefix := ""
+	if estimated {
+		prefix = "~"
+	}
+	var costText string
+	if usd >= 0.01 {
+		costText = fmt.Sprintf("%s$%.2f", prefix, usd)
+	} else {
+		costText = fmt.Sprintf("%s$%.4f", prefix, usd)
+	}
+	return colorize(costText, ansiDim, opts.NoColor)
 }
 
 func resolveWorkspace(p Payload, fallback string) string {
