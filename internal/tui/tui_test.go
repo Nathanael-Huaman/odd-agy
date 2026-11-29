@@ -361,8 +361,8 @@ func TestProjectActionsGlobalMCPGrantAndRevoke(t *testing.T) {
 	if !strings.Contains(m.View(), "Allow MCP globally (~/.gemini)") {
 		t.Fatalf("expected Allow MCP globally action in Project Actions:\n%s", m.View())
 	}
-	if !strings.Contains(m.View(), "settings.json") || !strings.Contains(m.View(), "config.json") || !strings.Contains(m.View(), "mcp_config.json") {
-		t.Fatalf("expected settings.json, config.json, and mcp_config.json status in Project Actions:\n%s", m.View())
+	if !strings.Contains(m.View(), "settings.json") || !strings.Contains(m.View(), "config.json") || !strings.Contains(m.View(), "mcp_config.json") || !strings.Contains(m.View(), "Engram MCP") {
+		t.Fatalf("expected settings.json, config.json, mcp_config.json, and Engram MCP status in Project Actions:\n%s", m.View())
 	}
 
 	// Move down to Item 4: Allow MCP globally (~/.gemini)
@@ -382,6 +382,9 @@ func TestProjectActionsGlobalMCPGrantAndRevoke(t *testing.T) {
 	reg, _, err := installer.GlobalMCPServerRegistered(home)
 	if err != nil || !reg {
 		t.Fatalf("GlobalMCPServerRegistered after TUI grant = (%t, %v)", reg, err)
+	}
+	if !strings.Contains(m.View(), "Engram MCP") || !strings.Contains(m.View(), "registered (command=engram, managed)") {
+		t.Fatalf("expected Engram MCP registered (managed) status in Project Actions:\n%s", m.View())
 	}
 	if !strings.Contains(m.View(), "Revoke global MCP rule") {
 		t.Fatalf("expected Revoke global MCP rule label after grant:\n%s", m.View())
@@ -429,6 +432,37 @@ func TestProjectActionsGlobalMCPGrantAndRevoke(t *testing.T) {
 	}
 	if !strings.Contains(mPartial.View(), "Revoke global MCP rule") {
 		t.Fatalf("expected Revoke label after all 3 enabled:\n%s", mPartial.View())
+	}
+
+	// User-owned disabled engram in mcp_config.json: enabling global MCP preserves disabled engram AND transitions toggle cleanly to Revoke (no deadlock).
+	homeDisabled := t.TempDir()
+	mcpDisabledPath := installer.GlobalMCPConfigPath(homeDisabled)
+	if err := os.MkdirAll(filepath.Dir(mcpDisabledPath), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(mcpDisabledPath, []byte("{\n  \"mcpServers\": {\n    \"engram\": {\n      \"command\": \"/custom/engram\",\n      \"args\": [\"mcp\"],\n      \"disabled\": true\n    }\n  }\n}\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	mDisabled := NewModel(dir, testOptions(homeDisabled, nil, nil))
+	for i := 0; i < 5; i++ {
+		mDisabled = sendKey(t, mDisabled, tea.KeyMsg{Type: tea.KeyDown})
+	}
+	mDisabled = sendKey(t, mDisabled, tea.KeyMsg{Type: tea.KeyEnter})
+	for i := 0; i < 4; i++ {
+		mDisabled = sendKey(t, mDisabled, tea.KeyMsg{Type: tea.KeyDown})
+	}
+	mDisabled = sendKey(t, mDisabled, tea.KeyMsg{Type: tea.KeyEnter})
+	if !strings.Contains(mDisabled.View(), "Revoke global MCP rule") {
+		t.Fatalf("expected toggle to transition to Revoke when user-owned engram is disabled:\n%s", mDisabled.View())
+	}
+	// Revoking removes odd-agy & permissions while keeping user-owned disabled engram intact.
+	mDisabled = sendKey(t, mDisabled, tea.KeyMsg{Type: tea.KeyEnter})
+	if !strings.Contains(mDisabled.View(), "Allow MCP globally (~/.gemini)") {
+		t.Fatalf("expected toggle to transition back to Allow after revoke:\n%s", mDisabled.View())
+	}
+	mcpAfter, err := os.ReadFile(mcpDisabledPath)
+	if err != nil || !strings.Contains(string(mcpAfter), "/custom/engram") {
+		t.Fatalf("disabled user-owned engram lost after TUI toggle cycle: err=%v content=%s", err, string(mcpAfter))
 	}
 }
 

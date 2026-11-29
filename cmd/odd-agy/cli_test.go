@@ -647,6 +647,29 @@ func TestInitAllowMCPAndPermissionsCommand(t *testing.T) {
 		t.Fatalf("permissions status disabled => code=%d out=%q err=%q", code, out, errOut)
 	}
 
+	// When engram is on PATH, permissions enable registers engram, status shows it, and disable removes managed engram.
+	engramBinDir := t.TempDir()
+	if err := os.WriteFile(filepath.Join(engramBinDir, "engram"), []byte("#!/bin/sh\nexit 0\n"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("PATH", engramBinDir)
+	code, out, errOut = runCLI(t, dir, "permissions", "enable", "--binary=/custom/odd-agy")
+	if code != 0 || errOut != "" || !strings.Contains(out, "enabled") {
+		t.Fatalf("permissions enable with engram => code=%d out=%q err=%q", code, out, errOut)
+	}
+	code, out, errOut = runCLI(t, dir, "permissions", "status")
+	if code != 0 || errOut != "" || !strings.Contains(out, "Engram") || !strings.Contains(out, "command=engram") {
+		t.Fatalf("permissions status with engram => code=%d out=%q err=%q", code, out, errOut)
+	}
+	code, _, errOut = runCLI(t, dir, "permissions", "disable")
+	if code != 0 || errOut != "" {
+		t.Fatalf("permissions disable with engram => code=%d err=%q", code, errOut)
+	}
+	code, out, errOut = runCLI(t, dir, "permissions", "status")
+	if code != 0 || errOut != "" || !strings.Contains(out, "Engram") || !strings.Contains(out, "unregistered") {
+		t.Fatalf("permissions status after disable => code=%d out=%q err=%q", code, out, errOut)
+	}
+
 	// Invalid permissions subcommand exits 2.
 	code, _, errOut = runCLI(t, dir, "permissions", "bogus")
 	if code != 2 || errOut == "" {

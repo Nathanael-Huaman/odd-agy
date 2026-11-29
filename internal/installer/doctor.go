@@ -54,7 +54,9 @@ func Doctor(workspaceRoot string, opts DoctorOptions) (DoctorReport, error) {
 	}
 
 	// 2. global engram binary on PATH
+	engramOnPath := false
 	if engramPath, err := lookPath("engram"); err == nil {
+		engramOnPath = true
 		checks = append(checks, Check{
 			Name:   "engram-cli",
 			Status: CheckOK,
@@ -86,6 +88,9 @@ func Doctor(workspaceRoot string, opts DoctorOptions) (DoctorReport, error) {
 
 	// 8. Global ~/.gemini/config/mcp_config.json registration check
 	checks = append(checks, checkGlobalMCPRegistration(homeDir, profCfg, profOK))
+
+	// 9. Global ~/.gemini/config/mcp_config.json Engram registration check
+	checks = append(checks, checkGlobalEngramMCPRegistration(homeDir, engramOnPath))
 
 	// 9. Active profile provider readiness (never leaks API key values)
 	checks = append(checks, checkProviderReadiness(profCfg, profOK, lookupEnv))
@@ -294,6 +299,36 @@ func checkGlobalMCPRegistration(homeDir string, cfg config.ProfilesConfig, profO
 		Name:   "mcp-registration",
 		Status: CheckOK,
 		Detail: "project-scoped only; run 'odd-agy permissions enable' when using external-mcp or RDD MCP tools",
+	}
+}
+
+func checkGlobalEngramMCPRegistration(homeDir string, engramOnPath bool) Check {
+	if !engramOnPath {
+		return Check{
+			Name:   "engram-mcp-registration",
+			Status: CheckOK,
+			Detail: "skipped: engram binary not found on PATH",
+		}
+	}
+	registered, cmd, _, err := GlobalEngramMCPServerRegistered(homeDir)
+	if err != nil {
+		return Check{
+			Name:   "engram-mcp-registration",
+			Status: CheckWarn,
+			Detail: err.Error(),
+		}
+	}
+	if registered {
+		return Check{
+			Name:   "engram-mcp-registration",
+			Status: CheckOK,
+			Detail: fmt.Sprintf("engram MCP server registered in ~/.gemini/config/mcp_config.json (command=%s)", cmd),
+		}
+	}
+	return Check{
+		Name:   "engram-mcp-registration",
+		Status: CheckWarn,
+		Detail: "engram binary is on PATH, but \"engram\" MCP server is not registered in ~/.gemini/config/mcp_config.json (run 'odd-agy permissions enable')",
 	}
 }
 

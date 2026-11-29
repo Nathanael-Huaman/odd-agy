@@ -120,13 +120,72 @@ func TestSessionStart_SummaryInjection(t *testing.T) {
 		t.Fatalf("expected 1 injected systemMessage, got %+v", out)
 	}
 	msg := out.InjectSteps[0].SystemMessage.SystemMessage
-	for _, want := range []string{"full-delegation", "true", "deepseek-hybrid", "odd/tasks/feat.md", "2"} {
+	for _, want := range []string{"full-delegation", "true", "deepseek-hybrid", "odd/tasks/feat.md", "2", "mem_context", "mem_search", "mem_get_observation"} {
 		if !strings.Contains(msg, want) {
 			t.Errorf("SessionStart summary %q missing %q", msg, want)
 		}
 	}
 	if strings.Contains(msg, "odd/tasks/done.md") {
 		t.Errorf("SessionStart summary %q should not list closed task file odd/tasks/done.md", msg)
+	}
+
+	// No open tasks, no engram configured -> no Engram resume hint.
+	repoNoEngram := initTestRepo(t)
+	if err := config.SaveConfig(repoNoEngram, cfg); err != nil {
+		t.Fatalf("SaveConfig: %v", err)
+	}
+	if err := config.SaveProfiles(repoNoEngram, profs); err != nil {
+		t.Fatalf("SaveProfiles: %v", err)
+	}
+	var outNoEngram InvocationOutput
+	dispatchJSON(t, "SessionStart", InvocationInput{
+		CommonInput: CommonInput{ConversationID: "conv-no-engram", WorkspacePaths: []string{repoNoEngram}},
+	}, &outNoEngram)
+	if strings.Contains(outNoEngram.InjectSteps[0].SystemMessage.SystemMessage, "mem_context") {
+		t.Errorf("SessionStart should not inject Engram resume hint without open tasks or engram config: %q", outNoEngram.InjectSteps[0].SystemMessage.SystemMessage)
+	}
+
+	// No open tasks, engram configured in .agents/mcp_config.json -> injects Engram resume hint.
+	writeFile(t, filepath.Join(repoNoEngram, ".agents", "mcp_config.json"), `{"mcpServers":{"engram":{"command":"engram","args":["mcp"]}}}`+"\n")
+	var outEngram InvocationOutput
+	dispatchJSON(t, "SessionStart", InvocationInput{
+		CommonInput: CommonInput{ConversationID: "conv-engram", WorkspacePaths: []string{repoNoEngram}},
+	}, &outEngram)
+	engramMsg := outEngram.InjectSteps[0].SystemMessage.SystemMessage
+	for _, want := range []string{"mem_context", "mem_search", "mem_get_observation", "odd/tasks/*.md"} {
+		if !strings.Contains(engramMsg, want) {
+			t.Errorf("SessionStart with configured engram %q missing %q", engramMsg, want)
+		}
+	}
+
+	// Disabled engram in .agents/mcp_config.json without open tasks -> no Engram resume hint.
+	writeFile(t, filepath.Join(repoNoEngram, ".agents", "mcp_config.json"), `{"mcpServers":{"engram":{"command":"engram","args":["mcp"],"disabled":true}}}`+"\n")
+	var outDisabledEngram InvocationOutput
+	dispatchJSON(t, "SessionStart", InvocationInput{
+		CommonInput: CommonInput{ConversationID: "conv-disabled-engram", WorkspacePaths: []string{repoNoEngram}},
+	}, &outDisabledEngram)
+	if strings.Contains(outDisabledEngram.InjectSteps[0].SystemMessage.SystemMessage, "mem_context") {
+		t.Errorf("SessionStart should not inject Engram resume hint when engram is disabled: %q", outDisabledEngram.InjectSteps[0].SystemMessage.SystemMessage)
+	}
+
+	// Corrupt or non-object .agents/mcp_config.json without open tasks -> degrades cleanly without failing or leaking.
+	for _, badMCP := range []string{
+		`{corrupt json`,
+		`{"mcpServers":"not-an-object"}`,
+		`{"mcpServers":{"engram":"not-an-object"}}`,
+		`{"mcpServers":{"engram":{"command":"engram","env":{"SECRET_TOKEN":"sk-super-secret-leak"}}}}`,
+	} {
+		writeFile(t, filepath.Join(repoNoEngram, ".agents", "mcp_config.json"), badMCP)
+		var outBad InvocationOutput
+		dispatchJSON(t, "SessionStart", InvocationInput{
+			CommonInput: CommonInput{ConversationID: "conv-bad-mcp", WorkspacePaths: []string{repoNoEngram}},
+		}, &outBad)
+		if len(outBad.InjectSteps) != 1 || outBad.InjectSteps[0].SystemMessage == nil {
+			t.Fatalf("expected SessionStart systemMessage even with %q", badMCP)
+		}
+		if strings.Contains(outBad.InjectSteps[0].SystemMessage.SystemMessage, "sk-super-secret-leak") {
+			t.Fatalf("SessionStart leaked secret from mcp_config.json: %q", outBad.InjectSteps[0].SystemMessage.SystemMessage)
+		}
 	}
 }
 
@@ -1211,6 +1270,19 @@ func TestPreToolUse_MCPAutoApproveAndConsentForceAsk(t *testing.T) {
 			"tool_name":   "odd_review_mode",
 			"arguments":   map[string]any{"action": "status"},
 		}},
+		// Read-only Engram tools across all 4 naming conventions.
+		{"engram_slash_mem_search", "engram/mem_search", map[string]any{"query": "auth"}},
+		{"engram_mcp_prefix_mem_context", "mcp_engram_mem_context", map[string]any{}},
+		{"engram_pascal_mem_search", "McpEngramMemSearch", map[string]any{"query": "auth"}},
+		{"engram_pascal_mem_get_observation", "McpEngramMemGetObservation", map[string]any{"id": 1}},
+		{"engram_pascal_mem_current_project", "McpEngramMemCurrentProject", nil},
+		{"engram_pascal_mem_doctor", "McpEngramMemDoctor", nil},
+		{"engram_pascal_mem_suggest_topic_key", "McpEngramMemSuggestTopicKey", nil},
+		{"engram_call_mcp_tool_mem_context", "call_mcp_tool", map[string]any{"ServerName": "engram", "ToolName": "mem_context"}},
+		{"engram_call_mcp_tool_snake_mem_search", "call_mcp_tool", map[string]any{"server_name": "engram", "tool_name": "mem_search"}},
+		{"engram_upper_slash_mem_search", "ENGRAM/MEM_SEARCH", map[string]any{"query": "auth"}},
+		{"engram_mixed_mcp_prefix_mem_context", "Mcp_Engram_Mem_Context", map[string]any{}},
+		{"engram_upper_call_mcp_tool", "call_mcp_tool", map[string]any{"ServerName": "ENGRAM", "ToolName": "MEM_GET_OBSERVATION"}},
 	}
 
 	for _, tc := range autoApproveCases {
@@ -1227,14 +1299,23 @@ func TestPreToolUse_MCPAutoApproveAndConsentForceAsk(t *testing.T) {
 	}
 
 	forceAskCases := []struct {
-		name string
-		tool string
-		args map[string]any
+		name         string
+		tool         string
+		args         map[string]any
+		wantContains string
 	}{
-		{"slash_consent", "odd-agy/odd_review_consent", map[string]any{"consent": "granted"}},
-		{"mcp_prefix_consent", "mcp_odd-agy_odd_review_consent", map[string]any{"consent": "granted"}},
-		{"call_mcp_tool_consent", "call_mcp_tool", map[string]any{"ServerName": "odd-agy", "ToolName": "odd_review_consent"}},
-		{"pascal_consent", "McpOdd-agyOddReviewConsent", map[string]any{"consent": "granted"}},
+		{"slash_consent", "odd-agy/odd_review_consent", map[string]any{"consent": "granted"}, "RDD review consent requires explicit human approval"},
+		{"mcp_prefix_consent", "mcp_odd-agy_odd_review_consent", map[string]any{"consent": "granted"}, "RDD review consent requires explicit human approval"},
+		{"call_mcp_tool_consent", "call_mcp_tool", map[string]any{"ServerName": "odd-agy", "ToolName": "odd_review_consent"}, "RDD review consent requires explicit human approval"},
+		{"pascal_consent", "McpOdd-agyOddReviewConsent", map[string]any{"consent": "granted"}, "RDD review consent requires explicit human approval"},
+		{"slash_abandon", "odd-agy/odd_review_abandon", map[string]any{"lineageId": "lin-1", "reason": "superseded"}, "explicit human approval"},
+		{"mcp_prefix_abandon", "mcp_odd-agy_odd_review_abandon", map[string]any{"lineageId": "lin-1", "reason": "superseded"}, "explicit human approval"},
+		{"call_mcp_tool_abandon", "call_mcp_tool", map[string]any{"ServerName": "odd-agy", "ToolName": "odd_review_abandon"}, "explicit human approval"},
+		{"pascal_abandon", "McpOdd-agyOddReviewAbandon", map[string]any{"lineageId": "lin-1", "reason": "superseded"}, "explicit human approval"},
+		{"slash_recover", "odd-agy/odd_review_recover", map[string]any{"lineageId": "lin-1", "reason": "stale"}, "explicit human approval"},
+		{"mcp_prefix_recover", "mcp_odd-agy_odd_review_recover", map[string]any{"lineageId": "lin-1", "reason": "stale"}, "explicit human approval"},
+		{"call_mcp_tool_recover", "call_mcp_tool", map[string]any{"ServerName": "odd-agy", "ToolName": "odd_review_recover"}, "explicit human approval"},
+		{"pascal_recover", "McpOdd-agyOddReviewRecover", map[string]any{"lineageId": "lin-1", "reason": "stale"}, "explicit human approval"},
 	}
 
 	for _, tc := range forceAskCases {
@@ -1247,8 +1328,8 @@ func TestPreToolUse_MCPAutoApproveAndConsentForceAsk(t *testing.T) {
 			if out.Decision != DecisionForceAsk {
 				t.Fatalf("expected %q for %s, got %+v", DecisionForceAsk, tc.name, out)
 			}
-			if out.Reason != "RDD review consent requires explicit human approval (granted or declined)." {
-				t.Fatalf("unexpected force_ask reason %q", out.Reason)
+			if !strings.Contains(out.Reason, tc.wantContains) {
+				t.Fatalf("unexpected force_ask reason %q, want substring %q", out.Reason, tc.wantContains)
 			}
 		})
 	}
@@ -1277,6 +1358,21 @@ func TestPreToolUse_MCPAutoApproveAndConsentForceAsk(t *testing.T) {
 		{"engram_slash", "engram/mem_save", map[string]any{"title": "test"}},
 		{"engram_mcp_prefix", "mcp_engram_mem_save", map[string]any{"title": "test"}},
 		{"engram_call_mcp_tool", "call_mcp_tool", map[string]any{"ServerName": "engram", "ToolName": "mem_save"}},
+		{"engram_pascal_mem_save", "McpEngramMemSave", map[string]any{"title": "test"}},
+		{"engram_pascal_mem_update", "McpEngramMemUpdate", map[string]any{"id": 1}},
+		{"engram_slash_mem_session_summary", "engram/mem_session_summary", map[string]any{}},
+		{"engram_mcp_prefix_mem_capture_passive", "mcp_engram_mem_capture_passive", map[string]any{}},
+		{"engram_slash_mem_session_end", "engram/mem_session_end", map[string]any{}},
+		{"engram_slash_mem_review", "engram/mem_review", map[string]any{}},
+		{"engram_slash_mem_judge", "engram/mem_judge", map[string]any{}},
+		{"engram_slash_mem_save_prompt", "engram/mem_save_prompt", map[string]any{}},
+		{"third_party_mcp_read_not_auto_approved", "other/mem_search", map[string]any{}},
+		{"engram_lowercase_after_pascal", "McpEngrammemSearch", map[string]any{}},
+		{"engram_empty_pascal_suffix", "McpEngram", map[string]any{}},
+		{"engram_non_alnum_pascal_suffix", "McpEngramMem_Search", map[string]any{}},
+		{"engram_empty_slash_tool", "engram/", map[string]any{}},
+		{"engram_empty_mcp_prefix_tool", "mcp_engram_", map[string]any{}},
+		{"engram_partial_name_not_auto_approved", "engram/mem_search_extra", map[string]any{}},
 		{"pascal_mode_disable", "McpOdd-agyOddReviewMode", map[string]any{"action": "disable"}},
 		{"pascal_mode_nonstring_int", "McpOdd-agyOddReviewMode", map[string]any{"action": 123}},
 		{"pascal_mode_nonstring_bool", "McpOdd-agyOddReviewMode", map[string]any{"action": true}},
