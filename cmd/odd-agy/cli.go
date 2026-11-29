@@ -1030,13 +1030,13 @@ func runStatusline(args []string, stdin io.Reader, stdout, stderr io.Writer, cwd
 			}
 			st, err := installer.EnableStatusline("", opts)
 			if err != nil {
-				fmt.Fprintf(stderr, "odd-agy statusline enable: %v\n", err)
+				fmt.Fprintf(stderr, "odd-agy statusline enable: %s\n", installer.SanitizeDisplay(err.Error()))
 				return exitError
 			}
 			fmt.Fprintf(stdout, "statusline enabled (settings=%s stack_with_default=%t withTitle=%t",
-				st.SettingsPath, st.StackWithDefault, st.TitleManagedByOddAgy && st.TitleEnabled)
+				installer.SanitizeDisplay(st.SettingsPath), st.StackWithDefault, st.TitleManagedByOddAgy && st.TitleEnabled)
 			if st.BackupPath != "" {
-				fmt.Fprintf(stdout, " backup=%s", st.BackupPath)
+				fmt.Fprintf(stdout, " backup=%s", installer.SanitizeDisplay(st.BackupPath))
 			}
 			fmt.Fprintln(stdout, ")")
 			return exitOK
@@ -1056,12 +1056,12 @@ func runStatusline(args []string, stdin io.Reader, stdout, stderr io.Writer, cwd
 			}
 			st, err := installer.DisableStatusline("", opts)
 			if err != nil {
-				fmt.Fprintf(stderr, "odd-agy statusline disable: %v\n", err)
+				fmt.Fprintf(stderr, "odd-agy statusline disable: %s\n", installer.SanitizeDisplay(err.Error()))
 				return exitError
 			}
-			fmt.Fprintf(stdout, "statusline disabled (settings=%s", st.SettingsPath)
+			fmt.Fprintf(stdout, "statusline disabled (settings=%s", installer.SanitizeDisplay(st.SettingsPath))
 			if st.BackupPath != "" {
-				fmt.Fprintf(stdout, " backup=%s", st.BackupPath)
+				fmt.Fprintf(stdout, " backup=%s", installer.SanitizeDisplay(st.BackupPath))
 			}
 			fmt.Fprintln(stdout, ")")
 			return exitOK
@@ -1073,7 +1073,7 @@ func runStatusline(args []string, stdin io.Reader, stdout, stderr io.Writer, cwd
 			}
 			st, err := installer.CheckStatusline("")
 			if err != nil {
-				fmt.Fprintf(stderr, "odd-agy statusline status: %v\n", err)
+				fmt.Fprintf(stderr, "odd-agy statusline status: %s\n", installer.SanitizeDisplay(err.Error()))
 				return exitError
 			}
 			settingsPath := installer.SanitizeDisplay(st.SettingsPath)
@@ -1103,6 +1103,76 @@ func runStatusline(args []string, stdin io.Reader, stdout, stderr io.Writer, cwd
 			default:
 				fmt.Fprintf(stdout, "title: disabled (%s)\n", settingsPath)
 			}
+			return exitOK
+
+		case "init-prices":
+			if len(rest) > 0 {
+				fmt.Fprintf(stderr, "odd-agy statusline init-prices: unexpected arguments %v\n", rest)
+				return exitUsage
+			}
+			res, err := installer.InitStatuslinePrices("")
+			if err != nil {
+				fmt.Fprintf(stderr, "odd-agy statusline init-prices: %s\n", installer.SanitizeDisplay(err.Error()))
+				return exitError
+			}
+			fmt.Fprintf(stdout, "statusline prices initialized (path=%s catalog=%d aliases=%d overrides=%d",
+				installer.SanitizeDisplay(res.Path),
+				res.TotalCatalogModels,
+				res.Aliases,
+				res.UserOverrides)
+			if res.BackupPath != "" {
+				fmt.Fprintf(stdout, " backup=%s", installer.SanitizeDisplay(res.BackupPath))
+			}
+			fmt.Fprintln(stdout, ")")
+			return exitOK
+
+		case "update-prices":
+			var opts installer.PricesUpdateOptions
+			for i := 0; i < len(rest); i++ {
+				if val, nextIdx, matched, err := parseValueFlag(rest, i, "--url"); matched {
+					if err != nil {
+						fmt.Fprintf(stderr, "odd-agy statusline update-prices: %s\n", installer.SanitizeDisplay(err.Error()))
+						return exitUsage
+					}
+					if strings.TrimSpace(val) == "" {
+						fmt.Fprintf(stderr, "odd-agy statusline update-prices: --url requires a non-empty value\n")
+						return exitUsage
+					}
+					opts.URL = val
+					i = nextIdx
+					continue
+				}
+				if val, nextIdx, matched, err := parseValueFlag(rest, i, "--file"); matched {
+					if err != nil {
+						fmt.Fprintf(stderr, "odd-agy statusline update-prices: %s\n", installer.SanitizeDisplay(err.Error()))
+						return exitUsage
+					}
+					if strings.TrimSpace(val) == "" {
+						fmt.Fprintf(stderr, "odd-agy statusline update-prices: --file requires a non-empty value\n")
+						return exitUsage
+					}
+					opts.File = val
+					i = nextIdx
+					continue
+				}
+				fmt.Fprintf(stderr, "odd-agy statusline update-prices: unknown or unexpected argument %q\n", rest[i])
+				return exitUsage
+			}
+			res, err := installer.UpdateStatuslinePrices("", opts)
+			if err != nil {
+				fmt.Fprintf(stderr, "odd-agy statusline update-prices: %s\n", installer.SanitizeDisplay(err.Error()))
+				return exitError
+			}
+			fmt.Fprintf(stdout, "statusline prices updated (path=%s source=%s updated=%d catalog=%d overrides=%d",
+				installer.SanitizeDisplay(res.Path),
+				installer.SanitizeDisplay(res.Source),
+				res.UpdatedModels,
+				res.TotalCatalogModels,
+				res.UserOverrides)
+			if res.BackupPath != "" {
+				fmt.Fprintf(stdout, " backup=%s", installer.SanitizeDisplay(res.BackupPath))
+			}
+			fmt.Fprintln(stdout, ")")
 			return exitOK
 
 		default:
@@ -1193,6 +1263,9 @@ Commands:
   mcp                                       Run the unified stdio MCP server (todo, RDD, external runner)
   statusline [enable|disable|status]        Manage opt-in live statusline in ~/.gemini/antigravity-cli/settings.json
                                             (enable: [--force] [--with-title] [--replace-default]; disable: [--force] [--with-title])
+  statusline init-prices                    Initialize editable ~/.gemini/antigravity-cli/odd-agy-prices.json
+  statusline update-prices [--url <url> | --file <path>]
+                                            Sync model pricing catalog into odd-agy-prices.json (preserves user overrides)
   statusline [--title] [--no-color]         Render compact statusline (or plain-text window title) from agy stdin JSON
   upstream check [--lock=...] [--source-dir=...] [--ref=...]
                                             Check tracked Gentle Shell/AI upstream drift

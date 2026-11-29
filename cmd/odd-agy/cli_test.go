@@ -2101,3 +2101,156 @@ func TestStatuslineStatusSanitizesEscapes(t *testing.T) {
 	}
 }
 
+func TestStatuslinePricesCommands(t *testing.T) {
+	dir := t.TempDir()
+	fakeHome := t.TempDir()
+	t.Setenv("HOME", fakeHome)
+
+	// 1. --help documents init-prices and update-prices
+	code, helpOut, _ := runCLI(t, dir, "--help")
+	if code != 0 || !strings.Contains(helpOut, "statusline init-prices") || !strings.Contains(helpOut, "statusline update-prices [--url <url> | --file <path>]") {
+		t.Fatalf("help output missing statusline prices commands:\n%s", helpOut)
+	}
+
+	// 2. statusline init-prices creates odd-agy-prices.json
+	code, out, errOut := runCLI(t, dir, "statusline", "init-prices")
+	if code != 0 || errOut != "" {
+		t.Fatalf("statusline init-prices => code=%d out=%q err=%q", code, out, errOut)
+	}
+	if !strings.Contains(out, "statusline prices initialized (path=") || !strings.Contains(out, "catalog=") || !strings.Contains(out, "aliases=") || !strings.Contains(out, "overrides=0)") {
+		t.Fatalf("unexpected init-prices output: %q", out)
+	}
+
+	// Re-running init-prices writes backup=...
+	code, out, errOut = runCLI(t, dir, "statusline", "init-prices")
+	if code != 0 || errOut != "" {
+		t.Fatalf("statusline init-prices rerun => code=%d out=%q err=%q", code, out, errOut)
+	}
+	if !strings.Contains(out, "backup=") {
+		t.Fatalf("expected backup= on init-prices rerun, got: %q", out)
+	}
+
+	// 3. statusline update-prices --file <path>
+	ltFile := filepath.Join(t.TempDir(), "litellm.json")
+	if err := os.WriteFile(ltFile, []byte(`{
+  "cli-file-model": {
+    "input_cost_per_token": 2e-6,
+    "output_cost_per_token": 8e-6
+  }
+}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	code, out, errOut = runCLI(t, dir, "statusline", "update-prices", "--file", ltFile)
+	if code != 0 || errOut != "" {
+		t.Fatalf("statusline update-prices --file => code=%d out=%q err=%q", code, out, errOut)
+	}
+	if !strings.Contains(out, "statusline prices updated (path=") || !strings.Contains(out, "updated=1") || !strings.Contains(out, "backup=") {
+		t.Fatalf("unexpected update-prices --file output: %q", out)
+	}
+
+	// --file=<path> form
+	code, out, errOut = runCLI(t, dir, "statusline", "update-prices", "--file="+ltFile)
+	if code != 0 || errOut != "" || !strings.Contains(out, "updated=1") {
+		t.Fatalf("statusline update-prices --file= => code=%d out=%q err=%q", code, out, errOut)
+	}
+
+	// 4. statusline update-prices --url <url> and --url=<url>
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_, _ = w.Write([]byte(`{
+  "anthropic": {
+    "models": {
+      "cli-url-model": { "cost": { "input": 3.0, "output": 15.0 } }
+    }
+  }
+}`))
+	}))
+	defer srv.Close()
+
+	code, out, errOut = runCLI(t, dir, "statusline", "update-prices", "--url", srv.URL+"/api.json")
+	if code != 0 || errOut != "" {
+		t.Fatalf("statusline update-prices --url => code=%d out=%q err=%q", code, out, errOut)
+	}
+	if !strings.Contains(out, "statusline prices updated (path=") || !strings.Contains(out, "source="+srv.URL+"/api.json") || !strings.Contains(out, "updated=1") {
+		t.Fatalf("unexpected update-prices --url output: %q", out)
+	}
+
+	code, out, errOut = runCLI(t, dir, "statusline", "update-prices", "--url="+srv.URL+"/api.json")
+	if code != 0 || errOut != "" || !strings.Contains(out, "updated=1") {
+		t.Fatalf("statusline update-prices --url= => code=%d out=%q err=%q", code, out, errOut)
+	}
+
+	// 5. Invalid flags & conflicting flags rejected
+	for _, args := range [][]string{
+		{"statusline", "init-prices", "--extra"},
+		{"statusline", "init-prices", "extra"},
+		{"statusline", "update-prices", "--bogus"},
+		{"statusline", "update-prices", "positional"},
+		{"statusline", "update-prices", "--url"},
+		{"statusline", "update-prices", "--file"},
+		{"statusline", "update-prices", "--url="},
+		{"statusline", "update-prices", "--file="},
+	} {
+		code, _, errOut = runCLI(t, dir, args...)
+		if code != exitUsage || errOut == "" {
+			t.Fatalf("args %v => code=%d err=%q, want exitUsage", args, code, errOut)
+		}
+	}
+
+	// Conflicting --url and --file returns non-zero error
+	code, _, errOut = runCLI(t, dir, "statusline", "update-prices", "--url", srv.URL, "--file", ltFile)
+	if code == 0 || errOut == "" {
+		t.Fatalf("conflicting --url and --file should fail, got code=%d err=%q", code, errOut)
+	}
+
+	// 6. Regression: error stderr sanitizes escape/control sequences and redacts URL credentials/queries.
+	code, _, errOut = runCLI(t, dir, "statusline", "update-prices", "--file", "/tmp/missing\x1b[31m\x07.json")
+	if code == 0 || errOut == "" {
+		t.Fatalf("missing --file should fail, got code=%d err=%q", code, errOut)
+	}
+	for _, forbidden := range []string{"\x1b", "\x07"} {
+		if strings.Contains(errOut, forbidden) {
+			t.Fatalf("update-prices --file stderr leaked %q: %q", forbidden, errOut)
+		}
+	}
+
+	code, _, errOut = runCLI(t, dir, "statusline", "update-prices", "--url", "http://user:secretpass@127.0.0.1:1/api.json?token=leak")
+	if code == 0 || errOut == "" {
+		t.Fatalf("unreachable --url should fail, got code=%d err=%q", code, errOut)
+	}
+	for _, forbidden := range []string{"secretpass", "user", "token=leak", "\x1b", "\x07"} {
+		if strings.Contains(errOut, forbidden) {
+			t.Fatalf("update-prices --url stderr leaked %q: %q", forbidden, errOut)
+		}
+	}
+
+	// Also verify enable/disable/status/init-prices sanitize error output on stderr.
+	evilHome := filepath.Join(t.TempDir(), "home\x1b[31m\x07")
+	evilCfgDir := filepath.Join(evilHome, ".gemini", "antigravity-cli")
+	if err := os.MkdirAll(evilCfgDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(evilCfgDir, "settings.json"), []byte("{corrupt"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(evilCfgDir, "odd-agy-prices.json"), []byte("{corrupt"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("HOME", evilHome)
+	for _, sub := range [][]string{
+		{"statusline", "status"},
+		{"statusline", "enable"},
+		{"statusline", "disable"},
+		{"statusline", "init-prices"},
+	} {
+		code, _, errOut = runCLI(t, dir, sub...)
+		if code == 0 || errOut == "" {
+			t.Fatalf("%v should fail on corrupt files, got code=%d err=%q", sub, code, errOut)
+		}
+		for _, forbidden := range []string{"\x1b", "\x07"} {
+			if strings.Contains(errOut, forbidden) {
+				t.Fatalf("%v stderr leaked %q: %q", sub, forbidden, errOut)
+			}
+		}
+	}
+}
+
