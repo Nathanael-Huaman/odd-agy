@@ -101,6 +101,9 @@ func Doctor(workspaceRoot string, opts DoctorOptions) (DoctorReport, error) {
 	// 12. Global ~/.gemini/ gentle-ai collision check
 	checks = append(checks, checkGlobalCollision(homeDir))
 
+	// 13. Global ~/.gemini/antigravity-cli/settings.json opt-in statusline check
+	checks = append(checks, checkStatusline(homeDir))
+
 	return DoctorReport{Checks: checks}, nil
 }
 
@@ -508,3 +511,45 @@ func checkGlobalCollision(homeDir string) Check {
 		Detail: "no global ~/.gemini gentle-ai collisions detected",
 	}
 }
+
+func checkStatusline(homeDir string) Check {
+	if strings.TrimSpace(homeDir) == "" {
+		return Check{
+			Name:   "statusline",
+			Status: CheckOK,
+			Detail: "home directory unavailable; skipped global statusline check",
+		}
+	}
+	st, err := CheckStatusline(homeDir)
+	if err != nil {
+		return Check{
+			Name:   "statusline",
+			Status: CheckWarn,
+			Detail: sanitizePluginDisplay(err.Error()),
+		}
+	}
+	if st.ManagedByOddAgy && st.Enabled {
+		mode := "stacked"
+		if !st.StackWithDefault {
+			mode = "replaces default"
+		}
+		return Check{
+			Name:   "statusline",
+			Status: CheckOK,
+			Detail: fmt.Sprintf("enabled in ~/.gemini/antigravity-cli/settings.json (%s, stack_with_default=%t)", mode, st.StackWithDefault),
+		}
+	}
+	if st.CustomConflict {
+		return Check{
+			Name:   "statusline",
+			Status: CheckOK,
+			Detail: fmt.Sprintf("custom statusLine configured in ~/.gemini/antigravity-cli/settings.json (not managed by odd-agy: %s)", sanitizePluginDisplay(st.Command)),
+		}
+	}
+	return Check{
+		Name:   "statusline",
+		Status: CheckOK,
+		Detail: "not enabled (opt-in: run 'odd-agy statusline enable')",
+	}
+}
+
