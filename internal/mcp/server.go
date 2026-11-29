@@ -756,6 +756,8 @@ func isKnownTool(name string) bool {
 		"odd_review_apply_correction",
 		"odd_review_status",
 		"odd_review_ack",
+		"odd_review_abandon",
+		"odd_review_recover",
 		"odd_external_profiles",
 		"odd_external_run",
 		"odd_external_continue",
@@ -809,6 +811,10 @@ func (s *Server) dispatchTool(ctx context.Context, name string, rawArgs json.Raw
 		return s.handleReviewStatus(ws, rawArgs)
 	case "odd_review_ack":
 		return s.handleReviewAck(ws, rawArgs)
+	case "odd_review_abandon":
+		return s.handleReviewAbandon(ws, rawArgs)
+	case "odd_review_recover":
+		return s.handleReviewRecover(ws, rawArgs)
 	case "odd_external_profiles":
 		return s.handleExternalProfiles(ws)
 	case "odd_external_run":
@@ -905,13 +911,14 @@ func (s *Server) handleReviewStart(ws *workspaceServices, rawArgs json.RawMessag
 
 func (s *Server) handleReviewConsent(ws *workspaceServices, rawArgs json.RawMessage) (callToolResult, *rpcError) {
 	var args struct {
-		LineageID string `json:"lineageId"`
-		Answer    string `json:"answer"`
+		LineageID      string `json:"lineageId"`
+		Answer         string `json:"answer"`
+		ConsentBinding string `json:"consentBinding"`
 	}
 	if err := json.Unmarshal(rawArgs, &args); err != nil {
 		return toolErr(fmt.Errorf("invalid arguments: %w", err)), nil
 	}
-	res, err := ws.rdd.AnswerConsent(args.LineageID, args.Answer)
+	res, err := ws.rdd.AnswerConsentWithBinding(args.LineageID, args.Answer, args.ConsentBinding)
 	return toolJSONOrErr(res, err), nil
 }
 
@@ -1046,6 +1053,30 @@ func (s *Server) handleReviewAck(ws *workspaceServices, rawArgs json.RawMessage)
 		return toolErr(fmt.Errorf("invalid arguments: %w", err)), nil
 	}
 	res, err := ws.rdd.Ack(args.LineageID)
+	return toolJSONOrErr(res, err), nil
+}
+
+func (s *Server) handleReviewAbandon(ws *workspaceServices, rawArgs json.RawMessage) (callToolResult, *rpcError) {
+	var args struct {
+		LineageID string `json:"lineageId"`
+		Reason    string `json:"reason"`
+	}
+	if err := json.Unmarshal(rawArgs, &args); err != nil {
+		return toolErr(fmt.Errorf("invalid arguments: %w", err)), nil
+	}
+	res, err := ws.rdd.Abandon(args.LineageID, args.Reason)
+	return toolJSONOrErr(res, err), nil
+}
+
+func (s *Server) handleReviewRecover(ws *workspaceServices, rawArgs json.RawMessage) (callToolResult, *rpcError) {
+	var args struct {
+		LineageID string `json:"lineageId"`
+		Reason    string `json:"reason"`
+	}
+	if err := json.Unmarshal(rawArgs, &args); err != nil {
+		return toolErr(fmt.Errorf("invalid arguments: %w", err)), nil
+	}
+	res, err := ws.rdd.Recover(args.LineageID, args.Reason)
 	return toolJSONOrErr(res, err), nil
 }
 
@@ -1734,8 +1765,10 @@ func (s *Server) toolDefinitions() []toolSpec {
 			InputSchema: map[string]any{
 				"type": "object",
 				"properties": map[string]any{
-					"baseRef":       map[string]any{"type": "string"},
-					"committedOnly": map[string]any{"type": "boolean"},
+					"baseRef":           map[string]any{"type": "string"},
+					"committedOnly":     map[string]any{"type": "boolean"},
+					"untrackedScope":    map[string]any{"type": "string", "enum": []string{"", rdd.UntrackedScopeExclude, rdd.UntrackedScopeSelect}},
+					"intendedUntracked": map[string]any{"type": "array", "items": map[string]any{"type": "string"}},
 					"escalate": map[string]any{
 						"type": "object",
 						"properties": map[string]any{
@@ -1755,6 +1788,8 @@ func (s *Server) toolDefinitions() []toolSpec {
 				"properties": map[string]any{
 					"baseRef":            map[string]any{"type": "string"},
 					"committedOnly":      map[string]any{"type": "boolean"},
+					"untrackedScope":     map[string]any{"type": "string", "enum": []string{"", rdd.UntrackedScopeExclude, rdd.UntrackedScopeSelect}},
+					"intendedUntracked":  map[string]any{"type": "array", "items": map[string]any{"type": "string"}},
 					"lenses":             map[string]any{"type": "array", "items": map[string]any{"type": "string"}},
 					"lensesReason":       map[string]any{"type": "string"},
 					"requestContextPath": map[string]any{"type": "string"},
@@ -1768,8 +1803,9 @@ func (s *Server) toolDefinitions() []toolSpec {
 			InputSchema: map[string]any{
 				"type": "object",
 				"properties": map[string]any{
-					"lineageId": map[string]any{"type": "string"},
-					"answer":    map[string]any{"type": "string", "enum": []string{"granted", "declined"}},
+					"lineageId":      map[string]any{"type": "string"},
+					"answer":         map[string]any{"type": "string", "enum": []string{"granted", "declined"}},
+					"consentBinding": map[string]any{"type": "string"},
 				},
 				"required": []string{"lineageId", "answer"},
 			},
@@ -1883,6 +1919,30 @@ func (s *Server) toolDefinitions() []toolSpec {
 					"lineageId": map[string]any{"type": "string"},
 				},
 				"required": []string{"lineageId"},
+			},
+		},
+		{
+			Name:        "odd_review_abandon",
+			Description: "Abandon a non-closed, non-burned RDD review lineage with an audited reason.",
+			InputSchema: map[string]any{
+				"type": "object",
+				"properties": map[string]any{
+					"lineageId": map[string]any{"type": "string"},
+					"reason":    map[string]any{"type": "string"},
+				},
+				"required": []string{"lineageId", "reason"},
+			},
+		},
+		{
+			Name:        "odd_review_recover",
+			Description: "Audit and recover a stale, corrupted, or missing-snapshot RDD review lineage so a fresh review can proceed.",
+			InputSchema: map[string]any{
+				"type": "object",
+				"properties": map[string]any{
+					"lineageId": map[string]any{"type": "string"},
+					"reason":    map[string]any{"type": "string"},
+				},
+				"required": []string{"lineageId", "reason"},
 			},
 		},
 		{

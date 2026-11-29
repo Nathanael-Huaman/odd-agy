@@ -1,9 +1,11 @@
 package rdd
 
 import (
+	"encoding/json"
 	"os"
 	"os/exec"
 	"path/filepath"
+	"slices"
 	"strings"
 	"sync"
 	"testing"
@@ -977,5 +979,568 @@ func TestScopeRedactsSensitiveFilesAndIsConcurrencySafe(t *testing.T) {
 		t.Fatalf("expected deleted .env diff redacted while preserving Status=D, got %+v", delPage.Files)
 	}
 }
+
+func TestUntrackedScopeSelectionAndAssessUntrackedFiles(t *testing.T) {
+	dir := initTempRepo(t)
+	eng := NewEngine(dir)
+
+	writeFile(t, dir, "base.go", "package main\nfunc base() int { return 1 }\n", 0o644)
+	runGit(t, dir, "add", "base.go")
+	runGit(t, dir, "commit", "-m", "base")
+
+	outsideDir := t.TempDir()
+	outsideFile := filepath.Join(outsideDir, "outside.txt")
+	if err := os.WriteFile(outsideFile, []byte("secret"), 0o600); err != nil {
+		t.Fatalf("write outside file: %v", err)
+	}
+
+	writeFile(t, dir, "base.go", "package main\nfunc base() int { return 2 }\n", 0o644)
+	writeFile(t, dir, "a.go", "package main\nfunc a() int { return 1 }\n", 0o644)
+	writeFile(t, dir, "b.go", "package main\nfunc b() int { return 2 }\n", 0o644)
+	writeFile(t, dir, "docs/note.md", "# Note\n", 0o644)
+	writeFile(t, dir, ".agents/odd/config.json", "{\"rddEnabled\":true}\n", 0o644)
+
+	// Default "" preserves backward-compatible inclusion of all non-excluded untracked files and populates UntrackedFiles.
+	defRes, err := eng.Assess(AssessRequest{})
+	if err != nil {
+		t.Fatalf("Assess default failed: %v", err)
+	}
+	wantUntracked := []string{"a.go", "b.go", "docs/note.md"}
+	if !slices.Equal(defRes.UntrackedFiles, wantUntracked) {
+		t.Fatalf("UntrackedFiles = %v, want %v", defRes.UntrackedFiles, wantUntracked)
+	}
+	wantDefaultChanged := []string{"a.go", "b.go", "base.go", "docs/note.md"}
+	if !slices.Equal(defRes.ChangedPaths, wantDefaultChanged) {
+		t.Fatalf("default ChangedPaths = %v, want %v", defRes.ChangedPaths, wantDefaultChanged)
+	}
+
+	// "exclude" omits all untracked files from candidate while still reporting UntrackedFiles.
+	exclRes, err := eng.Assess(AssessRequest{UntrackedScope: UntrackedScopeExclude})
+	if err != nil {
+		t.Fatalf("Assess exclude failed: %v", err)
+	}
+	if !slices.Equal(exclRes.UntrackedFiles, wantUntracked) {
+		t.Fatalf("exclude UntrackedFiles = %v, want %v", exclRes.UntrackedFiles, wantUntracked)
+	}
+	if !slices.Equal(exclRes.ChangedPaths, []string{"base.go"}) {
+		t.Fatalf("exclude ChangedPaths = %v, want [base.go]", exclRes.ChangedPaths)
+	}
+
+	// "select" deduplicates, sorts, and includes only selected untracked files when present.
+	selRes, err := eng.Assess(AssessRequest{
+		UntrackedScope:    UntrackedScopeSelect,
+		IntendedUntracked: []string{"docs/note.md", "a.go", "./docs/note.md", "missing.go"},
+	})
+	if err != nil {
+		t.Fatalf("Assess select failed: %v", err)
+	}
+	if !slices.Equal(selRes.ChangedPaths, []string{"a.go", "base.go", "docs/note.md"}) {
+		t.Fatalf("select ChangedPaths = %v, want [a.go base.go docs/note.md]", selRes.ChangedPaths)
+	}
+
+	// CommittedOnly ignores untracked files, but still validates untrackedScope / intendedUntracked.
+	commRes, err := eng.Assess(AssessRequest{CommittedOnly: true, UntrackedScope: UntrackedScopeExclude})
+	if err != nil {
+		t.Fatalf("Assess committedOnly+exclude failed: %v", err)
+	}
+	if len(commRes.UntrackedFiles) != 0 {
+		t.Fatalf("expected empty UntrackedFiles when CommittedOnly=true, got %v", commRes.UntrackedFiles)
+	}
+	if _, err := eng.Assess(AssessRequest{CommittedOnly: true, UntrackedScope: "bogus"}); err == nil {
+		t.Fatal("expected error for invalid untrackedScope with CommittedOnly=true")
+	}
+	if _, err := eng.Assess(AssessRequest{CommittedOnly: true, UntrackedScope: UntrackedScopeExclude, IntendedUntracked: []string{"a.go"}}); err == nil {
+		t.Fatal("expected error for non-empty intendedUntracked with exclude and CommittedOnly=true")
+	}
+	if _, err := eng.Assess(AssessRequest{CommittedOnly: true, UntrackedScope: UntrackedScopeSelect, IntendedUntracked: []string{"a.go"}}); err == nil {
+		t.Fatal("expected error for CommittedOnly=true with untrackedScope=select")
+	}
+	if _, err := eng.Start(StartRequest{CommittedOnly: true, UntrackedScope: UntrackedScopeSelect, IntendedUntracked: []string{"a.go"}, Lenses: []string{"risk"}, LensesReason: "contradictory"}); err == nil {
+		t.Fatal("expected Start to reject CommittedOnly=true with untrackedScope=select")
+	}
+
+	// Invalid scope / mismatched intendedUntracked rejected.
+	for _, tc := range []AssessRequest{
+		{UntrackedScope: "", IntendedUntracked: []string{"a.go"}},
+		{UntrackedScope: UntrackedScopeExclude, IntendedUntracked: []string{"a.go"}},
+		{UntrackedScope: UntrackedScopeSelect, IntendedUntracked: nil},
+		{UntrackedScope: "all"},
+	} {
+		if _, err := eng.Assess(tc); err == nil {
+			t.Fatalf("expected validation error for %+v", tc)
+		}
+	}
+
+	// Traversal, backslashes, NUL bytes, absolute, .git, directory, non-dir parent, and symlink-escape paths rejected.
+	if err := os.Symlink(outsideFile, filepath.Join(dir, "escape.txt")); err != nil {
+		t.Fatalf("symlink escape.txt: %v", err)
+	}
+	if err := os.Symlink(outsideDir, filepath.Join(dir, "escape-dir")); err != nil {
+		t.Fatalf("symlink escape-dir: %v", err)
+	}
+	if err := os.Symlink("escape-dir/missing.txt", filepath.Join(dir, "nested-dangling.txt")); err != nil {
+		t.Fatalf("symlink nested-dangling.txt: %v", err)
+	}
+	if err := os.Symlink("chain2", filepath.Join(dir, "chain1")); err != nil {
+		t.Fatalf("symlink chain1: %v", err)
+	}
+	if err := os.Symlink(filepath.Join(outsideDir, "missing.txt"), filepath.Join(dir, "chain2")); err != nil {
+		t.Fatalf("symlink chain2: %v", err)
+	}
+	if err := os.Symlink("loop", filepath.Join(dir, "loop")); err != nil {
+		t.Fatalf("symlink loop: %v", err)
+	}
+	if err := os.Symlink(".git/config", filepath.Join(dir, "git-config-link")); err != nil {
+		t.Fatalf("symlink git-config-link: %v", err)
+	}
+	if err := os.Symlink(".git", filepath.Join(dir, "git-dir-link")); err != nil {
+		t.Fatalf("symlink git-dir-link: %v", err)
+	}
+	_ = os.MkdirAll(filepath.Join(outsideDir, "nested"), 0o755)
+	_ = os.WriteFile(filepath.Join(outsideDir, "outside_secret.txt"), []byte("secret"), 0o600)
+	for _, l := range [][2]string{{"sub", filepath.Join(outsideDir, "nested")}, {"escape_dotdot", "sub/../outside_secret.txt"}, {"git_sub", ".git/hooks"}, {"git_dotdot", "git_sub/../config"}} {
+		if err := os.Symlink(l[1], filepath.Join(dir, l[0])); err != nil {
+			t.Fatalf("symlink %s: %v", l[0], err)
+		}
+	}
+	for _, badPath := range []string{
+		"",
+		"   ",
+		"a\x00b.go",
+		"docs\\note.md",
+		"../outside.txt",
+		"docs/../../outside.txt",
+		outsideFile,
+		".git",
+		".git/config",
+		".GIT/config",
+		"docs",
+		".",
+		"escape.txt",
+		"escape-dir/outside.txt",
+		"nested-dangling.txt",
+		"chain1",
+		"loop",
+		"git-config-link",
+		"git-dir-link",
+		"git-dir-link/config",
+		"a.go/child.txt",
+		"escape_dotdot",
+		"git_dotdot",
+	} {
+		if _, err := eng.Assess(AssessRequest{
+			UntrackedScope:    UntrackedScopeSelect,
+			IntendedUntracked: []string{badPath},
+		}); err == nil {
+			t.Fatalf("expected path validation error for intendedUntracked=%q", badPath)
+		}
+	}
+
+	// Internal symlink staying within repoRoot is permitted.
+	if err := os.Symlink("../docs/note.md", filepath.Join(dir, "docs/note-link.md")); err == nil {
+		if _, err := eng.Assess(AssessRequest{
+			UntrackedScope:    UntrackedScopeSelect,
+			IntendedUntracked: []string{"docs/note-link.md"},
+		}); err != nil {
+			t.Fatalf("internal symlink should be allowed, got: %v", err)
+		}
+	}
+
+	// Start with select preserves exact untracked selection across ApplyCorrection (rev 2).
+	startRes, err := eng.Start(StartRequest{
+		Lenses:            []string{"risk"},
+		LensesReason:      "verify untrackedScope preserved across ApplyCorrection",
+		UntrackedScope:    UntrackedScopeSelect,
+		IntendedUntracked: []string{"a.go"},
+	})
+	if err != nil {
+		t.Fatalf("Start with select failed: %v", err)
+	}
+	if _, err := eng.AnswerConsentWithBinding(startRes.LineageID, "granted", startRes.ConsentBinding); err != nil {
+		t.Fatalf("AnswerConsentWithBinding failed: %v", err)
+	}
+	rev1Page, err := eng.Scope(startRes.LineageID, 0, 20)
+	if err != nil {
+		t.Fatalf("Scope rev 1 failed: %v", err)
+	}
+	if rev1Page.TotalFiles != 2 {
+		t.Fatalf("rev1 TotalFiles = %d, want 2 (a.go and base.go)", rev1Page.TotalFiles)
+	}
+	for _, f := range rev1Page.Files {
+		if f.Path == "b.go" || f.Path == "docs/note.md" {
+			t.Fatalf("rev1 unexpectedly included excluded untracked file %s", f.Path)
+		}
+	}
+
+	if _, err := eng.Submit(SubmitRequest{
+		LineageID: startRes.LineageID,
+		Lens:      "risk",
+		Findings:  []Finding{{ID: "F-U1", Severity: SeveritySEVERE, Causality: CausalityCandidate, Location: "a.go:1", Claim: "fix a.go"}},
+	}); err != nil {
+		t.Fatalf("Submit risk failed: %v", err)
+	}
+	if _, err := eng.Submit(SubmitRequest{
+		LineageID: startRes.LineageID,
+		Lens:      "refuter",
+		Verdicts:  []RefuterVerdict{{FindingID: "F-U1", Verdict: VerdictConfirmed}},
+	}); err != nil {
+		t.Fatalf("Submit refuter failed: %v", err)
+	}
+
+	// Modify a.go and add brand-new untracked c.go before ApplyCorrection.
+	writeFile(t, dir, "a.go", "package main\nfunc a() int { return 42 }\n", 0o644)
+	writeFile(t, dir, "c.go", "package main\nfunc c() int { return 3 }\n", 0o644)
+
+	rev2Status, err := eng.ApplyCorrection(startRes.LineageID)
+	if err != nil {
+		t.Fatalf("ApplyCorrection failed: %v", err)
+	}
+	if rev2Status.Revision != 2 {
+		t.Fatalf("Revision = %d, want 2", rev2Status.Revision)
+	}
+	rev2Page, err := eng.Scope(startRes.LineageID, 0, 20)
+	if err != nil {
+		t.Fatalf("Scope rev 2 failed: %v", err)
+	}
+	if rev2Page.TotalFiles != 2 {
+		t.Fatalf("rev2 TotalFiles = %d, want 2 (only a.go and base.go)", rev2Page.TotalFiles)
+	}
+	sawUpdatedA := false
+	for _, f := range rev2Page.Files {
+		if f.Path == "b.go" || f.Path == "c.go" || f.Path == "docs/note.md" {
+			t.Fatalf("rev2 leaked non-selected untracked file %s", f.Path)
+		}
+		if f.Path == "a.go" && strings.Contains(f.Content, "42") {
+			sawUpdatedA = true
+		}
+	}
+	if !sawUpdatedA {
+		t.Fatal("expected rev2 a.go to reflect corrected content 42")
+	}
+}
+
+func TestStartForecastAndConsentBinding(t *testing.T) {
+	dir := initTempRepo(t)
+	eng := NewEngine(dir)
+
+	writeFile(t, dir, "app.go", "package app\nfunc F() {}\n", 0o644)
+
+	// 1. Default profile (all-native).
+	stNative, err := eng.Start(StartRequest{
+		Lenses:       []string{"risk", "reliability"},
+		LensesReason: "check native forecast",
+	})
+	if err != nil {
+		t.Fatalf("Start native failed: %v", err)
+	}
+	if stNative.Forecast == nil {
+		t.Fatal("expected non-nil Forecast in StartResult")
+	}
+	if !slices.Equal(stNative.Forecast.Lenses, []string{"risk", "reliability"}) ||
+		stNative.Forecast.EstimatedModelRuns != 2 ||
+		len(stNative.Forecast.ExternalLenses) != 0 ||
+		!slices.Equal(stNative.Forecast.NativeLenses, []string{"risk", "reliability"}) ||
+		stNative.Forecast.Horizon != "bounded" {
+		t.Fatalf("unexpected native Forecast: %+v", stNative.Forecast)
+	}
+	if !strings.HasPrefix(stNative.ConsentBinding, "sha256:") || len(stNative.ConsentBinding) != len("sha256:")+64 {
+		t.Fatalf("unexpected ConsentBinding format: %q", stNative.ConsentBinding)
+	}
+	forecastJSON, err := json.Marshal(stNative.Forecast)
+	if err != nil {
+		t.Fatalf("marshal Forecast: %v", err)
+	}
+	if !strings.Contains(string(forecastJSON), `"externalLenses":[]`) {
+		t.Fatalf("expected empty ExternalLenses to marshal as [], got %s", string(forecastJSON))
+	}
+
+	// Status while awaiting consent includes ConsentBinding and Forecast.
+	statusBefore, err := eng.Status(stNative.LineageID)
+	if err != nil {
+		t.Fatalf("Status failed: %v", err)
+	}
+	if statusBefore.ConsentBinding != stNative.ConsentBinding {
+		t.Fatalf("Status.ConsentBinding = %q, want %q", statusBefore.ConsentBinding, stNative.ConsentBinding)
+	}
+	if statusBefore.Forecast == nil || statusBefore.Forecast.EstimatedModelRuns != 2 {
+		t.Fatalf("Status.Forecast unexpected: %+v", statusBefore.Forecast)
+	}
+
+	// Mismatched ConsentBinding fails closed and leaves status consent_required.
+	if _, err := eng.AnswerConsentWithBinding(stNative.LineageID, "granted", "sha256:0000"); err == nil {
+		t.Fatal("expected AnswerConsentWithBinding to fail closed on mismatched binding")
+	}
+	statusAfterMismatch, err := eng.Status(stNative.LineageID)
+	if err != nil || statusAfterMismatch.Status != StatusConsentRequired {
+		t.Fatalf("expected status to remain consent_required after mismatch, got (%+v, %v)", statusAfterMismatch, err)
+	}
+
+	// Matching ConsentBinding succeeds.
+	granted, err := eng.AnswerConsentWithBinding(stNative.LineageID, "granted", stNative.ConsentBinding)
+	if err != nil {
+		t.Fatalf("AnswerConsentWithBinding matching failed: %v", err)
+	}
+	if granted.Status != StatusCollectingLenses {
+		t.Fatalf("status = %q, want collecting_lenses", granted.Status)
+	}
+
+	// 2. Hybrid profile splits ExternalLenses vs NativeLenses cleanly.
+	profs := config.DefaultProfilesConfig()
+	profs.ActiveProfile = "deepseek-hybrid"
+	p := profs.Profiles["deepseek-hybrid"]
+	p.Roles["review-readability"] = config.RoleRoute{Runtime: config.RuntimeAgyNative, Model: "pro"}
+	profs.Profiles["deepseek-hybrid"] = p
+	if err := config.SaveProfiles(dir, profs); err != nil {
+		t.Fatalf("SaveProfiles: %v", err)
+	}
+
+	stHybrid, err := eng.Start(StartRequest{
+		Lenses:       []string{"risk", "readability"},
+		LensesReason: "check hybrid forecast",
+	})
+	if err != nil {
+		t.Fatalf("Start hybrid failed: %v", err)
+	}
+	if stHybrid.Forecast == nil ||
+		!slices.Equal(stHybrid.Forecast.ExternalLenses, []string{"risk"}) ||
+		!slices.Equal(stHybrid.Forecast.NativeLenses, []string{"readability"}) ||
+		stHybrid.Forecast.EstimatedModelRuns != 2 {
+		t.Fatalf("unexpected hybrid Forecast: %+v", stHybrid.Forecast)
+	}
+
+	// Legacy AnswerConsent without binding stays backward-compatible.
+	if stLegacy, err := eng.AnswerConsent(stHybrid.LineageID, "granted"); err != nil || stLegacy.Status != StatusCollectingLenses {
+		t.Fatalf("legacy AnswerConsent failed: (%+v, %v)", stLegacy, err)
+	}
+}
+
+func TestAbandonAndRecoverLifecycle(t *testing.T) {
+	dir := initTempRepo(t)
+	eng := NewEngine(dir)
+
+	writeFile(t, dir, "app.go", "package app\nfunc Run() int { return 1 }\n", 0o644)
+	runGit(t, dir, "add", "app.go")
+	runGit(t, dir, "commit", "-m", "base")
+	writeFile(t, dir, "app.go", "package app\nfunc Run() int { return 2 }\n", 0o644)
+
+	// Reject empty reasons and unknown/invalid lineageIDs.
+	if _, err := eng.Abandon("nonexistent", "reason"); err == nil {
+		t.Fatal("expected Abandon on nonexistent lineage to fail")
+	}
+	if _, err := eng.Recover("nonexistent", "reason"); err == nil {
+		t.Fatal("expected Recover on nonexistent lineage to fail")
+	}
+	if _, err := eng.Abandon("../bad", "reason"); err == nil {
+		t.Fatal("expected Abandon on traversal lineageId to fail")
+	}
+
+	// 1. Abandon active lineage.
+	s1, err := eng.Start(StartRequest{Lenses: []string{"risk"}, LensesReason: "abandon test"})
+	if err != nil {
+		t.Fatalf("Start s1: %v", err)
+	}
+	if _, err := eng.Abandon(s1.LineageID, "   "); err == nil {
+		t.Fatal("expected Abandon with empty reason to fail")
+	}
+	abRes, err := eng.Abandon(s1.LineageID, "superseded by new approach")
+	if err != nil {
+		t.Fatalf("Abandon s1 failed: %v", err)
+	}
+	if abRes.PreviousStatus != StatusConsentRequired ||
+		abRes.Status != StatusAbandoned ||
+		abRes.Authority != AuthorityAbandoned ||
+		abRes.Reason != "superseded by new approach" ||
+		abRes.AuditedAt == "" {
+		t.Fatalf("unexpected AbandonResult: %+v", abRes)
+	}
+	// Cannot abandon twice or mutate post-Abandon lineage.
+	if _, err := eng.Abandon(s1.LineageID, "again"); err == nil {
+		t.Fatal("expected second Abandon on already-abandoned lineage to fail")
+	}
+	if _, err := eng.Recover(s1.LineageID, "healthy terminal"); err == nil {
+		t.Fatal("expected Recover on healthy already-abandoned lineage to fail")
+	}
+	if _, err := eng.AnswerConsent(s1.LineageID, "granted"); err == nil {
+		t.Fatal("expected AnswerConsent on abandoned lineage to fail")
+	}
+	if _, err := eng.Submit(SubmitRequest{LineageID: s1.LineageID, Lens: "risk"}); err == nil {
+		t.Fatal("expected Submit on abandoned lineage to fail")
+	}
+	if _, err := eng.ApplyCorrection(s1.LineageID); err == nil {
+		t.Fatal("expected ApplyCorrection on abandoned lineage to fail")
+	}
+	if _, err := eng.Ack(s1.LineageID); err == nil {
+		t.Fatal("expected Ack on abandoned lineage to fail")
+	}
+	stAfterAbandon, err := eng.Status(s1.LineageID)
+	if err != nil || stAfterAbandon.Status != StatusAbandoned || stAfterAbandon.NextAction != "start_fresh" {
+		t.Fatalf("Status after Abandon unexpected: (%+v, %v)", stAfterAbandon, err)
+	}
+
+	// 2. Recover stale non-terminal lineage.
+	s2, err := eng.Start(StartRequest{Lenses: []string{"risk"}, LensesReason: "recover stale test"})
+	if err != nil {
+		t.Fatalf("Start s2: %v", err)
+	}
+	if _, err := eng.AnswerConsent(s2.LineageID, "granted"); err != nil {
+		t.Fatalf("AnswerConsent s2: %v", err)
+	}
+	if _, err := eng.Recover(s2.LineageID, ""); err == nil {
+		t.Fatal("expected Recover with empty reason to fail")
+	}
+	recStale, err := eng.Recover(s2.LineageID, "stale review abandoned after crash")
+	if err != nil {
+		t.Fatalf("Recover stale s2 failed: %v", err)
+	}
+	if recStale.PreviousStatus != StatusCollectingLenses ||
+		recStale.Status != StatusRecovered ||
+		recStale.Authority != AuthorityRecovered ||
+		len(recStale.Issues) == 0 {
+		t.Fatalf("unexpected RecoverResult for stale lineage: %+v", recStale)
+	}
+	if _, err := eng.Abandon(s2.LineageID, "cannot abandon recovered"); err == nil {
+		t.Fatal("expected Abandon on already-recovered lineage to fail")
+	}
+	if _, err := eng.Recover(s2.LineageID, "already recovered"); err == nil {
+		t.Fatal("expected second Recover on healthy already-recovered lineage to fail")
+	}
+	if _, err := eng.AnswerConsent(s2.LineageID, "granted"); err == nil {
+		t.Fatal("expected AnswerConsent on recovered lineage to fail")
+	}
+	if _, err := eng.Submit(SubmitRequest{LineageID: s2.LineageID, Lens: "risk"}); err == nil {
+		t.Fatal("expected Submit on recovered lineage to fail")
+	}
+	if _, err := eng.ApplyCorrection(s2.LineageID); err == nil {
+		t.Fatal("expected ApplyCorrection on recovered lineage to fail")
+	}
+	if _, err := eng.Ack(s2.LineageID); err == nil {
+		t.Fatal("expected Ack on recovered lineage to fail")
+	}
+
+	// 3. Recover corrupted lineage JSON.
+	s3, err := eng.Start(StartRequest{Lenses: []string{"risk"}, LensesReason: "recover corrupt json"})
+	if err != nil {
+		t.Fatalf("Start s3: %v", err)
+	}
+	linPath3 := filepath.Join(dir, ".git", "odd-agy", "rdd", "lineages", s3.LineageID+".json")
+	if err := os.WriteFile(linPath3, []byte("{corrupt-json"), 0o644); err != nil {
+		t.Fatalf("corrupt lineage json: %v", err)
+	}
+	recCorrupt, err := eng.Recover(s3.LineageID, "recovering corrupt state file")
+	if err != nil {
+		t.Fatalf("Recover corrupt JSON failed: %v", err)
+	}
+	if recCorrupt.Status != StatusRecovered || len(recCorrupt.Issues) == 0 {
+		t.Fatalf("unexpected RecoverResult for corrupt JSON: %+v", recCorrupt)
+	}
+	if st3, err := eng.Status(s3.LineageID); err != nil || st3.Status != StatusRecovered {
+		t.Fatalf("Status after corrupt Recover failed: (%+v, %v)", st3, err)
+	}
+
+	// 4. Recover tampered snapshot & missing snapshot directory.
+	s4, err := eng.Start(StartRequest{Lenses: []string{"risk"}, LensesReason: "recover tampered snapshot"})
+	if err != nil {
+		t.Fatalf("Start s4: %v", err)
+	}
+	candDir4 := filepath.Join(dir, ".git", "odd-agy", "candidates", s4.LineageID)
+	manifest4 := filepath.Join(candDir4, "manifest.json")
+	_ = os.Chmod(candDir4, 0o755)
+	_ = os.Chmod(manifest4, 0o644)
+	if err := os.WriteFile(manifest4, []byte(`{"tampered":true}`), 0o644); err != nil {
+		t.Fatalf("tamper manifest4: %v", err)
+	}
+	recTamper, err := eng.Recover(s4.LineageID, "snapshot tampered")
+	if err != nil {
+		t.Fatalf("Recover tampered snapshot failed: %v", err)
+	}
+	if recTamper.Status != StatusRecovered || !strings.Contains(strings.Join(recTamper.Issues, "; "), "snapshot") {
+		t.Fatalf("expected snapshot verification issue in RecoverResult, got %+v", recTamper)
+	}
+
+	s5, err := eng.Start(StartRequest{Lenses: []string{"risk"}, LensesReason: "recover missing snapshot"})
+	if err != nil {
+		t.Fatalf("Start s5: %v", err)
+	}
+	candDir5 := filepath.Join(dir, ".git", "odd-agy", "candidates", s5.LineageID)
+	_ = filepath.WalkDir(candDir5, func(p string, d os.DirEntry, err error) error {
+		if err == nil {
+			_ = os.Chmod(p, 0o755)
+		}
+		return nil
+	})
+	if err := os.RemoveAll(candDir5); err != nil {
+		t.Fatalf("remove candDir5: %v", err)
+	}
+	recMissing, err := eng.Recover(s5.LineageID, "snapshot directory removed")
+	if err != nil {
+		t.Fatalf("Recover missing snapshot failed: %v", err)
+	}
+	if recMissing.Status != StatusRecovered || !strings.Contains(strings.Join(recMissing.Issues, "; "), "snapshot") {
+		t.Fatalf("expected missing snapshot issue in RecoverResult, got %+v", recMissing)
+	}
+
+	// 5. Closed / burned lineage cannot be abandoned or recovered, and fresh Start proceeds cleanly.
+	s6, err := eng.Start(StartRequest{Lenses: []string{"risk"}, LensesReason: "burned lineage check"})
+	if err != nil {
+		t.Fatalf("Start s6: %v", err)
+	}
+	if _, err := eng.AnswerConsent(s6.LineageID, "granted"); err != nil {
+		t.Fatalf("AnswerConsent s6: %v", err)
+	}
+	if _, err := eng.Submit(SubmitRequest{LineageID: s6.LineageID, Lens: "risk"}); err != nil {
+		t.Fatalf("Submit s6: %v", err)
+	}
+	if _, err := eng.Ack(s6.LineageID); err != nil {
+		t.Fatalf("Ack s6: %v", err)
+	}
+	if _, err := eng.Abandon(s6.LineageID, "too late"); err == nil {
+		t.Fatal("expected Abandon on closed/burned lineage to fail")
+	}
+	if _, err := eng.Recover(s6.LineageID, "too late"); err == nil {
+		t.Fatal("expected Recover on closed/burned lineage to fail")
+	}
+
+	// Burned lineage cross-checked against consumed-digests.json even when lineage file is corrupt or deleted.
+	linPath6 := filepath.Join(dir, ".git", "odd-agy", "rdd", "lineages", s6.LineageID+".json")
+	if err := os.WriteFile(linPath6, []byte("{corrupt"), 0o644); err != nil {
+		t.Fatalf("corrupt burned lineage6: %v", err)
+	}
+	if _, err := eng.Recover(s6.LineageID, "try bypass via corrupt state"); err == nil {
+		t.Fatal("expected Recover to reject burned lineage even when state JSON is corrupt")
+	}
+	if err := os.Remove(linPath6); err != nil {
+		t.Fatalf("remove burned lineage6: %v", err)
+	}
+	if _, err := eng.Recover(s6.LineageID, "try bypass via deleted state"); err == nil {
+		t.Fatal("expected Recover to reject burned lineage even when state JSON is deleted")
+	}
+	if _, err := eng.Abandon(s6.LineageID, "try bypass via deleted state"); err == nil {
+		t.Fatal("expected Abandon to reject burned lineage when state JSON is deleted")
+	}
+
+	// Corrupt consumed-digests.json causes Recover/Abandon to fail closed.
+	consumedFile := filepath.Join(dir, ".git", "odd-agy", "rdd", "consumed-digests.json")
+	origConsumed, err := os.ReadFile(consumedFile)
+	if err != nil {
+		t.Fatalf("read consumed-digests.json: %v", err)
+	}
+	if err := os.WriteFile(consumedFile, []byte("{corrupt-ledger"), 0o644); err != nil {
+		t.Fatalf("corrupt consumed-digests.json: %v", err)
+	}
+	s7, err := eng.Start(StartRequest{Lenses: []string{"risk"}, LensesReason: "ledger fail closed"})
+	if err != nil {
+		t.Fatalf("Start s7: %v", err)
+	}
+	if _, err := eng.Abandon(s7.LineageID, "ledger corrupt"); err == nil {
+		t.Fatal("expected Abandon to fail closed when consumed-digests.json is corrupt")
+	}
+	if _, err := eng.Recover(s7.LineageID, "ledger corrupt"); err == nil {
+		t.Fatal("expected Recover to fail closed when consumed-digests.json is corrupt")
+	}
+	if err := os.WriteFile(consumedFile, origConsumed, 0o644); err != nil {
+		t.Fatalf("restore consumed-digests.json: %v", err)
+	}
+}
+
 
 

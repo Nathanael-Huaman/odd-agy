@@ -15,11 +15,15 @@ import (
 )
 
 // emptyTreeHash is Git's well-known SHA-1 for the empty tree.
-const emptyTreeHash = "4b825dc642cb6eb9a060e54bf8d69288fbee4904"
+const (
+	emptyTreeHash  = "4b825dc642cb6eb9a060e54bf8d69288fbee4904"
+	maxSymlinkHops = 40
+)
 
 type candidateSnapshot struct {
 	Files           []FrozenFile
 	ChangedPaths    []string
+	UntrackedFiles  []string
 	ChangedLines    int
 	CandidateDigest string
 	HasModeChange   bool
@@ -58,9 +62,158 @@ func runGitCmd(repoRoot string, args ...string) ([]byte, error) {
 	return stdout.Bytes(), nil
 }
 
-func collectCandidate(repoRoot, baseRef string, committedOnly bool) (candidateSnapshot, error) {
+func normalizeUntrackedSelection(repoRoot, scope string, intended []string) (string, []string, error) {
+	switch scope {
+	case "", UntrackedScopeExclude:
+		if len(intended) > 0 {
+			return "", nil, fmt.Errorf("intendedUntracked is only allowed when untrackedScope is %q", UntrackedScopeSelect)
+		}
+		return scope, nil, nil
+	case UntrackedScopeSelect:
+		if len(intended) == 0 {
+			return "", nil, fmt.Errorf("intendedUntracked must not be empty when untrackedScope is %q", UntrackedScopeSelect)
+		}
+	default:
+		return "", nil, fmt.Errorf("invalid untrackedScope %q: must be \"\", %q, or %q", scope, UntrackedScopeExclude, UntrackedScopeSelect)
+	}
+
+	realRoot, err := filepath.EvalSymlinks(repoRoot)
+	if err != nil {
+		return "", nil, fmt.Errorf("resolve repository root %q: %w", repoRoot, err)
+	}
+	realRoot = filepath.Clean(realRoot)
+
+	seen := make(map[string]bool, len(intended))
+	normalized := make([]string, 0, len(intended))
+	for _, raw := range intended {
+		if strings.ContainsRune(raw, 0) {
+			return "", nil, fmt.Errorf("invalid intendedUntracked path %q: contains null byte", raw)
+		}
+		trimmed := strings.TrimSpace(raw)
+		if trimmed == "" {
+			return "", nil, fmt.Errorf("invalid intendedUntracked path %q: must not be empty", raw)
+		}
+		if strings.ContainsRune(trimmed, '\\') {
+			return "", nil, fmt.Errorf("invalid intendedUntracked path %q: must not contain backslashes", raw)
+		}
+		if filepath.IsAbs(trimmed) || strings.HasPrefix(trimmed, "/") {
+			return "", nil, fmt.Errorf("invalid intendedUntracked path %q: must be a relative path", raw)
+		}
+
+		for _, seg := range strings.Split(trimmed, "/") {
+			if seg == ".." {
+				return "", nil, fmt.Errorf("invalid intendedUntracked path %q: must not contain '..'", raw)
+			}
+			if strings.EqualFold(seg, ".git") {
+				return "", nil, fmt.Errorf("invalid intendedUntracked path %q: must not target .git/", raw)
+			}
+		}
+
+		cleaned := filepath.ToSlash(filepath.Clean(trimmed))
+		if cleaned == "." || cleaned == ".." || strings.HasPrefix(cleaned, "../") {
+			return "", nil, fmt.Errorf("invalid intendedUntracked path %q: escapes repository root", raw)
+		}
+		for _, seg := range strings.Split(cleaned, "/") {
+			if seg == ".." || strings.EqualFold(seg, ".git") {
+				return "", nil, fmt.Errorf("invalid intendedUntracked path %q: must not target .git/ or escape repository root", raw)
+			}
+		}
+
+		if err := validateRepoRelativePathContainment(realRoot, cleaned, raw); err != nil {
+			return "", nil, err
+		}
+
+		if !seen[cleaned] {
+			seen[cleaned] = true
+			normalized = append(normalized, cleaned)
+		}
+	}
+	sort.Strings(normalized)
+	return scope, normalized, nil
+}
+
+func validateRepoRelativePathContainment(realRoot, cleanedSlash, raw string) error {
+	cur, parts, hops, missing, seg := realRoot, strings.Split(cleanedSlash, "/"), 0, false, ""
+	for len(parts) > 0 {
+		seg, parts = parts[0], parts[1:]
+		switch {
+		case seg == "" || seg == ".":
+			continue
+		case seg == "..":
+			cur = filepath.Dir(cur)
+			if missing || (cur != realRoot && !isContainedInRoot(realRoot, cur)) || hasGitSegment(cur, realRoot) {
+				return fmt.Errorf("intendedUntracked path %q escapes repository root or targets .git/", raw)
+			}
+			continue
+		case strings.EqualFold(seg, ".git"):
+			return fmt.Errorf("intendedUntracked path %q targets .git/", raw)
+		}
+		next := strings.TrimSuffix(cur, string(filepath.Separator)) + string(filepath.Separator) + seg
+		if info, err := os.Lstat(next); err != nil {
+			if !os.IsNotExist(err) || !isContainedInRoot(realRoot, next) || hasGitSegment(next, realRoot) {
+				return fmt.Errorf("stat intendedUntracked path %q: %w", raw, err)
+			}
+			cur, missing = next, true
+		} else if info.Mode()&os.ModeSymlink != 0 {
+			if hops++; hops > maxSymlinkHops {
+				return fmt.Errorf("intendedUntracked path %q exceeds maximum symlink hops (%d)", raw, maxSymlinkHops)
+			}
+			target, linkErr := os.Readlink(next)
+			if linkErr != nil || strings.ContainsRune(target, 0) || strings.ContainsRune(target, '\\') {
+				return fmt.Errorf("readlink intendedUntracked path %q: invalid symlink", raw)
+			}
+			if filepath.IsAbs(target) {
+				cur = filepath.VolumeName(target) + string(filepath.Separator)
+			}
+			parts, missing = append(strings.Split(target, "/"), parts...), false
+		} else {
+			relAnc, ancErr := filepath.Rel(next, realRoot)
+			if (next != realRoot && !isContainedInRoot(realRoot, next) && (ancErr != nil || relAnc == ".." || strings.HasPrefix(relAnc, ".."+string(filepath.Separator)))) || hasGitSegment(next, realRoot) {
+				return fmt.Errorf("intendedUntracked path %q escapes repository root or targets .git/", raw)
+			}
+			if !info.IsDir() && len(parts) > 0 {
+				return fmt.Errorf("intendedUntracked path %q has non-directory parent", raw)
+			}
+			cur = next
+		}
+	}
+	if !isContainedInRoot(realRoot, cur) || hasGitSegment(cur, realRoot) {
+		return fmt.Errorf("intendedUntracked path %q escapes repository root or targets .git/", raw)
+	}
+	if info, err := os.Lstat(cur); err == nil && info.IsDir() {
+		return fmt.Errorf("intendedUntracked path %q is a directory, expected file", raw)
+	}
+	return nil
+}
+
+func hasGitSegment(target, realRoot string) bool {
+	rel, err := filepath.Rel(realRoot, target)
+	for _, s := range strings.Split(filepath.ToSlash(rel), "/") {
+		if err != nil || (rel != "." && strings.EqualFold(s, ".git")) {
+			return true
+		}
+	}
+	return false
+}
+
+func isContainedInRoot(realRoot, target string) bool {
+	rel, err := filepath.Rel(realRoot, filepath.Clean(target))
+	if err != nil {
+		return false
+	}
+	return rel != "." && rel != ".." && !strings.HasPrefix(rel, ".."+string(filepath.Separator))
+}
+
+func collectCandidate(repoRoot, baseRef string, committedOnly bool, untrackedScope string, intendedUntracked []string) (candidateSnapshot, error) {
 	if baseRef != "" && !committedOnly {
 		return candidateSnapshot{}, fmt.Errorf("baseRef requires committedOnly=true")
+	}
+	normScope, normIntended, err := normalizeUntrackedSelection(repoRoot, untrackedScope, intendedUntracked)
+	if err != nil {
+		return candidateSnapshot{}, err
+	}
+	if committedOnly && (normScope == UntrackedScopeSelect || len(normIntended) > 0) {
+		return candidateSnapshot{}, fmt.Errorf("committedOnly=true cannot be combined with untrackedScope=%q or intendedUntracked", UntrackedScopeSelect)
 	}
 
 	var diffFrom string
@@ -168,19 +321,47 @@ func collectCandidate(repoRoot, baseRef string, committedOnly bool) (candidateSn
 		}
 	}
 
+	var discoveredUntracked []string
 	if !committedOnly {
 		untrackedOut, err := runGitCmd(repoRoot, "ls-files", "--others", "--exclude-standard", "-z")
 		if err != nil {
 			return candidateSnapshot{}, err
 		}
+		selectedSet := make(map[string]bool, len(normIntended))
+		for _, p := range normIntended {
+			selectedSet[p] = true
+		}
+		realRoot, err := filepath.EvalSymlinks(repoRoot)
+		if err != nil {
+			return candidateSnapshot{}, fmt.Errorf("resolve repository root %q: %w", repoRoot, err)
+		}
+
 		for _, rawPath := range bytes.Split(untrackedOut, []byte{0}) {
 			if len(rawPath) == 0 {
 				continue
 			}
 			path := string(rawPath)
-			if isUntrackedLocalHarnessPath(path) {
-				continue
+			slashPath := filepath.ToSlash(path)
+			if !isUntrackedLocalHarnessPath(path) {
+				discoveredUntracked = append(discoveredUntracked, slashPath)
 			}
+
+			switch normScope {
+			case UntrackedScopeExclude:
+				continue
+			case UntrackedScopeSelect:
+				if !selectedSet[slashPath] {
+					continue
+				}
+				if err := validateRepoRelativePathContainment(filepath.Clean(realRoot), slashPath, path); err != nil {
+					return candidateSnapshot{}, err
+				}
+			default:
+				if isUntrackedLocalHarnessPath(path) {
+					continue
+				}
+			}
+
 			if _, exists := filesMap[path]; exists {
 				continue
 			}
@@ -204,16 +385,17 @@ func collectCandidate(repoRoot, baseRef string, committedOnly bool) (candidateSn
 			lines := countTextLines(contentBytes)
 			totalLines += lines
 			filesMap[path] = FrozenFile{
-				Path:          filepath.ToSlash(path),
+				Path:          slashPath,
 				Status:        "A",
 				OldMode:       "000000",
 				NewMode:       mode,
-				Diff:          buildAddedFileDiff(filepath.ToSlash(path), contentBytes),
+				Diff:          buildAddedFileDiff(slashPath, contentBytes),
 				Content:       string(contentBytes),
 				ContentSHA256: sha256Hex(contentBytes),
 				ChangedLines:  lines,
 			}
 		}
+		sort.Strings(discoveredUntracked)
 	}
 
 	paths := make([]string, 0, len(filesMap))
@@ -238,6 +420,7 @@ func collectCandidate(repoRoot, baseRef string, committedOnly bool) (candidateSn
 	return candidateSnapshot{
 		Files:           files,
 		ChangedPaths:    changedPaths,
+		UntrackedFiles:  discoveredUntracked,
 		ChangedLines:    totalLines,
 		CandidateDigest: digest,
 		HasModeChange:   hasModeChange,

@@ -19,6 +19,11 @@ const (
 	StatusApprovedPending   = "approved_pending_ack"
 	StatusEscalated         = "escalated"
 	StatusClosed            = "closed"
+	StatusAbandoned         = "abandoned"
+	StatusRecovered         = "recovered"
+
+	UntrackedScopeExclude = "exclude"
+	UntrackedScopeSelect  = "select"
 
 	SeveritySEVERE     = "SEVERE"
 	SeverityWARNING    = "WARNING"
@@ -32,9 +37,11 @@ const (
 	VerdictRefuted   = "refuted"
 	VerdictUnknown   = "unknown"
 
-	AuthorityPending = "pending"
-	AuthorityActive  = "approved"
-	AuthorityBurned  = "burned"
+	AuthorityPending   = "pending"
+	AuthorityActive    = "approved"
+	AuthorityBurned    = "burned"
+	AuthorityAbandoned = "abandoned"
+	AuthorityRecovered = "recovered"
 
 	DeliveryPolicyOrdinary = "ordinary-repository-policy"
 )
@@ -53,9 +60,11 @@ type Escalation struct {
 
 // AssessRequest specifies parameters for read-only risk and review-due assessment.
 type AssessRequest struct {
-	BaseRef       string      `json:"baseRef,omitempty"`
-	CommittedOnly bool        `json:"committedOnly,omitempty"`
-	Escalate      *Escalation `json:"escalate,omitempty"`
+	BaseRef           string      `json:"baseRef,omitempty"`
+	CommittedOnly     bool        `json:"committedOnly,omitempty"`
+	UntrackedScope    string      `json:"untrackedScope,omitempty"`
+	IntendedUntracked []string    `json:"intendedUntracked,omitempty"`
+	Escalate          *Escalation `json:"escalate,omitempty"`
 }
 
 // AssessResult describes risk tier, review readiness, and candidate digest.
@@ -66,6 +75,7 @@ type AssessResult struct {
 	ReviewDue           bool     `json:"reviewDue"`
 	ReviewDueReason     string   `json:"reviewDueReason,omitempty"`
 	ChangedPaths        []string `json:"changedPaths"`
+	UntrackedFiles      []string `json:"untrackedFiles,omitempty"`
 	ChangedLines        int      `json:"changedLines"`
 	IndependentVerifier bool     `json:"independentVerifier"`
 	CandidateDigest     string   `json:"candidateDigest"`
@@ -76,19 +86,32 @@ type AssessResult struct {
 type StartRequest struct {
 	BaseRef            string   `json:"baseRef,omitempty"`
 	CommittedOnly      bool     `json:"committedOnly,omitempty"`
+	UntrackedScope     string   `json:"untrackedScope,omitempty"`
+	IntendedUntracked  []string `json:"intendedUntracked,omitempty"`
 	Lenses             []string `json:"lenses"`
 	LensesReason       string   `json:"lensesReason"`
 	RequestContextPath string   `json:"requestContextPath,omitempty"`
 }
 
+// ReviewForecast summarizes the bounded lens routing and estimated model runs for a lineage.
+type ReviewForecast struct {
+	Lenses             []string `json:"lenses"`
+	EstimatedModelRuns int      `json:"estimatedModelRuns"`
+	ExternalLenses     []string `json:"externalLenses"`
+	NativeLenses       []string `json:"nativeLenses"`
+	Horizon            string   `json:"horizon"`
+}
+
 // StartResult returns the created lineage and human consent gate details.
 type StartResult struct {
-	LineageID       string `json:"lineageId"`
-	ManifestSHA256  string `json:"manifestSha256"`
-	CandidateDigest string `json:"candidateDigest"`
-	ConsentRequired bool   `json:"consentRequired"`
-	ConsentPrompt   string `json:"consentPrompt"`
-	NextAction      string `json:"nextAction"`
+	LineageID       string          `json:"lineageId"`
+	ManifestSHA256  string          `json:"manifestSha256"`
+	CandidateDigest string          `json:"candidateDigest"`
+	ConsentRequired bool            `json:"consentRequired"`
+	ConsentPrompt   string          `json:"consentPrompt"`
+	ConsentBinding  string          `json:"consentBinding,omitempty"`
+	Forecast        *ReviewForecast `json:"forecast,omitempty"`
+	NextAction      string          `json:"nextAction"`
 }
 
 // FrozenFile represents one candidate file entry stored inside a frozen manifest.
@@ -109,6 +132,8 @@ type Manifest struct {
 	Revision           int          `json:"revision"`
 	BaseRef            string       `json:"baseRef,omitempty"`
 	CommittedOnly      bool         `json:"committedOnly"`
+	UntrackedScope     string       `json:"untrackedScope,omitempty"`
+	IntendedUntracked  []string     `json:"intendedUntracked,omitempty"`
 	Lenses             []string     `json:"lenses"`
 	LensesReason       string       `json:"lensesReason"`
 	RequestContextHash string       `json:"requestContextHash,omitempty"`
@@ -155,27 +180,39 @@ type SubmitRequest struct {
 	Verdicts  []RefuterVerdict `json:"verdicts,omitempty"`
 }
 
+// MaintenanceEvent records an audited abandon or recover lifecycle transition.
+type MaintenanceEvent struct {
+	Action         string   `json:"action"`
+	PreviousStatus string   `json:"previousStatus,omitempty"`
+	Reason         string   `json:"reason"`
+	AuditedAt      string   `json:"auditedAt"`
+	Issues         []string `json:"issues,omitempty"`
+}
+
 // LineageStatus represents the full deterministic state of an RDD lineage.
 type LineageStatus struct {
-	LineageID        string           `json:"lineageId"`
-	Status           string           `json:"status"`
-	Revision         int              `json:"revision"`
-	ManifestSHA256   string           `json:"manifestSha256"`
-	CandidateDigest  string           `json:"candidateDigest"`
-	Lenses           []string         `json:"lenses"`
-	LensesReason     string           `json:"lensesReason"`
-	PendingLenses    []string         `json:"pendingLenses"`
-	CompletedLenses  []string         `json:"completedLenses"`
-	Advisories       []Finding        `json:"advisories"`
-	Blockers         []Finding        `json:"blockers"`
-	RefuterVerdicts  []RefuterVerdict `json:"refuterVerdicts,omitempty"`
-	CorrectionBudget int              `json:"correctionBudget"`
-	CorrectionsUsed  int              `json:"correctionsUsed"`
-	Authority        string           `json:"authority"`
-	NextAction       string           `json:"nextAction"`
-	DeliveryPolicy   string           `json:"deliveryPolicy,omitempty"`
-	CreatedAt        string           `json:"createdAt"`
-	UpdatedAt        string           `json:"updatedAt"`
+	LineageID          string             `json:"lineageId"`
+	Status             string             `json:"status"`
+	Revision           int                `json:"revision"`
+	ManifestSHA256     string             `json:"manifestSha256"`
+	CandidateDigest    string             `json:"candidateDigest"`
+	Lenses             []string           `json:"lenses"`
+	LensesReason       string             `json:"lensesReason"`
+	PendingLenses      []string           `json:"pendingLenses"`
+	CompletedLenses    []string           `json:"completedLenses"`
+	Advisories         []Finding          `json:"advisories"`
+	Blockers           []Finding          `json:"blockers"`
+	RefuterVerdicts    []RefuterVerdict   `json:"refuterVerdicts,omitempty"`
+	CorrectionBudget   int                `json:"correctionBudget"`
+	CorrectionsUsed    int                `json:"correctionsUsed"`
+	Authority          string             `json:"authority"`
+	ConsentBinding     string             `json:"consentBinding,omitempty"`
+	Forecast           *ReviewForecast    `json:"forecast,omitempty"`
+	MaintenanceHistory []MaintenanceEvent `json:"maintenanceHistory,omitempty"`
+	NextAction         string             `json:"nextAction"`
+	DeliveryPolicy     string             `json:"deliveryPolicy,omitempty"`
+	CreatedAt          string             `json:"createdAt"`
+	UpdatedAt          string             `json:"updatedAt"`
 }
 
 // AckResult records the burned approval authority for a closed lineage.
@@ -185,4 +222,25 @@ type AckResult struct {
 	Authority       string `json:"authority"`
 	CandidateDigest string `json:"candidateDigest"`
 	DeliveryPolicy  string `json:"deliveryPolicy"`
+}
+
+// AbandonResult records the audited abandonment of a non-closed RDD review lineage.
+type AbandonResult struct {
+	LineageID      string `json:"lineageId"`
+	PreviousStatus string `json:"previousStatus"`
+	Status         string `json:"status"`
+	Authority      string `json:"authority"`
+	Reason         string `json:"reason"`
+	AuditedAt      string `json:"auditedAt"`
+}
+
+// RecoverResult records the audited recovery of a stale, corrupted, or missing-snapshot lineage.
+type RecoverResult struct {
+	LineageID      string   `json:"lineageId"`
+	PreviousStatus string   `json:"previousStatus"`
+	Status         string   `json:"status"`
+	Authority      string   `json:"authority"`
+	Reason         string   `json:"reason"`
+	AuditedAt      string   `json:"auditedAt"`
+	Issues         []string `json:"issues,omitempty"`
 }
