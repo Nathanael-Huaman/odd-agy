@@ -239,6 +239,7 @@ func TestStdioMCPEndToEnd(t *testing.T) {
 		"todo",
 		"odd_review_mode", "odd_review_assess", "odd_review_start", "odd_review_consent",
 		"odd_review_scope", "odd_review_submit", "odd_review_run_lenses", "odd_review_apply_correction", "odd_review_status", "odd_review_ack",
+		"odd_review_abandon", "odd_review_recover",
 		"odd_external_profiles", "odd_external_run", "odd_external_continue", "odd_external_status",
 	} {
 		if !toolNames[required] {
@@ -1088,6 +1089,34 @@ func TestMCPToolsListSchemas(t *testing.T) {
 	linProp, ok := extRunProps["lineageId"].(map[string]any)
 	if !ok || linProp["type"] != "string" {
 		t.Fatalf("odd_external_run missing string lineageId property: %+v", extRunProps)
+	}
+
+	// Verify odd_review_assess / start / consent / abandon / recover schemas.
+	for _, toolName := range []string{"odd_review_assess", "odd_review_start"} {
+		props := byName[toolName]["inputSchema"].(map[string]any)["properties"].(map[string]any)
+		if _, ok := props["untrackedScope"]; !ok {
+			t.Fatalf("%s missing untrackedScope property", toolName)
+		}
+		if _, ok := props["intendedUntracked"]; !ok {
+			t.Fatalf("%s missing intendedUntracked property", toolName)
+		}
+	}
+	consentProps := byName["odd_review_consent"]["inputSchema"].(map[string]any)["properties"].(map[string]any)
+	if _, ok := consentProps["consentBinding"]; !ok {
+		t.Fatal("odd_review_consent missing consentBinding property")
+	}
+	for _, maintTool := range []string{"odd_review_abandon", "odd_review_recover"} {
+		toolObj, ok := byName[maintTool]
+		if !ok {
+			t.Fatalf("tools/list missing %s", maintTool)
+		}
+		props := toolObj["inputSchema"].(map[string]any)["properties"].(map[string]any)
+		if _, ok := props["lineageId"]; !ok {
+			t.Fatalf("%s missing lineageId property", maintTool)
+		}
+		if _, ok := props["reason"]; !ok {
+			t.Fatalf("%s missing reason property", maintTool)
+		}
 	}
 
 	// Verify odd_review_submit accepts BLOCKER severity from schema (PRESERVE: SEVERE also still works).
@@ -1988,11 +2017,11 @@ func TestMCPDesktopAppRootCwdWorkspaceRootMultiProject(t *testing.T) {
 	}
 	cli.notify("notifications/initialized", map[string]any{})
 
-	// Verify all 15 tools expose workspaceRoot in inputSchema.properties.
+	// Verify all 17 tools expose workspaceRoot in inputSchema.properties.
 	listResp := cli.call("tools/list", map[string]any{})
 	toolsRaw := listResp["result"].(map[string]any)["tools"].([]any)
-	if len(toolsRaw) != 15 {
-		t.Fatalf("tools/list count = %d, want 15", len(toolsRaw))
+	if len(toolsRaw) != 17 {
+		t.Fatalf("tools/list count = %d, want 17", len(toolsRaw))
 	}
 	for _, raw := range toolsRaw {
 		obj := raw.(map[string]any)
@@ -3473,3 +3502,182 @@ func TestMCPResolveWaitTimeoutClampsExtremeValues(t *testing.T) {
 		}
 	})
 }
+
+func TestMCPRDDParityUntrackedScopeForecastConsentBindingAbandonRecover(t *testing.T) {
+	repo := initMCPRepo(t)
+	if err := os.WriteFile(filepath.Join(repo, "main.go"), []byte("package main\n\nfunc main() { println(10) }\n"), 0o644); err != nil {
+		t.Fatalf("edit main.go: %v", err)
+	}
+	if err := os.WriteFile(filepath.Join(repo, "extra_a.go"), []byte("package main\nfunc extraA() {}\n"), 0o644); err != nil {
+		t.Fatalf("write extra_a.go: %v", err)
+	}
+	if err := os.WriteFile(filepath.Join(repo, "extra_b.go"), []byte("package main\nfunc extraB() {}\n"), 0o644); err != nil {
+		t.Fatalf("write extra_b.go: %v", err)
+	}
+
+	server := NewServer(ServerConfig{Workspace: repo})
+	inR, inW := io.Pipe()
+	outR, outW := io.Pipe()
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	serveDone := make(chan error, 1)
+	go func() {
+		serveDone <- server.Serve(ctx, inR, outW)
+		_ = outW.Close()
+	}()
+
+	cli := &rpcClient{t: t, pw: inW, reader: bufio.NewReader(outR)}
+	_ = cli.call("initialize", map[string]any{"protocolVersion": "2024-11-05"})
+	cli.notify("notifications/initialized", map[string]any{})
+
+	// 1. odd_review_assess reports untrackedFiles and respects untrackedScope="exclude" / "select".
+	assessOut, isErr := cli.callTool("odd_review_assess", map[string]any{
+		"untrackedScope": "exclude",
+	})
+	if isErr {
+		t.Fatalf("odd_review_assess(exclude) failed: %s", assessOut)
+	}
+	var assessRes rdd.AssessResult
+	if err := json.Unmarshal([]byte(assessOut), &assessRes); err != nil {
+		t.Fatalf("unmarshal AssessResult: %v", err)
+	}
+	if len(assessRes.UntrackedFiles) != 2 || assessRes.UntrackedFiles[0] != "extra_a.go" || assessRes.UntrackedFiles[1] != "extra_b.go" {
+		t.Fatalf("UntrackedFiles = %v, want [extra_a.go extra_b.go]", assessRes.UntrackedFiles)
+	}
+	if len(assessRes.ChangedPaths) != 1 || assessRes.ChangedPaths[0] != "main.go" {
+		t.Fatalf("ChangedPaths with exclude = %v, want [main.go]", assessRes.ChangedPaths)
+	}
+
+	// Invalid untrackedScope fails cleanly.
+	if _, badErr := cli.callTool("odd_review_assess", map[string]any{"untrackedScope": "bogus"}); !badErr {
+		t.Fatal("expected error for invalid untrackedScope")
+	}
+
+	// 2. odd_review_start with untrackedScope="select" returns Forecast + ConsentBinding.
+	startOut, isErr := cli.callTool("odd_review_start", map[string]any{
+		"lenses":            []string{"risk", "readability"},
+		"lensesReason":      "test parity fields",
+		"untrackedScope":    "select",
+		"intendedUntracked": []string{"extra_a.go"},
+	})
+	if isErr {
+		t.Fatalf("odd_review_start failed: %s", startOut)
+	}
+	var startRes rdd.StartResult
+	if err := json.Unmarshal([]byte(startOut), &startRes); err != nil {
+		t.Fatalf("unmarshal StartResult: %v", err)
+	}
+	if startRes.Forecast == nil || startRes.Forecast.EstimatedModelRuns != 2 || startRes.Forecast.Horizon != "bounded" {
+		t.Fatalf("unexpected Forecast: %+v", startRes.Forecast)
+	}
+	if !strings.HasPrefix(startRes.ConsentBinding, "sha256:") {
+		t.Fatalf("unexpected ConsentBinding: %q", startRes.ConsentBinding)
+	}
+
+	// Mismatched consentBinding fails closed.
+	if out, badErr := cli.callTool("odd_review_consent", map[string]any{
+		"lineageId":      startRes.LineageID,
+		"answer":         "granted",
+		"consentBinding": "sha256:bad",
+	}); !badErr {
+		t.Fatalf("expected error on mismatched consentBinding, got: %s", out)
+	}
+
+	// Matching consentBinding succeeds; scope includes main.go + extra_a.go only.
+	if out, isErr := cli.callTool("odd_review_consent", map[string]any{
+		"lineageId":      startRes.LineageID,
+		"answer":         "granted",
+		"consentBinding": startRes.ConsentBinding,
+	}); isErr {
+		t.Fatalf("odd_review_consent with matching binding failed: %s", out)
+	}
+	scopeOut, isErr := cli.callTool("odd_review_scope", map[string]any{
+		"lineageId": startRes.LineageID,
+		"cursor":    0,
+		"limit":     10,
+	})
+	if isErr || !strings.Contains(scopeOut, "extra_a.go") || strings.Contains(scopeOut, "extra_b.go") {
+		t.Fatalf("odd_review_scope unexpected (err=%v): %s", isErr, scopeOut)
+	}
+
+	// 3. odd_review_abandon abandons active lineage; empty reason rejected.
+	if _, badErr := cli.callTool("odd_review_abandon", map[string]any{
+		"lineageId": startRes.LineageID,
+		"reason":    "   ",
+	}); !badErr {
+		t.Fatal("expected odd_review_abandon with empty reason to fail")
+	}
+	abOut, isErr := cli.callTool("odd_review_abandon", map[string]any{
+		"lineageId": startRes.LineageID,
+		"reason":    "switching to different slice",
+	})
+	if isErr || !strings.Contains(abOut, `"status": "abandoned"`) {
+		t.Fatalf("odd_review_abandon unexpected (err=%v): %s", isErr, abOut)
+	}
+
+	// 4. Start another lineage, recover it via odd_review_recover, then start fresh and close/ack, then verify closed lineage cannot be abandoned/recovered.
+	start2Out, isErr := cli.callTool("odd_review_start", map[string]any{
+		"lenses":       []string{"risk"},
+		"lensesReason": "recover test",
+	})
+	if isErr {
+		t.Fatalf("odd_review_start 2 failed: %s", start2Out)
+	}
+	var start2 rdd.StartResult
+	_ = json.Unmarshal([]byte(start2Out), &start2)
+
+	recOut, isErr := cli.callTool("odd_review_recover", map[string]any{
+		"lineageId": start2.LineageID,
+		"reason":    "stale consent recovered",
+	})
+	if isErr || !strings.Contains(recOut, `"status": "recovered"`) {
+		t.Fatalf("odd_review_recover unexpected (err=%v): %s", isErr, recOut)
+	}
+
+	// Fresh start -> consent -> submit -> ack -> verify abandon/recover fail on closed/burned lineage.
+	start3Out, isErr := cli.callTool("odd_review_start", map[string]any{
+		"lenses":       []string{"risk"},
+		"lensesReason": "close and burn",
+	})
+	if isErr {
+		t.Fatalf("odd_review_start 3 failed: %s", start3Out)
+	}
+	var start3 rdd.StartResult
+	_ = json.Unmarshal([]byte(start3Out), &start3)
+	if _, isErr := cli.callTool("odd_review_consent", map[string]any{
+		"lineageId": start3.LineageID,
+		"answer":    "granted",
+	}); isErr {
+		t.Fatal("odd_review_consent 3 failed")
+	}
+	if _, isErr := cli.callTool("odd_review_submit", map[string]any{
+		"lineageId": start3.LineageID,
+		"role":      "risk",
+		"findings":  []any{},
+	}); isErr {
+		t.Fatal("odd_review_submit 3 failed")
+	}
+	if _, isErr := cli.callTool("odd_review_ack", map[string]any{
+		"lineageId": start3.LineageID,
+	}); isErr {
+		t.Fatal("odd_review_ack 3 failed")
+	}
+	if _, badErr := cli.callTool("odd_review_abandon", map[string]any{
+		"lineageId": start3.LineageID,
+		"reason":    "cannot abandon closed",
+	}); !badErr {
+		t.Fatal("expected odd_review_abandon on closed lineage to fail")
+	}
+	if _, badErr := cli.callTool("odd_review_recover", map[string]any{
+		"lineageId": start3.LineageID,
+		"reason":    "cannot recover closed",
+	}); !badErr {
+		t.Fatal("expected odd_review_recover on closed lineage to fail")
+	}
+
+	_ = inW.Close()
+	if err := <-serveDone; err != nil {
+		t.Fatalf("Serve error: %v", err)
+	}
+}
+

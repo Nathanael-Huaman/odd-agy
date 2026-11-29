@@ -2,6 +2,7 @@ package rdd
 
 import (
 	"crypto/rand"
+	"crypto/subtle"
 	"encoding/hex"
 	"encoding/json"
 	"errors"
@@ -25,10 +26,12 @@ const (
 
 type persistedLineage struct {
 	LineageStatus
-	BaseRef            string `json:"baseRef,omitempty"`
-	CommittedOnly      bool   `json:"committedOnly"`
-	RequestContextHash string `json:"requestContextHash,omitempty"`
-	ManifestFileSHA256 string `json:"manifestFileSha256"`
+	BaseRef            string   `json:"baseRef,omitempty"`
+	CommittedOnly      bool     `json:"committedOnly"`
+	UntrackedScope     string   `json:"untrackedScope,omitempty"`
+	IntendedUntracked  []string `json:"intendedUntracked,omitempty"`
+	RequestContextHash string   `json:"requestContextHash,omitempty"`
+	ManifestFileSHA256 string   `json:"manifestFileSha256"`
 }
 
 type consumedDigests struct {
@@ -94,7 +97,7 @@ func (e *Engine) Assess(req AssessRequest) (AssessResult, error) {
 	if err != nil {
 		return AssessResult{}, err
 	}
-	snap, err := collectCandidate(e.repoRoot, req.BaseRef, req.CommittedOnly)
+	snap, err := collectCandidate(e.repoRoot, req.BaseRef, req.CommittedOnly, req.UntrackedScope, req.IntendedUntracked)
 	if err != nil {
 		return AssessResult{}, err
 	}
@@ -147,6 +150,7 @@ func (e *Engine) Assess(req AssessRequest) (AssessResult, error) {
 		ReviewDue:           reviewDue,
 		ReviewDueReason:     reviewDueReason,
 		ChangedPaths:        snap.ChangedPaths,
+		UntrackedFiles:      snap.UntrackedFiles,
 		ChangedLines:        snap.ChangedLines,
 		IndependentVerifier: independentVerifier,
 		CandidateDigest:     snap.CandidateDigest,
@@ -180,7 +184,11 @@ func (e *Engine) Start(req StartRequest) (StartResult, error) {
 	if err != nil {
 		return StartResult{}, err
 	}
-	snap, err := collectCandidate(e.repoRoot, req.BaseRef, req.CommittedOnly)
+	normScope, normIntended, err := normalizeUntrackedSelection(e.repoRoot, req.UntrackedScope, req.IntendedUntracked)
+	if err != nil {
+		return StartResult{}, err
+	}
+	snap, err := collectCandidate(e.repoRoot, req.BaseRef, req.CommittedOnly, normScope, normIntended)
 	if err != nil {
 		return StartResult{}, err
 	}
@@ -204,10 +212,13 @@ func (e *Engine) Start(req StartRequest) (StartResult, error) {
 		return StartResult{}, err
 	}
 
-	manifest, manifestFileHash, err := freezeSnapshot(gitDir, lineageID, 1, req.BaseRef, req.CommittedOnly, lenses, lensesReason, reqCtxHash, reqCtxBytes, snap)
+	manifest, manifestFileHash, err := freezeSnapshot(gitDir, lineageID, 1, req.BaseRef, req.CommittedOnly, normScope, normIntended, lenses, lensesReason, reqCtxHash, reqCtxBytes, snap)
 	if err != nil {
 		return StartResult{}, err
 	}
+
+	forecast := e.buildForecast(lenses)
+	consentBinding := computeConsentBinding(lineageID, manifest.ManifestSHA256, snap.CandidateDigest)
 
 	now := nowUTC()
 	st := persistedLineage{
@@ -226,12 +237,16 @@ func (e *Engine) Start(req StartRequest) (StartResult, error) {
 			CorrectionBudget: defaultCorrectionBudget,
 			CorrectionsUsed:  0,
 			Authority:        AuthorityPending,
+			ConsentBinding:   consentBinding,
+			Forecast:         cloneForecast(&forecast),
 			NextAction:       "answer_consent",
 			CreatedAt:        now,
 			UpdatedAt:        now,
 		},
 		BaseRef:            req.BaseRef,
 		CommittedOnly:      req.CommittedOnly,
+		UntrackedScope:     normScope,
+		IntendedUntracked:  append([]string(nil), normIntended...),
 		RequestContextHash: reqCtxHash,
 		ManifestFileSHA256: manifestFileHash,
 	}
@@ -246,12 +261,20 @@ func (e *Engine) Start(req StartRequest) (StartResult, error) {
 		CandidateDigest: snap.CandidateDigest,
 		ConsentRequired: true,
 		ConsentPrompt:   fmt.Sprintf("Review lineage %s frozen (%d files, sha256=%s). Answer consent with \"granted\" or \"declined\".", lineageID, len(manifest.Files), manifest.ManifestSHA256),
+		ConsentBinding:  consentBinding,
+		Forecast:        cloneForecast(&forecast),
 		NextAction:      "answer_consent",
 	}, nil
 }
 
 // AnswerConsent records the human decision ("granted" or "declined") on a frozen lineage.
 func (e *Engine) AnswerConsent(lineageID, answer string) (LineageStatus, error) {
+	return e.AnswerConsentWithBinding(lineageID, answer, "")
+}
+
+// AnswerConsentWithBinding records the human decision ("granted" or "declined") on a frozen lineage,
+// verifying consentBinding in constant time when provided.
+func (e *Engine) AnswerConsentWithBinding(lineageID, answer, consentBinding string) (LineageStatus, error) {
 	e.mu.Lock()
 	defer e.mu.Unlock()
 
@@ -270,7 +293,13 @@ func (e *Engine) AnswerConsent(lineageID, answer string) (LineageStatus, error) 
 	if st.Status != StatusConsentRequired {
 		return LineageStatus{}, fmt.Errorf("lineage %s is in status %q, expected %q", lineageID, st.Status, StatusConsentRequired)
 	}
+	if consentBinding != "" {
+		if st.ConsentBinding == "" || subtle.ConstantTimeCompare([]byte(consentBinding), []byte(st.ConsentBinding)) != 1 {
+			return LineageStatus{}, fmt.Errorf("consentBinding mismatch or stale for lineage %s", lineageID)
+		}
+	}
 
+	st.ConsentBinding = ""
 	if answer == "declined" {
 		st.Status = StatusDeclined
 		st.NextAction = "none"
@@ -465,7 +494,7 @@ func (e *Engine) ApplyCorrection(lineageID string) (LineageStatus, error) {
 		return LineageStatus{}, fmt.Errorf("correction budget exhausted (%d/%d)", st.CorrectionsUsed, st.CorrectionBudget)
 	}
 
-	snap, err := collectCandidate(e.repoRoot, st.BaseRef, st.CommittedOnly)
+	snap, err := collectCandidate(e.repoRoot, st.BaseRef, st.CommittedOnly, st.UntrackedScope, st.IntendedUntracked)
 	if err != nil {
 		return LineageStatus{}, err
 	}
@@ -484,7 +513,7 @@ func (e *Engine) ApplyCorrection(lineageID string) (LineageStatus, error) {
 		}
 	}
 
-	manifest, manifestFileHash, err := freezeSnapshot(gitDir, lineageID, nextRev, st.BaseRef, st.CommittedOnly, st.Lenses, st.LensesReason, st.RequestContextHash, reqCtxBytes, snap)
+	manifest, manifestFileHash, err := freezeSnapshot(gitDir, lineageID, nextRev, st.BaseRef, st.CommittedOnly, st.UntrackedScope, st.IntendedUntracked, st.Lenses, st.LensesReason, st.RequestContextHash, reqCtxBytes, snap)
 	if err != nil {
 		return LineageStatus{}, err
 	}
@@ -563,6 +592,258 @@ func (e *Engine) Ack(lineageID string) (AckResult, error) {
 		CandidateDigest: st.CandidateDigest,
 		DeliveryPolicy:  DeliveryPolicyOrdinary,
 	}, nil
+}
+
+// Abandon marks a non-closed, non-burned lineage as abandoned with an audited reason.
+func (e *Engine) Abandon(lineageID, reason string) (AbandonResult, error) {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+
+	if err := validateLineageID(lineageID); err != nil {
+		return AbandonResult{}, err
+	}
+	trimmedReason := strings.TrimSpace(reason)
+	if trimmedReason == "" {
+		return AbandonResult{}, errors.New("abandon reason must not be empty")
+	}
+
+	gitDir, err := resolveGitDir(e.repoRoot)
+	if err != nil {
+		return AbandonResult{}, err
+	}
+	burned, err := e.isLineageBurned(gitDir, lineageID)
+	if err != nil {
+		return AbandonResult{}, err
+	}
+	if burned {
+		return AbandonResult{}, fmt.Errorf("cannot abandon burned lineage %s", lineageID)
+	}
+	st, err := loadLineage(gitDir, lineageID)
+	if err != nil {
+		return AbandonResult{}, err
+	}
+	if st.Status == StatusClosed || st.Authority == AuthorityBurned {
+		return AbandonResult{}, fmt.Errorf("cannot abandon closed/burned lineage %s", lineageID)
+	}
+	if st.Status == StatusAbandoned || st.Status == StatusRecovered {
+		return AbandonResult{}, fmt.Errorf("lineage %s is already in status %q", lineageID, st.Status)
+	}
+
+	prevStatus := st.Status
+	now := nowUTC()
+	st.MaintenanceHistory = append(st.MaintenanceHistory, MaintenanceEvent{
+		Action:         "abandon",
+		PreviousStatus: prevStatus,
+		Reason:         trimmedReason,
+		AuditedAt:      now,
+	})
+	st.Status = StatusAbandoned
+	st.Authority = AuthorityAbandoned
+	st.ConsentBinding = ""
+	st.NextAction = "start_fresh"
+	st.UpdatedAt = now
+
+	if err := saveLineage(gitDir, st); err != nil {
+		return AbandonResult{}, err
+	}
+
+	return AbandonResult{
+		LineageID:      lineageID,
+		PreviousStatus: prevStatus,
+		Status:         StatusAbandoned,
+		Authority:      AuthorityAbandoned,
+		Reason:         trimmedReason,
+		AuditedAt:      now,
+	}, nil
+}
+
+// Recover audits and releases a stale, corrupted, or missing-snapshot lineage as recovered
+// so a fresh odd_review_start can proceed. Closed/burned lineages cannot be recovered.
+func (e *Engine) Recover(lineageID, reason string) (RecoverResult, error) {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+
+	if err := validateLineageID(lineageID); err != nil {
+		return RecoverResult{}, err
+	}
+	trimmedReason := strings.TrimSpace(reason)
+	if trimmedReason == "" {
+		return RecoverResult{}, errors.New("recover reason must not be empty")
+	}
+
+	gitDir, err := resolveGitDir(e.repoRoot)
+	if err != nil {
+		return RecoverResult{}, err
+	}
+	burned, err := e.isLineageBurned(gitDir, lineageID)
+	if err != nil {
+		return RecoverResult{}, err
+	}
+	if burned {
+		return RecoverResult{}, fmt.Errorf("cannot recover burned lineage %s", lineageID)
+	}
+
+	linPath := lineagePath(gitDir, lineageID)
+	candDir := candidateDir(gitDir, lineageID)
+	var issues []string
+	var st persistedLineage
+	prevStatus := "unknown"
+
+	rawBytes, readErr := os.ReadFile(linPath)
+	if readErr != nil {
+		if errors.Is(readErr, os.ErrNotExist) {
+			if _, candErr := os.Stat(candDir); candErr != nil {
+				return RecoverResult{}, fmt.Errorf("load lineage %s: %w", lineageID, readErr)
+			}
+			issues = append(issues, "missing lineage state file; orphaned snapshot directory exists")
+			prevStatus = "missing_state"
+			st = persistedLineage{
+				LineageStatus: LineageStatus{
+					LineageID:       lineageID,
+					PendingLenses:   []string{},
+					CompletedLenses: []string{},
+					Advisories:      []Finding{},
+					Blockers:        []Finding{},
+				},
+			}
+		} else {
+			return RecoverResult{}, fmt.Errorf("read lineage %s: %w", lineageID, readErr)
+		}
+	} else if unmarshalErr := json.Unmarshal(rawBytes, &st); unmarshalErr != nil {
+		issues = append(issues, fmt.Sprintf("corrupt lineage state JSON: %v", unmarshalErr))
+		prevStatus = "corrupt"
+		st = persistedLineage{
+			LineageStatus: LineageStatus{
+				LineageID:       lineageID,
+				PendingLenses:   []string{},
+				CompletedLenses: []string{},
+				Advisories:      []Finding{},
+				Blockers:        []Finding{},
+			},
+		}
+		if _, candErr := os.Stat(candDir); candErr != nil {
+			issues = append(issues, fmt.Sprintf("missing or unreadable snapshot directory: %v", candErr))
+		}
+	} else {
+		if st.Status == StatusClosed || st.Authority == AuthorityBurned {
+			return RecoverResult{}, fmt.Errorf("cannot recover closed/burned lineage %s", lineageID)
+		}
+		prevStatus = st.Status
+		if _, candErr := os.Stat(candDir); candErr != nil {
+			issues = append(issues, fmt.Sprintf("missing or unreadable snapshot directory: %v", candErr))
+		} else if _, verifyErr := loadAndVerifyManifest(gitDir, st); verifyErr != nil {
+			issues = append(issues, fmt.Sprintf("snapshot verification failed: %v", verifyErr))
+		}
+		if st.Status != StatusClosed && st.Status != StatusDeclined && st.Status != StatusAbandoned && st.Status != StatusRecovered {
+			issues = append(issues, fmt.Sprintf("stale non-terminal status %q", st.Status))
+		}
+		if len(issues) == 0 && (st.Status == StatusAbandoned || st.Status == StatusRecovered) {
+			return RecoverResult{}, fmt.Errorf("lineage %s is already terminal (%s) with no integrity issues", lineageID, st.Status)
+		}
+	}
+
+	now := nowUTC()
+	st.LineageID = lineageID
+	if st.CreatedAt == "" {
+		st.CreatedAt = now
+	}
+	st.MaintenanceHistory = append(st.MaintenanceHistory, MaintenanceEvent{
+		Action:         "recover",
+		PreviousStatus: prevStatus,
+		Reason:         trimmedReason,
+		AuditedAt:      now,
+		Issues:         append([]string(nil), issues...),
+	})
+	st.Status = StatusRecovered
+	st.Authority = AuthorityRecovered
+	st.ConsentBinding = ""
+	st.NextAction = "start_fresh"
+	st.UpdatedAt = now
+
+	if err := saveLineage(gitDir, st); err != nil {
+		return RecoverResult{}, err
+	}
+
+	return RecoverResult{
+		LineageID:      lineageID,
+		PreviousStatus: prevStatus,
+		Status:         StatusRecovered,
+		Authority:      AuthorityRecovered,
+		Reason:         trimmedReason,
+		AuditedAt:      now,
+		Issues:         issues,
+	}, nil
+}
+
+func (e *Engine) buildForecast(lenses []string) ReviewForecast {
+	profs, err := config.LoadProfiles(e.repoRoot)
+	var pf config.ProfileConfig
+	var hasPF bool
+	if err == nil {
+		pf, hasPF = profs.Profiles[profs.ActiveProfile]
+	}
+
+	external := make([]string, 0)
+	native := make([]string, 0, len(lenses))
+	for _, lens := range lenses {
+		role := "review-" + lens
+		if hasPF {
+			if ra, ok := pf.Roles[role]; ok && ra.Runtime == config.RuntimeExternalMCP {
+				external = append(external, lens)
+				continue
+			}
+		}
+		native = append(native, lens)
+	}
+
+	return ReviewForecast{
+		Lenses:             append([]string(nil), lenses...),
+		EstimatedModelRuns: len(lenses),
+		ExternalLenses:     external,
+		NativeLenses:       native,
+		Horizon:            "bounded",
+	}
+}
+
+func computeConsentBinding(lineageID, manifestSHA256, candidateDigest string) string {
+	return "sha256:" + sha256Hex([]byte(lineageID+"|"+manifestSHA256+"|"+candidateDigest))
+}
+
+func nonNilStrings(in []string) []string {
+	out := make([]string, len(in))
+	copy(out, in)
+	return out
+}
+
+func cloneForecast(f *ReviewForecast) *ReviewForecast {
+	if f == nil {
+		return nil
+	}
+	cp := *f
+	cp.Lenses = nonNilStrings(f.Lenses)
+	cp.ExternalLenses = nonNilStrings(f.ExternalLenses)
+	cp.NativeLenses = nonNilStrings(f.NativeLenses)
+	return &cp
+}
+
+func (e *Engine) isLineageBurned(gitDir, lineageID string) (bool, error) {
+	data, err := os.ReadFile(consumedPath(gitDir))
+	if err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			return false, nil
+		}
+		return false, fmt.Errorf("read consumed digests: %w", err)
+	}
+	var c consumedDigests
+	if err := json.Unmarshal(data, &c); err != nil {
+		return false, fmt.Errorf("parse consumed digests: %w", err)
+	}
+	for _, burnedID := range c.Digests {
+		if burnedID == lineageID {
+			return true, nil
+		}
+	}
+	return false, nil
 }
 
 func validateEscalation(esc *Escalation) error {
@@ -709,6 +990,8 @@ func freezeSnapshot(
 	revision int,
 	baseRef string,
 	committedOnly bool,
+	untrackedScope string,
+	intendedUntracked []string,
 	lenses []string,
 	lensesReason string,
 	reqCtxHash string,
@@ -773,6 +1056,8 @@ func freezeSnapshot(
 		Revision:           revision,
 		BaseRef:            baseRef,
 		CommittedOnly:      committedOnly,
+		UntrackedScope:     untrackedScope,
+		IntendedUntracked:  append([]string(nil), intendedUntracked...),
 		Lenses:             append([]string(nil), lenses...),
 		LensesReason:       lensesReason,
 		RequestContextHash: reqCtxHash,
@@ -918,9 +1203,21 @@ func consumedPath(gitDir string) string {
 	return filepath.Join(gitDir, "odd-agy", "rdd", "consumed-digests.json")
 }
 
+func validateLineageID(lineageID string) error {
+	if strings.TrimSpace(lineageID) == "" ||
+		strings.TrimSpace(lineageID) != lineageID ||
+		lineageID == "." ||
+		strings.ContainsRune(lineageID, 0) ||
+		strings.Contains(lineageID, "..") ||
+		strings.ContainsAny(lineageID, "/\\") {
+		return fmt.Errorf("invalid lineageId %q", lineageID)
+	}
+	return nil
+}
+
 func loadLineage(gitDir, lineageID string) (persistedLineage, error) {
-	if strings.TrimSpace(lineageID) == "" || strings.Contains(lineageID, "..") || strings.ContainsAny(lineageID, "/\\") {
-		return persistedLineage{}, fmt.Errorf("invalid lineageId %q", lineageID)
+	if err := validateLineageID(lineageID); err != nil {
+		return persistedLineage{}, err
 	}
 	data, err := os.ReadFile(lineagePath(gitDir, lineageID))
 	if err != nil {
@@ -1039,6 +1336,17 @@ func cloneStatus(st LineageStatus) LineageStatus {
 	out.Blockers = append([]Finding(nil), st.Blockers...)
 	if st.RefuterVerdicts != nil {
 		out.RefuterVerdicts = append([]RefuterVerdict(nil), st.RefuterVerdicts...)
+	}
+	out.Forecast = cloneForecast(st.Forecast)
+	if st.MaintenanceHistory != nil {
+		hist := make([]MaintenanceEvent, len(st.MaintenanceHistory))
+		for i, ev := range st.MaintenanceHistory {
+			hist[i] = ev
+			if ev.Issues != nil {
+				hist[i].Issues = append([]string(nil), ev.Issues...)
+			}
+		}
+		out.MaintenanceHistory = hist
 	}
 	return out
 }
