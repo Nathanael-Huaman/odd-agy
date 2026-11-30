@@ -17,6 +17,7 @@ import (
 	"github.com/Nathanael-Huaman/odd-agy/internal/assets"
 	"github.com/Nathanael-Huaman/odd-agy/internal/config"
 	"github.com/Nathanael-Huaman/odd-agy/internal/installer"
+	"github.com/Nathanael-Huaman/odd-agy/internal/sidebar"
 	"github.com/Nathanael-Huaman/odd-agy/internal/version"
 )
 
@@ -2327,4 +2328,121 @@ func TestStatuslineCheckPriceCommand(t *testing.T) {
 		}
 	}
 }
+
+func TestSidebarCommand(t *testing.T) {
+	dir := t.TempDir()
+	fakeHome := t.TempDir()
+	t.Setenv("HOME", fakeHome)
+	t.Setenv("NO_COLOR", "")
+
+	code, _, errOut := runCLI(t, dir, "init", "--profile=agy-oauth")
+	if code != 0 || errOut != "" {
+		t.Fatalf("init => code=%d err=%q", code, errOut)
+	}
+
+	sessionUUID := "11111111-2222-3333-4444-555555555555"
+
+	// 1. --once --no-color renders clean frame with zero ANSI escapes
+	code, out, errOut := runCLI(t, dir, "sidebar", "--once", "--no-color", "--width", "40", "--session", sessionUUID, "--interval", "500ms")
+	if code != 0 || errOut != "" {
+		t.Fatalf("sidebar --once => code=%d out=%q err=%q", code, out, errOut)
+	}
+	if strings.Contains(out, "\x1b[") {
+		t.Fatalf("sidebar --once --no-color emitted ANSI escapes:\n%q", out)
+	}
+	for _, want := range []string{"AGENTS", "CHANGES", "TASKS & RDD", "STATS", "INTEGRATIONS", "agy-oauth"} {
+		if !strings.Contains(out, want) {
+			t.Fatalf("sidebar --once missing %q:\n%s", want, out)
+		}
+	}
+
+	// 2. NO_COLOR env var honored by --once
+	t.Setenv("NO_COLOR", "1")
+	code, out, errOut = runCLI(t, dir, "sidebar", "--once")
+	if code != 0 || errOut != "" {
+		t.Fatalf("sidebar --once with NO_COLOR => code=%d err=%q", code, errOut)
+	}
+	if strings.Contains(out, "\x1b[") {
+		t.Fatalf("sidebar --once with NO_COLOR emitted ANSI escapes:\n%q", out)
+	}
+	t.Setenv("NO_COLOR", "")
+
+	// 3. --json outputs valid pretty JSON Snapshot
+	code, out, errOut = runCLI(t, dir, "sidebar", "--json", "--session="+sessionUUID)
+	if code != 0 || errOut != "" {
+		t.Fatalf("sidebar --json => code=%d out=%q err=%q", code, out, errOut)
+	}
+	var snap sidebar.Snapshot
+	if err := json.Unmarshal([]byte(out), &snap); err != nil {
+		t.Fatalf("sidebar --json invalid JSON: %v\n%s", err, out)
+	}
+	if !snap.IsODDWorkspace || snap.ActiveProfile != "agy-oauth" || snap.Stats.SessionID != sessionUUID {
+		t.Fatalf("unexpected sidebar --json snapshot: %+v", snap)
+	}
+
+	// 4. Invalid --session UUID rejected with exitUsage
+	for _, args := range [][]string{
+		{"sidebar", "--session", "not-a-uuid"},
+		{"sidebar", "--session=../bad"},
+		{"sidebar", "--session"},
+	} {
+		code, _, errOut = runCLI(t, dir, args...)
+		if code != exitUsage || errOut == "" {
+			t.Fatalf("args %v => code=%d err=%q, want exitUsage", args, code, errOut)
+		}
+	}
+
+	// 5. Invalid --interval duration rejected with exitUsage
+	for _, args := range [][]string{
+		{"sidebar", "--interval", "bogus"},
+		{"sidebar", "--interval=0s"},
+		{"sidebar", "--interval=-1s"},
+		{"sidebar", "--interval"},
+	} {
+		code, _, errOut = runCLI(t, dir, args...)
+		if code != exitUsage || errOut == "" {
+			t.Fatalf("args %v => code=%d err=%q, want exitUsage", args, code, errOut)
+		}
+	}
+
+	// 6. Unknown flags, invalid width, positional args, conflicting --once --json rejected with exitUsage
+	for _, args := range [][]string{
+		{"sidebar", "--bogus"},
+		{"sidebar", "positional"},
+		{"sidebar", "--width", "abc"},
+		{"sidebar", "--width=0"},
+		{"sidebar", "--width"},
+		{"sidebar", "--once", "--json"},
+	} {
+		code, _, errOut = runCLI(t, dir, args...)
+		if code != exitUsage || errOut == "" {
+			t.Fatalf("args %v => code=%d err=%q, want exitUsage", args, code, errOut)
+		}
+	}
+
+	// 7. Interactive mode calls runSidebarTUI with parsed options
+	origSidebar := runSidebarTUI
+	defer func() { runSidebarTUI = origSidebar }()
+	var gotOpts sidebar.TUIOptions
+	called := false
+	runSidebarTUI = func(opts sidebar.TUIOptions) error {
+		called = true
+		gotOpts = opts
+		return nil
+	}
+	code, _, errOut = runCLI(t, dir, "sidebar", "--session", sessionUUID, "--interval=750ms", "--no-color")
+	if code != 0 || errOut != "" || !called {
+		t.Fatalf("interactive sidebar => code=%d err=%q called=%t", code, errOut, called)
+	}
+	if gotOpts.Workspace != dir || gotOpts.SessionID != sessionUUID || gotOpts.Interval.Milliseconds() != 750 || !gotOpts.NoColor {
+		t.Fatalf("unexpected TUIOptions passed to runSidebarTUI: %+v", gotOpts)
+	}
+
+	// 8. --help contains sidebar
+	code, helpOut, _ := runCLI(t, dir, "--help")
+	if code != 0 || !strings.Contains(helpOut, "sidebar") {
+		t.Fatalf("help output missing sidebar:\n%s", helpOut)
+	}
+}
+
 

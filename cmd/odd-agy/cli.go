@@ -2,6 +2,7 @@ package main
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
@@ -12,12 +13,14 @@ import (
 	"sort"
 	"strconv"
 	"strings"
+	"time"
 
 	"github.com/Nathanael-Huaman/odd-agy/internal/config"
 	"github.com/Nathanael-Huaman/odd-agy/internal/hooks"
 	"github.com/Nathanael-Huaman/odd-agy/internal/installer"
 	"github.com/Nathanael-Huaman/odd-agy/internal/llm"
 	"github.com/Nathanael-Huaman/odd-agy/internal/mcp"
+	"github.com/Nathanael-Huaman/odd-agy/internal/sidebar"
 	"github.com/Nathanael-Huaman/odd-agy/internal/statusline"
 	"github.com/Nathanael-Huaman/odd-agy/internal/tui"
 	"github.com/Nathanael-Huaman/odd-agy/internal/upstream"
@@ -32,6 +35,7 @@ const (
 
 var (
 	runTUI         = tui.Run
+	runSidebarTUI  = sidebar.Run
 	lookPath       = exec.LookPath
 	runExternalCmd = func(dir string, stdin io.Reader, stdout, stderr io.Writer, name string, args ...string) int {
 		cmd := exec.Command(name, args...)
@@ -127,6 +131,8 @@ func RunWithIO(args []string, stdin io.Reader, stdout, stderr io.Writer, cwd str
 		return runUpstream(rest, stdout, stderr, targetCwd)
 	case "statusline":
 		return runStatusline(rest, stdin, stdout, stderr, targetCwd)
+	case "sidebar":
+		return runSidebar(rest, stdout, stderr, targetCwd)
 	default:
 		fmt.Fprintf(stderr, "odd-agy: unknown command %q (run 'odd-agy --help' for usage)\n", cmd)
 		return exitUsage
@@ -1253,6 +1259,111 @@ func runStatusline(args []string, stdin io.Reader, stdout, stderr io.Writer, cwd
 	return exitOK
 }
 
+func runSidebar(args []string, stdout, stderr io.Writer, cwd string) int {
+	opts := sidebar.TUIOptions{
+		Workspace: cwd,
+		Interval:  time.Second,
+		NoColor:   os.Getenv("NO_COLOR") != "",
+	}
+	once := false
+	jsonMode := false
+	width := 42
+
+	for i := 0; i < len(args); i++ {
+		arg := args[i]
+		switch arg {
+		case "--once":
+			once = true
+			continue
+		case "--json":
+			jsonMode = true
+			continue
+		case "--no-color":
+			opts.NoColor = true
+			continue
+		}
+		if val, nextIdx, matched, err := parseValueFlag(args, i, "--session"); matched {
+			if err != nil {
+				fmt.Fprintf(stderr, "odd-agy sidebar: %v\n", err)
+				return exitUsage
+			}
+			if !sidebar.IsValidUUID(val) {
+				fmt.Fprintf(stderr, "odd-agy sidebar: invalid --session UUID %q\n", installer.SanitizeDisplay(val))
+				return exitUsage
+			}
+			opts.SessionID = val
+			i = nextIdx
+			continue
+		}
+		if val, nextIdx, matched, err := parseValueFlag(args, i, "--interval"); matched {
+			if err != nil {
+				fmt.Fprintf(stderr, "odd-agy sidebar: %v\n", err)
+				return exitUsage
+			}
+			d, err := time.ParseDuration(val)
+			if err != nil || d <= 0 {
+				fmt.Fprintf(stderr, "odd-agy sidebar: invalid --interval duration %q (must be > 0, e.g. 1s or 500ms)\n", installer.SanitizeDisplay(val))
+				return exitUsage
+			}
+			opts.Interval = d
+			i = nextIdx
+			continue
+		}
+		if val, nextIdx, matched, err := parseValueFlag(args, i, "--width"); matched {
+			if err != nil {
+				fmt.Fprintf(stderr, "odd-agy sidebar: %v\n", err)
+				return exitUsage
+			}
+			w, err := strconv.Atoi(val)
+			if err != nil || w <= 0 {
+				fmt.Fprintf(stderr, "odd-agy sidebar: invalid --width %q (must be a positive integer)\n", installer.SanitizeDisplay(val))
+				return exitUsage
+			}
+			width = w
+			i = nextIdx
+			continue
+		}
+		fmt.Fprintf(stderr, "odd-agy sidebar: unknown or unexpected argument %q\n", installer.SanitizeDisplay(arg))
+		return exitUsage
+	}
+
+	if once && jsonMode {
+		fmt.Fprintf(stderr, "odd-agy sidebar: --once and --json cannot be used together\n")
+		return exitUsage
+	}
+
+	if jsonMode {
+		snap := sidebar.Collect(cwd, sidebar.CollectOptions{
+			SessionID:      opts.SessionID,
+			IncludeGitDiff: true,
+		})
+		enc := json.NewEncoder(stdout)
+		enc.SetIndent("", "  ")
+		if err := enc.Encode(snap); err != nil {
+			fmt.Fprintf(stderr, "odd-agy sidebar: encode json: %v\n", err)
+			return exitError
+		}
+		return exitOK
+	}
+
+	if once {
+		out := sidebar.RenderOnce(cwd, opts, width)
+		if out != "" {
+			if !strings.HasSuffix(out, "\n") {
+				out += "\n"
+			}
+			fmt.Fprint(stdout, out)
+		}
+		return exitOK
+	}
+
+	if err := runSidebarTUI(opts); err != nil {
+		fmt.Fprintf(stderr, "odd-agy sidebar: %v\n", err)
+		return exitError
+	}
+	return exitOK
+}
+
 func formatUSDPer1M(v float64) string {
 	if math.Abs(v*100-math.Round(v*100)) < 1e-9 {
 		return fmt.Sprintf("%.2f", v)
@@ -1301,6 +1412,8 @@ Commands:
                                             Sync model pricing catalog into odd-agy-prices.json (preserves user overrides)
   statusline check-price <model>            Inspect exact pricing tariff resolution for a model name or ID
   statusline [--title] [--no-color]         Render compact statusline (or plain-text window title) from agy stdin JSON
+  sidebar [--session=<uuid>] [--interval=<dur>] [--once] [--json] [--width=<n>] [--no-color]
+                                            Launch live Bubbletea workspace sidebar TUI (or render single frame / JSON)
   upstream check [--lock=...] [--source-dir=...] [--ref=...]
                                             Check tracked Gentle Shell/AI upstream drift
   upstream sync [--ref=...] [--lock=...] [--source-dir=...]
