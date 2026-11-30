@@ -1410,3 +1410,39 @@ func TestSidebarChangesSingularAndUntrackedAndTasksLayout(t *testing.T) {
 		}
 	}
 }
+
+// TestSidebarMouseMotionIsNoOp verifies that hover/drag motion events cannot
+// move the cursor, fold a section, or scroll the viewport.
+func TestSidebarMouseMotionIsNoOp(t *testing.T) {
+	m := Model{
+		width:        defaultSidebarWidth,
+		height:       20,
+		cursor:       2,
+		scrollOffset: 3,
+	}
+	m.collapsed[secChanges] = true
+
+	beforeCursor := m.cursor
+	beforeCollapsed := m.collapsed
+	beforeOffset := m.scrollOffset
+
+	for _, btn := range []tea.MouseButton{tea.MouseButtonLeft, tea.MouseButtonWheelDown, tea.MouseButtonWheelUp} {
+		next, cmd := m.Update(tea.MouseMsg{Button: btn, Action: tea.MouseActionMotion, X: 2, Y: 2})
+		updated, ok := next.(Model)
+		if !ok {
+			t.Fatalf("Update returned %T, want sidebar.Model", next)
+		}
+		if cmd != nil {
+			t.Fatalf("mouse motion (button %v) returned a non-nil cmd", btn)
+		}
+		if updated.cursor != beforeCursor {
+			t.Fatalf("mouse motion (button %v) moved cursor: %d -> %d", btn, beforeCursor, updated.cursor)
+		}
+		if updated.collapsed != beforeCollapsed {
+			t.Fatalf("mouse motion (button %v) changed collapsed: %v -> %v", btn, beforeCollapsed, updated.collapsed)
+		}
+		if updated.scrollOffset != beforeOffset {
+			t.Fatalf("mouse motion (button %v) changed scrollOffset: %d -> %d", btn, beforeOffset, updated.scrollOffset)
+		}
+	}
+}

@@ -1004,3 +1004,116 @@ func TestCheckExternalProvidersBaseURLEnvLoopback(t *testing.T) {
 		t.Fatal("missing 9router integration item")
 	})
 }
+
+// TestCollectLiveSessionFallbackSymmetryAndIntermediateDirSymlinks is the
+// regression test for git-anchored live-session reads: when the git-local
+// bridge file is absent the ODD-root fallback must still be used, while any
+// symlinked intermediate directory must never be followed out of the workspace.
+func TestCollectLiveSessionFallbackSymmetryAndIntermediateDirSymlinks(t *testing.T) {
+	writeLive := func(t *testing.T, path, state string, usedPct float64) {
+		t.Helper()
+		if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		usedPctCopy := usedPct
+		payload := statusline.LiveSessionState{
+			ConversationID: "aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee",
+			AgentState:     state,
+			UpdatedAt:      time.Now().UTC().Format(time.RFC3339),
+			ContextWindow: &statusline.ContextWindowInfo{
+				UsedPercentage:    &usedPctCopy,
+				ContextWindowSize: 200000,
+			},
+		}
+		data, err := json.Marshal(payload)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(path, data, 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	t.Run("git_local_bridge_missing_falls_back_to_odd_state", func(t *testing.T) {
+		repo := t.TempDir()
+		// Fake .git directory: no HEAD and no .git/odd-agy/live-session.json.
+		if err := os.MkdirAll(filepath.Join(repo, ".git"), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		oddDir := filepath.Join(repo, ".agents", "odd")
+		if err := os.MkdirAll(filepath.Join(oddDir, ".state"), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(oddDir, "config.json"), []byte(`{"delegationMode":"full-delegation","rddEnabled":true}`), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		writeLive(t, filepath.Join(oddDir, ".state", "live-session.json"), "working", 25.0)
+
+		snap := Collect(repo, CollectOptions{HomeDir: t.TempDir(), IncludeGitDiff: false})
+		if !snap.IsODDWorkspace {
+			t.Fatalf("expected IsODDWorkspace = true, got snapshot %+v", snap)
+		}
+		if snap.Agents.State != "working" {
+			t.Fatalf("Agents.State = %q, want %q (ODD-state fallback not read)", snap.Agents.State, "working")
+		}
+		if snap.Stats.ContextUsedPct == nil || math.Abs(*snap.Stats.ContextUsedPct-25.0) > 0.001 {
+			t.Fatalf("Stats.ContextUsedPct = %v, want ~25", snap.Stats.ContextUsedPct)
+		}
+	})
+
+	t.Run("symlinked_intermediate_dirs_are_rejected", func(t *testing.T) {
+		outside := t.TempDir()
+		// Populate the outside directory trees that must never be read.
+		writeLive(t, filepath.Join(outside, "odd", ".state", "live-session.json"), "outside-state", 99.0)
+		if err := os.WriteFile(filepath.Join(outside, "odd", "config.json"), []byte(`{"delegationMode":"outside-mode","rddEnabled":true}`), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.MkdirAll(filepath.Join(outside, "engram"), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(outside, "engram", "config.json"), []byte(`{"project_name":"outside-project"}`), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.MkdirAll(filepath.Join(outside, "lineages"), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(outside, "lineages", "lin.json"), []byte(`{"status":"blocked","authority":"user","blockers":[{}]}`), 0o644); err != nil {
+			t.Fatal(err)
+		}
+
+		repo := t.TempDir()
+		if err := os.MkdirAll(filepath.Join(repo, ".git", "odd-agy", "rdd"), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		agentsDir := filepath.Join(repo, ".agents")
+		if err := os.MkdirAll(agentsDir, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		// Symlinked intermediates: .agents/odd, .engram, .git/odd-agy/rdd/lineages.
+		if err := os.Symlink(filepath.Join(outside, "odd"), filepath.Join(agentsDir, "odd")); err != nil {
+			t.Skipf("symlinks unsupported on this platform: %v", err)
+		}
+		if err := os.Symlink(filepath.Join(outside, "engram"), filepath.Join(repo, ".engram")); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Symlink(filepath.Join(outside, "lineages"), filepath.Join(repo, ".git", "odd-agy", "rdd", "lineages")); err != nil {
+			t.Fatal(err)
+		}
+
+		snap := Collect(repo, CollectOptions{HomeDir: t.TempDir(), IncludeGitDiff: false})
+		if snap.Agents.State == "outside-state" {
+			t.Fatal("Collect followed a symlinked intermediate dir to read live-session.json")
+		}
+		if snap.DelegationMode == "outside-mode" {
+			t.Fatal("Collect followed a symlinked intermediate dir to read odd config.json")
+		}
+		if snap.Tasks.RDDBlockers != 0 || snap.Tasks.RDDStatus != "" {
+			t.Fatalf("Collect read RDD lineages through a symlinked dir: %+v", snap.Tasks)
+		}
+		for _, it := range snap.Integrations.Items {
+			if strings.Contains(it.Detail, "outside-project") {
+				t.Fatalf("engram integration leaked outside metadata through symlinked .engram: %+v", it)
+			}
+		}
+	})
+}

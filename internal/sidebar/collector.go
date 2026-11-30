@@ -29,6 +29,7 @@ const (
 	maxDisplayedFiles     = 25
 	maxRecentExternal     = 3
 	recentExternalWindow  = 30 * time.Minute
+	gitWaitDelay          = 500 * time.Millisecond
 )
 
 var gitCommandTimeout = 2 * time.Second
@@ -141,7 +142,7 @@ func Collect(workspace string, opts CollectOptions) Snapshot {
 		}
 	}
 
-	live, hasLive := readLiveSessionFile(statusline.LiveSessionPath(gitDir, oddRoot))
+	live, hasLive := readLiveSessionForWorkspace(gitDir, oddRoot)
 	explicitSession := statusline.SanitizeText(opts.SessionID)
 	liveMatchesSession := hasLive && (explicitSession == "" || strings.EqualFold(statusline.SanitizeText(live.ConversationID), explicitSession))
 
@@ -201,8 +202,7 @@ func Collect(workspace string, opts CollectOptions) Snapshot {
 }
 
 func readODDConfigFile(oddRoot string) (rawODDConfig, bool) {
-	p := filepath.Join(oddRoot, ".agents", "odd", "config.json")
-	data, err := readRegularBoundedFile(p, maxCollectorReadBytes)
+	data, err := readRegularBoundedFileUnder(oddRoot, maxCollectorReadBytes, ".agents", "odd", "config.json")
 	if err != nil {
 		return rawODDConfig{}, false
 	}
@@ -214,8 +214,7 @@ func readODDConfigFile(oddRoot string) (rawODDConfig, bool) {
 }
 
 func readProfilesFile(oddRoot string) (config.ProfilesConfig, bool) {
-	p := filepath.Join(oddRoot, ".agents", "odd", "profiles.json")
-	data, err := readRegularBoundedFile(p, maxCollectorReadBytes)
+	data, err := readRegularBoundedFileUnder(oddRoot, maxCollectorReadBytes, ".agents", "odd", "profiles.json")
 	if err != nil {
 		return config.ProfilesConfig{}, false
 	}
@@ -226,11 +225,22 @@ func readProfilesFile(oddRoot string) (config.ProfilesConfig, bool) {
 	return profs, true
 }
 
-func readLiveSessionFile(path string) (statusline.LiveSessionState, bool) {
-	if path == "" {
-		return statusline.LiveSessionState{}, false
+func readLiveSessionForWorkspace(gitDir, oddRoot string) (statusline.LiveSessionState, bool) {
+	if strings.TrimSpace(gitDir) != "" {
+		if st, ok := readLiveSessionUnder(gitDir, "odd-agy", "live-session.json"); ok {
+			return st, true
+		}
 	}
-	data, err := readRegularBoundedFile(path, maxCollectorReadBytes)
+	if strings.TrimSpace(oddRoot) != "" {
+		if st, ok := readLiveSessionUnder(oddRoot, ".agents", "odd", ".state", "live-session.json"); ok {
+			return st, true
+		}
+	}
+	return statusline.LiveSessionState{}, false
+}
+
+func readLiveSessionUnder(baseDir string, relParts ...string) (statusline.LiveSessionState, bool) {
+	data, err := readRegularBoundedFileUnder(baseDir, maxCollectorReadBytes, relParts...)
 	if err != nil || len(data) == 0 {
 		return statusline.LiveSessionState{}, false
 	}
@@ -243,23 +253,17 @@ func readLiveSessionFile(path string) (statusline.LiveSessionState, bool) {
 
 func collectExternalTasks(gitDir, oddRoot string, now time.Time) []ExternalTaskEntry {
 	var dirs []string
-	if gitDir != "" {
-		dirs = append(dirs, filepath.Join(gitDir, "odd-agy", "tasks"))
+	if d, ok := isRealDirChain(gitDir, "odd-agy", "tasks"); ok {
+		dirs = append(dirs, d)
 	}
-	if oddRoot != "" {
-		dirs = append(dirs, filepath.Join(oddRoot, ".agents", "odd", ".state", "tasks"))
+	if d, ok := isRealDirChain(oddRoot, ".agents", "odd", ".state", "tasks"); ok {
+		dirs = append(dirs, d)
 	}
 
-	var tasksDir string
-	for _, d := range dirs {
-		if info, err := os.Lstat(d); err == nil && info.Mode()&os.ModeSymlink == 0 && info.IsDir() {
-			tasksDir = d
-			break
-		}
-	}
-	if tasksDir == "" {
+	if len(dirs) == 0 {
 		return nil
 	}
+	tasksDir := dirs[0]
 
 	entries, err := os.ReadDir(tasksDir)
 	if err != nil {
@@ -470,6 +474,7 @@ func normalizePorcelainStatus(x, y byte) string {
 func runBoundedGit(ctx context.Context, gitRoot string, args ...string) ([]byte, error) {
 	cmdArgs := append([]string{"--no-optional-locks", "-C", gitRoot}, args...)
 	cmd := exec.CommandContext(ctx, "git", cmdArgs...)
+	cmd.WaitDelay = gitWaitDelay
 	cmd.Env = append(os.Environ(), "GIT_OPTIONAL_LOCKS=0")
 	out := &cappedBuffer{limit: maxGitStdoutBytes}
 	cmd.Stdout = out
@@ -486,10 +491,10 @@ func collectTasksSection(gitDir, oddRoot string, rddEnabled bool) TasksSection {
 	var todoData []byte
 	var todoErr error
 	if gitDir != "" {
-		todoData, todoErr = readRegularBoundedFile(filepath.Join(gitDir, "odd-agy", "todo.json"), maxCollectorReadBytes)
+		todoData, todoErr = readRegularBoundedFileUnder(gitDir, maxCollectorReadBytes, "odd-agy", "todo.json")
 	}
 	if (gitDir == "" || todoErr != nil) && oddRoot != "" {
-		todoData, todoErr = readRegularBoundedFile(filepath.Join(oddRoot, ".agents", "odd", ".state", "todo.json"), maxCollectorReadBytes)
+		todoData, todoErr = readRegularBoundedFileUnder(oddRoot, maxCollectorReadBytes, ".agents", "odd", ".state", "todo.json")
 	}
 	if todoErr == nil && len(todoData) > 0 {
 		var st rawTodoFile
@@ -519,8 +524,7 @@ func collectTasksSection(gitDir, oddRoot string, rddEnabled bool) TasksSection {
 	}
 
 	// 2. Latest RDD lineage
-	if gitDir != "" {
-		lineagesDir := filepath.Join(gitDir, "odd-agy", "rdd", "lineages")
+	if lineagesDir, ok := isRealDirChain(gitDir, "odd-agy", "rdd", "lineages"); ok {
 		if entries, err := os.ReadDir(lineagesDir); err == nil {
 			var (
 				found       bool
@@ -688,8 +692,7 @@ func checkEngramIntegration(base string) IntegrationStatus {
 	var projectName string
 	hasProjectConfig := false
 	if base != "" {
-		cfgPath := filepath.Join(base, ".engram", "config.json")
-		if data, err := readRegularBoundedFile(cfgPath, maxCollectorReadBytes); err == nil {
+		if data, err := readRegularBoundedFileUnder(base, maxCollectorReadBytes, ".engram", "config.json"); err == nil {
 			hasProjectConfig = true
 			var cfg rawEngramConfig
 			if json.Unmarshal(data, &cfg) == nil {
@@ -753,8 +756,7 @@ func checkODDMCPIntegration(base string) IntegrationStatus {
 			Kind:   "mcp",
 		}
 	}
-	mcpPath := filepath.Join(base, ".agents", "mcp_config.json")
-	data, err := readRegularBoundedFile(mcpPath, maxCollectorReadBytes)
+	data, err := readRegularBoundedFileUnder(base, maxCollectorReadBytes, ".agents", "mcp_config.json")
 	if err != nil {
 		return IntegrationStatus{
 			Name:   "odd-agy MCP",
@@ -922,4 +924,39 @@ func readRegularBoundedFile(path string, limit int64) ([]byte, error) {
 	}
 	defer f.Close()
 	return io.ReadAll(io.LimitReader(f, limit))
+}
+
+// isRealDirChain resolves baseDir plus relDirs to a path, rejecting the chain
+// if baseDir itself or any intermediate component is missing, not a directory,
+// or a symlink. Symlinks *above* baseDir are intentionally not inspected: only
+// the components from baseDir downward must be real directories.
+func isRealDirChain(baseDir string, relDirs ...string) (string, bool) {
+	cur := filepath.Clean(strings.TrimSpace(baseDir))
+	if cur == "" || cur == "." {
+		return "", false
+	}
+	if info, err := os.Lstat(cur); err != nil || info.Mode()&os.ModeSymlink != 0 || !info.IsDir() {
+		return "", false
+	}
+	for _, part := range relDirs {
+		cur = filepath.Join(cur, part)
+		info, err := os.Lstat(cur)
+		if err != nil || info.Mode()&os.ModeSymlink != 0 || !info.IsDir() {
+			return "", false
+		}
+	}
+	return cur, true
+}
+
+// readRegularBoundedFileUnder reads a bounded regular file whose parent
+// directory chain below baseDir contains no symlinks.
+func readRegularBoundedFileUnder(baseDir string, limit int64, relParts ...string) ([]byte, error) {
+	if len(relParts) == 0 {
+		return nil, os.ErrInvalid
+	}
+	dir, ok := isRealDirChain(baseDir, relParts[:len(relParts)-1]...)
+	if !ok {
+		return nil, os.ErrInvalid
+	}
+	return readRegularBoundedFile(filepath.Join(dir, relParts[len(relParts)-1]), limit)
 }

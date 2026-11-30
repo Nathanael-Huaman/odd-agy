@@ -264,8 +264,13 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			idx := int(msg.String()[0] - '1')
 			m.cursor = idx
 			m.collapsed[idx] = !m.collapsed[idx]
-			m.clampScrollOffset()
-			m.ensureCursorVisible()
+			// ensureCursorVisible already clamps the scroll offset; avoid a
+			// second (identical) layout pass in interactive mode.
+			if m.viewHeight() > 0 {
+				m.ensureCursorVisible()
+			} else {
+				m.scrollOffset = 0
+			}
 		case "a":
 			m.showAllAgents = !m.showAllAgents
 			m.clampScrollOffset()
@@ -308,6 +313,11 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 
 // handleMouse implements wheel scrolling and click-to-fold/focus.
 func (m Model) handleMouse(msg tea.MouseMsg) (tea.Model, tea.Cmd) {
+	// Hover/drag motion never changes cursor, folds or scroll; short-circuit before
+	// any layout computation so mouse motion stays free.
+	if msg.Action == tea.MouseActionMotion {
+		return m, nil
+	}
 	switch msg.Button {
 	case tea.MouseButtonWheelUp:
 		m.scrollBy(-3)
