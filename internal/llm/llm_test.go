@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"io"
 	"net/http"
 	"net/http/httptest"
@@ -12,10 +13,12 @@ import (
 	"path/filepath"
 	"runtime"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
 
+	"github.com/Nathanael-Huaman/odd-agy/internal/assets"
 	"github.com/Nathanael-Huaman/odd-agy/internal/config"
 	"github.com/Nathanael-Huaman/odd-agy/internal/rdd"
 )
@@ -1480,10 +1483,10 @@ func TestChatCompletionsIdleTimeoutAllowsActiveStreamAndAbortsStalledStream(t *t
 		if !ok {
 			t.Fatalf("Transport = %T, want *http.Transport", c.httpClient.Transport)
 		}
-		if tr.ResponseHeaderTimeout != 90*time.Second {
-			t.Fatalf("ResponseHeaderTimeout = %s, want 90s", tr.ResponseHeaderTimeout)
+		if tr.ResponseHeaderTimeout != 180*time.Second {
+			t.Fatalf("ResponseHeaderTimeout = %s, want 180s", tr.ResponseHeaderTimeout)
 		}
-		if c.headerTimeout != 90*time.Second || c.idleTimeout != 60*time.Second || c.maxRequestTimeout != 30*time.Minute {
+		if c.headerTimeout != 180*time.Second || c.idleTimeout != 180*time.Second || c.maxRequestTimeout != 30*time.Minute {
 			t.Fatalf("unexpected default timeouts: header=%s idle=%s max=%s", c.headerTimeout, c.idleTimeout, c.maxRequestTimeout)
 		}
 
@@ -2171,6 +2174,7 @@ func TestExternalReviewRoleWithReviewHostUsesFrozenScopeAndSubmitsDirectly(t *te
 		n := refStep.Add(1)
 		w.Header().Set("Content-Type", "application/json")
 		if n == 1 {
+			// Refuter must read the frozen snapshot before submitting (scope-read gate).
 			_ = json.NewEncoder(w).Encode(map[string]any{
 				"id": "ref1", "model": "deepseek-v4-pro",
 				"choices": []map[string]any{{
@@ -2178,13 +2182,13 @@ func TestExternalReviewRoleWithReviewHostUsesFrozenScopeAndSubmitsDirectly(t *te
 					"message": map[string]any{
 						"role":              "assistant",
 						"content":           "",
-						"reasoning_content": "refuting RISK-1",
+						"reasoning_content": "reading frozen snapshot",
 						"tool_calls": []map[string]any{{
-							"id":   "call_ref_submit",
+							"id":   "call_ref_scope",
 							"type": "function",
 							"function": map[string]any{
-								"name":      "submit_review_findings",
-								"arguments": `{"refuterVerdicts":[{"findingId":"RISK-1","verdict":"refuted","rationale":"false positive"}]}`,
+								"name":      "read_review_scope",
+								"arguments": `{"cursor":0}`,
 							},
 						}},
 					},
@@ -2199,10 +2203,18 @@ func TestExternalReviewRoleWithReviewHostUsesFrozenScopeAndSubmitsDirectly(t *te
 				"index": 0,
 				"message": map[string]any{
 					"role":              "assistant",
-					"content":           "Refuter finished.",
-					"reasoning_content": "done",
+					"content":           "",
+					"reasoning_content": "refuting RISK-1",
+					"tool_calls": []map[string]any{{
+						"id":   "call_ref_submit",
+						"type": "function",
+						"function": map[string]any{
+							"name":      "submit_review_findings",
+							"arguments": `{"refuterVerdicts":[{"findingId":"RISK-1","verdict":"refuted","rationale":"false positive"}]}`,
+						},
+					}},
 				},
-				"finish_reason": "stop",
+				"finish_reason": "tool_calls",
 			}},
 		})
 	}))
@@ -3001,3 +3013,1295 @@ func TestRunnerExplicitRunRequestTimeoutPreservesHardWallClockCutoff(t *testing.
 	}
 }
 
+// ---------------------------------------------------------------------------
+// T2a hardening tests (S2 / S4 / S5 / S6)
+// ---------------------------------------------------------------------------
+
+func makeToolCall(name, args string) ToolCall {
+	return ToolCall{
+		ID:       "call_" + name,
+		Type:     "function",
+		Function: ToolCallFunction{Name: name, Arguments: args},
+	}
+}
+
+// scriptedScopeHost serves canned ScopePage values and records submits.
+type scriptedScopeHost struct {
+	mu           sync.Mutex
+	pages        map[int]rdd.ScopePage
+	submitCalls  int
+	lastFindings []rdd.Finding
+}
+
+func (h *scriptedScopeHost) Scope(lineageID string, cursor int) (any, error) {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	p, ok := h.pages[cursor]
+	if !ok {
+		return nil, fmt.Errorf("no scripted page for cursor %d", cursor)
+	}
+	p.LineageID = lineageID
+	return p, nil
+}
+
+func (h *scriptedScopeHost) Submit(lineageID, role string, findings []rdd.Finding, verdicts []rdd.RefuterVerdict) (any, error) {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	h.submitCalls++
+	h.lastFindings = findings
+	return rdd.LineageStatus{
+		LineageID:     lineageID,
+		Status:        "collecting",
+		PendingLenses: []string{"reliability"},
+		NextAction:    "run reliability lens",
+		Advisories:    []rdd.Finding{{ID: "ADV-OTHER-LENS"}},
+		Blockers:      []rdd.Finding{{ID: "BLK-OTHER-LENS"}},
+	}, nil
+}
+
+func (h *scriptedScopeHost) submits() int {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	return h.submitCalls
+}
+
+// blockerScopeHost additionally implements ReviewBlockerHost.
+type blockerScopeHost struct {
+	scriptedScopeHost
+	blockerCalls []string
+}
+
+func (h *blockerScopeHost) Blockers(lineageID string) (any, error) {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	h.blockerCalls = append(h.blockerCalls, lineageID)
+	return map[string]any{
+		"lineageId": lineageID,
+		"blockers":  []rdd.Finding{{ID: "SEV-1", Severity: rdd.SeveritySEVERE}},
+	}, nil
+}
+
+func TestReviewScopeGateRequiresFullSnapshotCoverage(t *testing.T) {
+	repo := initTestGitRepo(t)
+
+	pages := map[int]rdd.ScopePage{
+		0: {TotalFiles: 2, Cursor: 0, Limit: 1, NextCursor: 1, HasMore: true, Files: []rdd.FrozenFile{{Path: "a.go", Diff: "d", Content: "package a\n"}}},
+		1: {TotalFiles: 2, Cursor: 1, Limit: 1, NextCursor: 0, HasMore: false, Files: []rdd.FrozenFile{{Path: "b.go", Diff: "d", Content: "package b\n"}}},
+	}
+	host := &scriptedScopeHost{pages: pages}
+	runner := NewRunner(RunnerConfig{RepoRoot: repo, ReviewHost: host})
+
+	const lineageID = "review-abc123"
+	tracker := &reviewScopeTracker{}
+	submitArgs := `{"findings":[{"id":"RISK-1","severity":"SEVERE","causality":"candidate","location":"a.go:1","claim":"nope"}]}`
+
+	// 1. Submitting before ANY read_review_scope call must be rejected.
+	out, submitted := runner.executeToolCall("review-risk", nil, lineageID, makeToolCall("submit_review_findings", submitArgs), tracker)
+	if submitted {
+		t.Fatalf("submit before read_review_scope must not be accepted, got output %s", out)
+	}
+	if !strings.Contains(out, "read_review_scope") {
+		t.Fatalf("gate error must name read_review_scope, got %s", out)
+	}
+	if host.submits() != 0 {
+		t.Fatalf("reviewHost.Submit must not be called when gate rejects, calls=%d", host.submits())
+	}
+
+	// 2. Reading page 0 leaves page 1 unread -> submit rejected naming cursor 1.
+	scopeOut, _ := runner.executeToolCall("review-risk", nil, lineageID, makeToolCall("read_review_scope", `{"cursor":0}`), tracker)
+	if !strings.Contains(scopeOut, "a.go") {
+		t.Fatalf("read_review_scope page 0 must include a.go, got %s", scopeOut)
+	}
+	if tracker.readCount != 1 || tracker.fullyRead {
+		t.Fatalf("tracker after page 0 = %+v, want readCount 1 fullyRead false", tracker)
+	}
+	out, submitted = runner.executeToolCall("review-risk", nil, lineageID, makeToolCall("submit_review_findings", submitArgs), tracker)
+	if submitted {
+		t.Fatalf("submit with hasMore=true must be rejected, got %s", out)
+	}
+	if !strings.Contains(out, "cursor 1") {
+		t.Fatalf("gate error must name cursor 1, got %s", out)
+	}
+	if host.submits() != 0 {
+		t.Fatalf("reviewHost.Submit must not be called while pages remain unread, calls=%d", host.submits())
+	}
+
+	// 3. Reading the final page completes coverage -> submit accepted.
+	if _, _ = runner.executeToolCall("review-risk", nil, lineageID, makeToolCall("read_review_scope", `{"cursor":1}`), tracker); !tracker.fullyRead {
+		t.Fatalf("tracker after final page = %+v, want fullyRead true", tracker)
+	}
+	out, submitted = runner.executeToolCall("review-risk", nil, lineageID, makeToolCall("submit_review_findings", submitArgs), tracker)
+	if !submitted {
+		t.Fatalf("submit after full coverage must be accepted, got %s", out)
+	}
+	if host.submits() != 1 {
+		t.Fatalf("reviewHost.Submit calls = %d, want 1", host.submits())
+	}
+	if len(host.lastFindings) != 1 || host.lastFindings[0].ID != "RISK-1" {
+		t.Fatalf("recorded findings = %+v, want [RISK-1]", host.lastFindings)
+	}
+
+	// 4. Compact ack must never leak other lenses' advisories/blockers.
+	var ack map[string]any
+	if err := json.Unmarshal([]byte(out), &ack); err != nil {
+		t.Fatalf("submit ack is not JSON: %v (%s)", err, out)
+	}
+	if ack["submittedToLineage"] != true {
+		t.Fatalf("ack submittedToLineage = %v, want true", ack["submittedToLineage"])
+	}
+	if ack["lineageId"] != lineageID {
+		t.Fatalf("ack lineageId = %v, want %s", ack["lineageId"], lineageID)
+	}
+	if ack["role"] != rdd.LensRisk {
+		t.Fatalf("ack role = %v, want %s", ack["role"], rdd.LensRisk)
+	}
+	for _, k := range []string{"status", "pendingLenses", "nextAction"} {
+		if _, ok := ack[k]; !ok {
+			t.Fatalf("ack missing %q: %s", k, out)
+		}
+	}
+	for _, k := range []string{"advisories", "blockers", "result"} {
+		if _, ok := ack[k]; ok {
+			t.Fatalf("ack must not leak %q: %s", k, out)
+		}
+	}
+	if strings.Contains(out, "ADV-OTHER-LENS") || strings.Contains(out, "BLK-OTHER-LENS") {
+		t.Fatalf("ack leaked other-lens findings: %s", out)
+	}
+}
+
+func TestReviewScopeToolRendersLineNumberedContentWithoutMutatingSnapshot(t *testing.T) {
+	repo := initTestGitRepo(t)
+	rawContent := "package src\n\nfunc Value() int {\n\treturn 1\n}\n"
+	files := []rdd.FrozenFile{
+		{Path: "src/app.go", Diff: "diff", Content: rawContent},
+		{Path: "secrets/.env", Diff: "[REDACTED SENSITIVE FILE CONTENT]", Content: "[REDACTED SENSITIVE FILE CONTENT]"},
+	}
+	host := &scriptedScopeHost{pages: map[int]rdd.ScopePage{
+		0: {TotalFiles: 2, Cursor: 0, Limit: 20, NextCursor: 0, HasMore: false, Files: files},
+	}}
+	runner := NewRunner(RunnerConfig{RepoRoot: repo, ReviewHost: host})
+
+	tracker := &reviewScopeTracker{}
+	out, _ := runner.executeToolCall("review-risk", nil, "review-abc123", makeToolCall("read_review_scope", `{"cursor":0}`), tracker)
+
+	if !strings.Contains(out, "1: package src") {
+		t.Fatalf("expected 1-based line numbering in scope output, got %s", out)
+	}
+	if !strings.Contains(out, "3: func Value() int {") {
+		t.Fatalf("expected line 3 numbering in scope output, got %s", out)
+	}
+	if !strings.Contains(out, "[REDACTED SENSITIVE FILE CONTENT]") {
+		t.Fatalf("redacted placeholder must be preserved verbatim, got %s", out)
+	}
+	if strings.Contains(out, "1: [REDACTED SENSITIVE FILE CONTENT]") {
+		t.Fatalf("redacted placeholder must not be line-numbered, got %s", out)
+	}
+	if strings.Contains(out, "contentWithLineNumbers") || strings.Contains(out, "numberedContent") {
+		t.Fatalf("scope output must not duplicate content into a second field, got %s", out)
+	}
+	// The underlying snapshot must be untouched (no numbering persisted).
+	if got := host.pages[0].Files[0].Content; got != rawContent {
+		t.Fatalf("underlying snapshot content was mutated: %q", got)
+	}
+	if got := host.pages[0].Files[1].Content; got != "[REDACTED SENSITIVE FILE CONTENT]" {
+		t.Fatalf("underlying redacted snapshot content was mutated: %q", got)
+	}
+	if tracker.readCount != 1 || !tracker.fullyRead {
+		t.Fatalf("tracker = %+v, want readCount 1 fullyRead true", tracker)
+	}
+}
+
+func TestReviewImmediatePostSubmitTerminationAndCompactAck(t *testing.T) {
+	repo := initTestGitRepo(t)
+	writeRepoFile(t, repo, "src/app.go", "package src\n\nfunc Value() int {\n\treturn 99\n}\n")
+
+	eng := rdd.NewEngine(repo)
+	startRes, err := eng.Start(rdd.StartRequest{
+		Lenses:       []string{"risk", "reliability"},
+		LensesReason: "immediate termination check",
+	})
+	if err != nil {
+		t.Fatalf("rdd.Start: %v", err)
+	}
+	if _, err := eng.AnswerConsent(startRes.LineageID, "granted"); err != nil {
+		t.Fatalf("rdd.AnswerConsent: %v", err)
+	}
+
+	var calls atomic.Int32
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		n := calls.Add(1)
+		w.Header().Set("Content-Type", "application/json")
+		switch n {
+		case 1:
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"id": "r1", "model": "deepseek-v4-pro",
+				"choices": []map[string]any{{
+					"index": 0,
+					"message": map[string]any{
+						"role": "assistant", "content": "",
+						"tool_calls": []map[string]any{{
+							"id": "call_scope", "type": "function",
+							"function": map[string]any{"name": "read_review_scope", "arguments": `{"cursor":0}`},
+						}},
+					},
+					"finish_reason": "tool_calls",
+				}},
+			})
+		case 2:
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"id": "r2", "model": "deepseek-v4-pro",
+				"choices": []map[string]any{{
+					"index": 0,
+					"message": map[string]any{
+						"role": "assistant", "content": "",
+						"tool_calls": []map[string]any{{
+							"id": "call_submit", "type": "function",
+							"function": map[string]any{
+								"name":      "submit_review_findings",
+								"arguments": `{"findings":[{"id":"RISK-1","severity":"BLOCKER","causality":"candidate","location":"src/app.go:4","claim":"returns magic 99"}]}`,
+							},
+						}},
+					},
+					"finish_reason": "tool_calls",
+				}},
+			})
+		default:
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"id": "r3", "model": "deepseek-v4-pro",
+				"choices": []map[string]any{{
+					"index":         0,
+					"message":       map[string]any{"role": "assistant", "content": "post-submit summary turn"},
+					"finish_reason": "stop",
+				}},
+			})
+		}
+	}))
+	defer srv.Close()
+
+	profiles := config.DefaultProfilesConfig()
+	profiles.ActiveProfile = "deepseek-hybrid"
+	ds := profiles.Providers["deepseek"]
+	ds.BaseURL = srv.URL + "/v1"
+	profiles.Providers["deepseek"] = ds
+	if err := config.SaveProfiles(repo, profiles); err != nil {
+		t.Fatalf("SaveProfiles: %v", err)
+	}
+
+	runner := NewRunner(RunnerConfig{
+		RepoRoot:   repo,
+		ReviewHost: &mockReviewHost{eng: eng},
+		LookupEnv: func(k string) (string, bool) {
+			if k == "DEEPSEEK_API_KEY" {
+				return "ds-key", true
+			}
+			return "", false
+		},
+	})
+
+	rec, err := runner.Run(context.Background(), RunRequest{
+		Role:      "review-risk",
+		LineageID: startRes.LineageID,
+		Task:      "Review the frozen snapshot and submit findings.",
+	})
+	if err != nil {
+		t.Fatalf("Runner.Run(review-risk): %v", err)
+	}
+	if rec.Status != TaskStatusCompleted {
+		t.Fatalf("status = %q, want completed (%s)", rec.Status, rec.Error)
+	}
+	if !rec.SubmittedToLineage {
+		t.Fatal("expected SubmittedToLineage=true")
+	}
+	if rec.Turns != 2 {
+		t.Fatalf("Turns = %d, want exactly 2 (no post-submit summary turn)", rec.Turns)
+	}
+	if got := calls.Load(); got != 2 {
+		t.Fatalf("LLM HTTP calls = %d, want exactly 2 (zero 3rd summary request)", got)
+	}
+	wantFinal := fmt.Sprintf("Submitted %s review to lineage %s.", "review-risk", startRes.LineageID)
+	if rec.FinalResponse != wantFinal {
+		t.Fatalf("FinalResponse = %q, want %q", rec.FinalResponse, wantFinal)
+	}
+
+	var ack map[string]any
+	var sawAck bool
+	for _, m := range rec.Messages {
+		if m.Role == "tool" && m.Name == "submit_review_findings" {
+			sawAck = true
+			if err := json.Unmarshal([]byte(m.Content), &ack); err != nil {
+				t.Fatalf("submit ack not JSON: %v (%s)", err, m.Content)
+			}
+			if strings.Contains(m.Content, `"advisories"`) || strings.Contains(m.Content, `"blockers"`) {
+				t.Fatalf("submit ack leaked other lens data: %s", m.Content)
+			}
+		}
+	}
+	if !sawAck {
+		t.Fatal("no submit_review_findings tool message recorded")
+	}
+
+	st, err := eng.Status(startRes.LineageID)
+	if err != nil {
+		t.Fatalf("eng.Status: %v", err)
+	}
+	if len(st.CompletedLenses) != 1 || st.CompletedLenses[0] != rdd.LensRisk {
+		t.Fatalf("CompletedLenses = %v, want [risk]", st.CompletedLenses)
+	}
+}
+
+func TestBuildSystemPromptInjectsReviewRoleContract(t *testing.T) {
+	repo := initTestGitRepo(t)
+	writeRepoFile(t, repo, ".agents/agents/review-risk.md",
+		"---\nname: review-risk\ndescription: Risk lens\nmodel: inherit\n---\n\nWORKSPACE RUBRIC BODY MARKER\nCheck blast radius.\n")
+
+	runner := NewRunner(RunnerConfig{RepoRoot: repo})
+	prompt := runner.buildSystemPrompt("review-risk", nil, "review-abc123")
+	if !strings.Contains(prompt, "WORKSPACE RUBRIC BODY MARKER") {
+		t.Fatalf("system prompt missing workspace rubric body: %s", prompt)
+	}
+	if !strings.Contains(prompt, "## Role Contract") {
+		t.Fatalf("system prompt missing Role Contract header: %s", prompt)
+	}
+	if strings.Contains(prompt, "name: review-risk") || strings.Contains(prompt, "description: Risk lens") {
+		t.Fatalf("system prompt must strip YAML frontmatter: %s", prompt)
+	}
+
+	// review-reliability has no workspace file -> embedded fallback.
+	var embeddedBody string
+	all, err := assets.Agents()
+	if err != nil {
+		t.Fatalf("assets.Agents: %v", err)
+	}
+	for _, af := range all {
+		if af.RelPath == "agents/review-reliability.md" {
+			_, body, fmErr := assets.ParseFrontmatter(af.Content)
+			if fmErr != nil {
+				t.Fatalf("ParseFrontmatter(review-reliability): %v", fmErr)
+			}
+			embeddedBody = strings.TrimSpace(body)
+		}
+	}
+	if embeddedBody == "" {
+		t.Fatal("embedded review-reliability agent asset not found")
+	}
+	prompt2 := runner.buildSystemPrompt("review-reliability", nil, "")
+	if !strings.Contains(prompt2, embeddedBody) {
+		t.Fatalf("system prompt missing embedded rubric body for review-reliability")
+	}
+	if strings.Contains(prompt2, "then summarize cleanly") {
+		t.Fatalf("system prompt must not instruct a post-submit summary turn: %s", prompt2)
+	}
+}
+
+func TestReviewRoleContractRejectsSymlinkedEscapeToExternalFile(t *testing.T) {
+	repo := initTestGitRepo(t)
+	writeRepoFile(t, repo, ".agents/agents/review-risk.md", "placeholder")
+
+	// Replace the workspace contract with a symlink pointing outside repoRoot.
+	outsideDir := t.TempDir()
+	outsideContract := filepath.Join(outsideDir, "review-risk.md")
+	const leakedMarker = "EXTERNAL LEAKED CONTRACT MARKER"
+	if err := os.WriteFile(outsideContract, []byte("---\nname: review-risk\n---\n\n"+leakedMarker+"\n"), 0o644); err != nil {
+		t.Fatalf("write outside contract: %v", err)
+	}
+	workspaceContract := filepath.Join(repo, ".agents", "agents", "review-risk.md")
+	if err := os.Remove(workspaceContract); err != nil {
+		t.Fatalf("remove workspace contract: %v", err)
+	}
+	if err := os.Symlink(outsideContract, workspaceContract); err != nil {
+		t.Fatalf("symlink workspace contract: %v", err)
+	}
+
+	runner := NewRunner(RunnerConfig{RepoRoot: repo})
+	if got := runner.reviewRoleContract("review-risk"); strings.Contains(got, leakedMarker) {
+		t.Fatalf("reviewRoleContract leaked external symlinked file contents: %s", got)
+	}
+	prompt := runner.buildSystemPrompt("review-risk", nil, "review-abc123")
+	if strings.Contains(prompt, leakedMarker) {
+		t.Fatalf("system prompt leaked external symlinked contract contents: %s", prompt)
+	}
+
+	// The embedded review-risk contract must be used instead.
+	var embeddedBody string
+	all, err := assets.Agents()
+	if err != nil {
+		t.Fatalf("assets.Agents: %v", err)
+	}
+	for _, af := range all {
+		if af.RelPath == "agents/review-risk.md" {
+			_, body, fmErr := assets.ParseFrontmatter(af.Content)
+			if fmErr != nil {
+				t.Fatalf("ParseFrontmatter(review-risk): %v", fmErr)
+			}
+			embeddedBody = strings.TrimSpace(body)
+		}
+	}
+	if embeddedBody == "" {
+		t.Fatal("embedded review-risk agent asset not found")
+	}
+	if !strings.Contains(prompt, embeddedBody) {
+		t.Fatalf("system prompt missing embedded review-risk contract fallback: %s", prompt)
+	}
+}
+
+func TestNormalizeWireReasoningEffort(t *testing.T) {
+	cases := []struct {
+		effort        string
+		compatibility string
+		want          string
+	}{
+		{"low", config.CompatibilityStandard, "low"},
+		{"medium", config.CompatibilityStandard, "medium"},
+		{"high", config.CompatibilityStandard, "high"},
+		{"xhigh", config.CompatibilityStandard, "high"},
+		{"max", config.CompatibilityStandard, "high"},
+		{" HIGH ", config.CompatibilityStandard, "high"},
+		{"XHIGH", config.CompatibilityStandard, "high"},
+		{"", config.CompatibilityStandard, ""},
+		{"bogus", config.CompatibilityStandard, ""},
+		{"high", config.CompatibilityDeepSeekThinking, ""},
+		{"xhigh", config.CompatibilityDeepSeekThinking, ""},
+	}
+	for _, tc := range cases {
+		if got := normalizeWireReasoningEffort(tc.effort, tc.compatibility); got != tc.want {
+			t.Errorf("normalizeWireReasoningEffort(%q, %q) = %q, want %q", tc.effort, tc.compatibility, got, tc.want)
+		}
+	}
+}
+
+func TestChatCompletionsSendsReasoningEffortOnlyForStandardProviders(t *testing.T) {
+	var mu sync.Mutex
+	var payloads []map[string]any
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var payload map[string]any
+		if err := json.NewDecoder(r.Body).Decode(&payload); err != nil {
+			http.Error(w, err.Error(), http.StatusBadRequest)
+			return
+		}
+		mu.Lock()
+		payloads = append(payloads, payload)
+		mu.Unlock()
+		w.Header().Set("Content-Type", "application/json")
+		_ = json.NewEncoder(w).Encode(map[string]any{
+			"id": "e1", "model": "m",
+			"choices": []map[string]any{{
+				"index":         0,
+				"message":       map[string]any{"role": "assistant", "content": "ok"},
+				"finish_reason": "stop",
+			}},
+		})
+	}))
+	defer srv.Close()
+
+	client := NewClient(nil)
+	ep := config.ResolvedEndpoint{BaseURL: srv.URL, APIKey: "k", Compatibility: config.CompatibilityStandard}
+	req := ChatRequest{Model: "m", Messages: []Message{{Role: "user", Content: "hi"}}, ReasoningEffort: "xhigh"}
+	if _, err := client.ChatCompletions(context.Background(), ep, req); err != nil {
+		t.Fatalf("ChatCompletions(xhigh/standard): %v", err)
+	}
+
+	epDeepSeek := ep
+	epDeepSeek.Compatibility = config.CompatibilityDeepSeekThinking
+	if _, err := client.ChatCompletions(context.Background(), epDeepSeek, req); err != nil {
+		t.Fatalf("ChatCompletions(xhigh/deepseek): %v", err)
+	}
+
+	epEmpty := ep
+	reqEmpty := ChatRequest{Model: "m", Messages: []Message{{Role: "user", Content: "hi"}}}
+	if _, err := client.ChatCompletions(context.Background(), epEmpty, reqEmpty); err != nil {
+		t.Fatalf("ChatCompletions(empty/standard): %v", err)
+	}
+
+	mu.Lock()
+	defer mu.Unlock()
+	if len(payloads) < 3 {
+		t.Fatalf("captured payloads = %d, want >= 3", len(payloads))
+	}
+	if got := payloads[0]["reasoning_effort"]; got != "high" {
+		t.Fatalf("standard provider reasoning_effort = %v, want high (xhigh normalized)", got)
+	}
+	if _, ok := payloads[1]["reasoning_effort"]; ok {
+		t.Fatalf("deepseek-thinking must omit reasoning_effort, got %v", payloads[1]["reasoning_effort"])
+	}
+	if _, ok := payloads[2]["reasoning_effort"]; ok {
+		t.Fatalf("empty effort must omit reasoning_effort, got %v", payloads[2]["reasoning_effort"])
+	}
+}
+
+func TestResolveRoleChainPropagatesRoleRouteEffort(t *testing.T) {
+	profiles := config.DefaultProfilesConfig()
+	profiles.ActiveProfile = "effort-profile"
+	profiles.Profiles["effort-profile"] = config.ProfileConfig{
+		Roles: map[string]config.RoleRoute{
+			"review-risk": {Runtime: config.RuntimeExternalMCP, Provider: "openai-compatible", Model: "gpt-4.1", Effort: "xhigh"},
+			"review-reliability": {
+				Runtime:  config.RuntimeExternalMCP,
+				Provider: "openai-compatible",
+				Model:    "gpt-4.1",
+			},
+		},
+	}
+	lookupEnv := func(k string) (string, bool) {
+		if k == "OPENAI_API_KEY" {
+			return "sk-test", true
+		}
+		return "", false
+	}
+
+	cands, _, err := ResolveRoleChain("review-risk", profiles, "", "", lookupEnv)
+	if err != nil {
+		t.Fatalf("ResolveRoleChain: %v", err)
+	}
+	if len(cands) == 0 || cands[0].Skipped {
+		t.Fatalf("candidates = %+v, want one resolved candidate", cands)
+	}
+	if cands[0].Effort != "xhigh" {
+		t.Fatalf("Effort = %q, want xhigh", cands[0].Effort)
+	}
+
+	// Provider override must copy the effort when the route matches the override.
+	ovr, _, err := ResolveRoleChain("review-risk", profiles, "openai-compatible", "", lookupEnv)
+	if err != nil {
+		t.Fatalf("ResolveRoleChain(override): %v", err)
+	}
+	if len(ovr) != 1 || ovr[0].Effort != "xhigh" {
+		t.Fatalf("override candidates = %+v, want Effort xhigh", ovr)
+	}
+
+	// Route without effort stays empty.
+	none, _, err := ResolveRoleChain("review-reliability", profiles, "", "", lookupEnv)
+	if err != nil {
+		t.Fatalf("ResolveRoleChain(no effort): %v", err)
+	}
+	if len(none) == 0 || none[0].Effort != "" {
+		t.Fatalf("Effort = %q, want empty", none[0].Effort)
+	}
+
+	// Override that does not match the role route must not inherit the effort.
+	other, _, err := ResolveRoleChain("review-reliability", profiles, "openai-compatible", "gpt-4.1", lookupEnv)
+	if err != nil {
+		t.Fatalf("ResolveRoleChain(non-effort override): %v", err)
+	}
+	if len(other) != 1 || other[0].Effort != "" {
+		t.Fatalf("override Effort = %+v, want empty", other)
+	}
+}
+
+func TestReviewBlockerHostExposesReadReviewBlockersToRefuterOnly(t *testing.T) {
+	repo := initTestGitRepo(t)
+	host := &blockerScopeHost{scriptedScopeHost: scriptedScopeHost{pages: map[int]rdd.ScopePage{}}}
+	runner := NewRunner(RunnerConfig{RepoRoot: repo, ReviewHost: host})
+
+	toolNames := func(role, lineageID string) map[string]bool {
+		out := map[string]bool{}
+		for _, t := range runner.toolsForRole(role, lineageID) {
+			out[t.Function.Name] = true
+		}
+		return out
+	}
+
+	refuterTools := toolNames("review-refuter", "review-abc123")
+	for _, want := range []string{"read_review_scope", "submit_review_findings", "read_review_blockers"} {
+		if !refuterTools[want] {
+			t.Fatalf("review-refuter tools = %v, missing %q", refuterTools, want)
+		}
+	}
+	riskTools := toolNames("review-risk", "review-abc123")
+	if riskTools["read_review_blockers"] {
+		t.Fatalf("review-risk must not expose read_review_blockers: %v", riskTools)
+	}
+
+	// Mismatched lineageId is rejected.
+	out, submitted := runner.executeToolCall("review-refuter", nil, "review-abc123",
+		makeToolCall("read_review_blockers", `{"lineageId":"review-zzz999"}`), &reviewScopeTracker{})
+	if submitted {
+		t.Fatalf("read_review_blockers must not report submission")
+	}
+	if !strings.Contains(out, "does not match bound lineage") {
+		t.Fatalf("expected bound-lineage mismatch error, got %s", out)
+	}
+	if len(host.blockerCalls) != 0 {
+		t.Fatalf("Blockers must not be called on mismatch, calls=%v", host.blockerCalls)
+	}
+
+	// Bound lineage resolution + payload passthrough.
+	out, _ = runner.executeToolCall("review-refuter", nil, "review-abc123", makeToolCall("read_review_blockers", `{}`), &reviewScopeTracker{})
+	if !strings.Contains(out, "SEV-1") {
+		t.Fatalf("expected blockers payload, got %s", out)
+	}
+	if len(host.blockerCalls) != 1 || host.blockerCalls[0] != "review-abc123" {
+		t.Fatalf("Blockers calls = %v, want [review-abc123]", host.blockerCalls)
+	}
+
+	// Unbound lineage requires an explicit lineageId.
+	out, _ = runner.executeToolCall("review-refuter", nil, "", makeToolCall("read_review_blockers", `{"lineageId":"review-abc123"}`), &reviewScopeTracker{})
+	if !strings.Contains(out, "SEV-1") {
+		t.Fatalf("unbound refuter with explicit lineageId must succeed, got %s", out)
+	}
+}
+
+func TestNewClientDefaultsTimeoutsTo180sAndWithTimeoutsOverrides(t *testing.T) {
+	c := NewClient(nil)
+	if c.headerTimeout != 180*time.Second {
+		t.Fatalf("headerTimeout = %s, want 180s", c.headerTimeout)
+	}
+	if c.idleTimeout != 180*time.Second {
+		t.Fatalf("idleTimeout = %s, want 180s", c.idleTimeout)
+	}
+	if got := c.effectiveIdleTimeout(); got != 180*time.Second {
+		t.Fatalf("effectiveIdleTimeout = %s, want 180s", got)
+	}
+	tr, ok := c.effectiveHTTPClient().Transport.(*http.Transport)
+	if !ok {
+		t.Fatalf("effectiveHTTPClient transport = %T, want *http.Transport", c.effectiveHTTPClient().Transport)
+	}
+	if tr.ResponseHeaderTimeout != 180*time.Second {
+		t.Fatalf("ResponseHeaderTimeout = %s, want 180s", tr.ResponseHeaderTimeout)
+	}
+
+	// PRESERVE: WithTimeouts overrides keep short unit-test timeouts for fast tests.
+	c.WithTimeouts(150*time.Millisecond, 80*time.Millisecond, 2*time.Second)
+	if c.headerTimeout != 150*time.Millisecond || c.idleTimeout != 80*time.Millisecond {
+		t.Fatalf("overrides not applied: header=%s idle=%s", c.headerTimeout, c.idleTimeout)
+	}
+	if c.effectiveIdleTimeout() != 80*time.Millisecond {
+		t.Fatalf("effectiveIdleTimeout = %s, want 80ms", c.effectiveIdleTimeout())
+	}
+	if c.effectiveMaxRequestTimeout() != 2*time.Second {
+		t.Fatalf("effectiveMaxRequestTimeout = %s, want 2s", c.effectiveMaxRequestTimeout())
+	}
+	if trAfter, ok := c.effectiveHTTPClient().Transport.(*http.Transport); ok && trAfter.ResponseHeaderTimeout != 150*time.Millisecond {
+		t.Fatalf("ResponseHeaderTimeout = %s, want 150ms", trAfter.ResponseHeaderTimeout)
+	}
+
+	// Zero durations leave existing overrides untouched.
+	c.WithTimeouts(0, 0, 0)
+	if c.headerTimeout != 150*time.Millisecond || c.idleTimeout != 80*time.Millisecond {
+		t.Fatalf("zero WithTimeouts must not reset overrides: header=%s idle=%s", c.headerTimeout, c.idleTimeout)
+	}
+
+	// PRESERVE: a caller-supplied httpClient/transport is never rewritten.
+	customTr := &http.Transport{ResponseHeaderTimeout: 42 * time.Second}
+	custom := &http.Client{Transport: customTr, Timeout: 30 * time.Second}
+	cc := NewClient(custom).WithTimeouts(150*time.Millisecond, 80*time.Millisecond, 0)
+	if cc.httpClient != custom {
+		t.Fatal("WithTimeouts must keep the caller-supplied httpClient")
+	}
+	if customTr.ResponseHeaderTimeout != 42*time.Second {
+		t.Fatalf("caller-supplied transport mutated: ResponseHeaderTimeout = %s", customTr.ResponseHeaderTimeout)
+	}
+}
+
+// RISK-1 / REL-1 / RES-1: ownership-gated transport retuning.
+func TestClientWithTimeoutsOwnsTransportOnlyForDefaultClient(t *testing.T) {
+	// (a) RISK-1: a zero-value Client must not panic and must apply headerTimeout via
+	// effectiveHTTPClient() even though it owns no httpClient.
+	var zero Client
+	got := zero.WithTimeouts(200*time.Millisecond, 100*time.Millisecond, 0)
+	if got == nil {
+		t.Fatal("WithTimeouts on a zero-value Client must return the receiver")
+	}
+	zeroClient := got.effectiveHTTPClient()
+	if zeroClient == nil {
+		t.Fatal("effectiveHTTPClient returned nil")
+	}
+	zeroTr, ok := zeroClient.Transport.(*http.Transport)
+	if !ok {
+		t.Fatalf("effectiveHTTPClient transport = %T, want *http.Transport", zeroClient.Transport)
+	}
+	if zeroTr.ResponseHeaderTimeout != 200*time.Millisecond {
+		t.Fatalf("zero-value Client transport ResponseHeaderTimeout = %s, want 200ms", zeroTr.ResponseHeaderTimeout)
+	}
+	if got.headerTimeout != 200*time.Millisecond || got.idleTimeout != 100*time.Millisecond {
+		t.Fatalf("zero-value Client timeouts = (%s, %s), want (200ms, 100ms)", got.headerTimeout, got.idleTimeout)
+	}
+
+	// (b) REL-1: chained calls keep updating the transport on every call.
+	owned := NewClient(nil)
+	if !owned.ownsTransport {
+		t.Fatal("NewClient(nil) must own its default transport")
+	}
+	owned.WithTimeouts(150*time.Millisecond, 80*time.Millisecond, 0).
+		WithTimeouts(350*time.Millisecond, 80*time.Millisecond, 0)
+	ownedTr, ok := owned.effectiveHTTPClient().Transport.(*http.Transport)
+	if !ok {
+		t.Fatalf("owned transport = %T, want *http.Transport", owned.effectiveHTTPClient().Transport)
+	}
+	if ownedTr.ResponseHeaderTimeout != 350*time.Millisecond {
+		t.Fatalf("chained WithTimeouts transport ResponseHeaderTimeout = %s, want 350ms", ownedTr.ResponseHeaderTimeout)
+	}
+
+	// (c) RES-1: a caller-supplied transport whose ResponseHeaderTimeout happens to
+	// equal defaultHeaderTimeout (180s) must NEVER be mutated.
+	callerTr := &http.Transport{ResponseHeaderTimeout: defaultHeaderTimeout}
+	callerClient := &http.Client{Transport: callerTr}
+	callerOwned := NewClient(callerClient)
+	if callerOwned.ownsTransport {
+		t.Fatal("NewClient(callerClient) must not claim transport ownership")
+	}
+	callerOwned.WithTimeouts(150*time.Millisecond, 80*time.Millisecond, 0)
+	if callerOwned.httpClient != callerClient {
+		t.Fatal("WithTimeouts must keep the caller-supplied httpClient")
+	}
+	if callerTr.ResponseHeaderTimeout != defaultHeaderTimeout {
+		t.Fatalf("caller-supplied transport mutated: ResponseHeaderTimeout = %s, want 180s", callerTr.ResponseHeaderTimeout)
+	}
+}
+
+// diffRangeReviewHost implements ReviewHost + ReviewDiffScopeHost + ReviewFileRangeHost.
+type diffRangeReviewHost struct {
+	scriptedScopeHost
+	mu           sync.Mutex
+	scopeModes   []string
+	scopeCursors []int
+	rangeCalls   [][4]any
+	rangeErr     error
+}
+
+func (h *diffRangeReviewHost) ScopeWithMode(lineageID string, cursor int, mode string) (any, error) {
+	h.mu.Lock()
+	h.scopeModes = append(h.scopeModes, mode)
+	h.scopeCursors = append(h.scopeCursors, cursor)
+	h.mu.Unlock()
+	if mode == rdd.ScopeModeDiff {
+		// Mirrors Engine.ScopeWithOptions(diff): no Content, TotalLines populated.
+		return rdd.ScopePage{
+			LineageID:  lineageID,
+			TotalFiles: 1,
+			Cursor:     cursor,
+			Mode:       rdd.ScopeModeDiff,
+			HasMore:    false,
+			Files: []rdd.FrozenFile{{
+				Path:       "src/app.go",
+				Diff:       "@@ -1 +1 @@\n-func Value() int { return 1 }\n+func Value() int { return 99 }",
+				TotalLines: 5,
+			}},
+		}, nil
+	}
+	return rdd.ScopePage{
+		LineageID:  lineageID,
+		TotalFiles: 1,
+		Cursor:     cursor,
+		HasMore:    false,
+		Files: []rdd.FrozenFile{{
+			Path:    "src/app.go",
+			Diff:    "@@ -1 +1 @@",
+			Content: "package src\n\nfunc Value() int {\n\treturn 99\n}\n",
+		}},
+	}, nil
+}
+
+func (h *diffRangeReviewHost) ReadFileRange(lineageID, path string, startLine, endLine int) (any, error) {
+	h.mu.Lock()
+	h.rangeCalls = append(h.rangeCalls, [4]any{lineageID, path, startLine, endLine})
+	err := h.rangeErr
+	h.mu.Unlock()
+	if err != nil {
+		return nil, err
+	}
+	return rdd.FrozenFileRange{
+		LineageID:  lineageID,
+		Revision:   1,
+		Path:       path,
+		StartLine:  startLine,
+		EndLine:    endLine,
+		TotalLines: 5,
+		Content:    "3: func Value() int {\n4: \treturn 99\n5: }",
+	}, nil
+}
+
+func (h *diffRangeReviewHost) modes() []string {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	return append([]string(nil), h.scopeModes...)
+}
+
+func (h *diffRangeReviewHost) calls() [][4]any {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	return append([][4]any(nil), h.rangeCalls...)
+}
+
+func TestReviewHostToolsExposeDiffScopeAndFileRange(t *testing.T) {
+	repo := initTestGitRepo(t)
+	host := &diffRangeReviewHost{}
+	runner := NewRunner(RunnerConfig{RepoRoot: repo, ReviewHost: host})
+
+	toolByName := func(role, lineageID string) map[string]ToolDefinition {
+		out := map[string]ToolDefinition{}
+		for _, td := range runner.toolsForRole(role, lineageID) {
+			out[td.Function.Name] = td
+		}
+		return out
+	}
+
+	for _, role := range []string{"review-risk", "review-resilience", "review-readability", "review-reliability", "review-refuter"} {
+		tools := toolByName(role, "review-abc123")
+		for _, want := range []string{"read_review_scope", "submit_review_findings", "read_review_file"} {
+			if _, ok := tools[want]; !ok {
+				t.Fatalf("%s tools missing %q (have %d tools)", role, want, len(tools))
+			}
+		}
+		if _, ok := tools["read_review_blockers"]; ok {
+			t.Fatalf("%s must not expose read_review_blockers without ReviewBlockerHost", role)
+		}
+
+		// read_review_scope advertises the optional diff/full mode enum.
+		scopeProps := tools["read_review_scope"].Function.Parameters.(map[string]any)["properties"].(map[string]any)
+		modeProp, ok := scopeProps["mode"].(map[string]any)
+		if !ok {
+			t.Fatalf("%s read_review_scope missing mode property", role)
+		}
+		enum, _ := modeProp["enum"].([]string)
+		if len(enum) != 2 || enum[0] != rdd.ScopeModeDiff || enum[1] != rdd.ScopeModeFull {
+			t.Fatalf("%s mode enum = %v, want [diff full]", role, modeProp["enum"])
+		}
+
+		// read_review_file is bound -> only "path" is required.
+		fileParams := tools["read_review_file"].Function.Parameters.(map[string]any)
+		req, _ := fileParams["required"].([]string)
+		if len(req) != 1 || req[0] != "path" {
+			t.Fatalf("%s read_review_file required = %v, want [path]", role, fileParams["required"])
+		}
+		fileProps := fileParams["properties"].(map[string]any)
+		for _, want := range []string{"lineageId", "path", "startLine", "endLine"} {
+			if _, ok := fileProps[want]; !ok {
+				t.Fatalf("%s read_review_file missing property %q", role, want)
+			}
+		}
+	}
+
+	// Unbound lineage: lineageId becomes required for both scope and range reads.
+	unbound := toolByName("review-risk", "")
+	unboundFile := unbound["read_review_file"].Function.Parameters.(map[string]any)
+	if req, _ := unboundFile["required"].([]string); len(req) != 2 || req[0] != "lineageId" || req[1] != "path" {
+		t.Fatalf("unbound read_review_file required = %v, want [lineageId path]", unboundFile["required"])
+	}
+	unboundScope := unbound["read_review_scope"].Function.Parameters.(map[string]any)
+	if req, _ := unboundScope["required"].([]string); len(req) != 1 || req[0] != "lineageId" {
+		t.Fatalf("unbound read_review_scope required = %v, want [lineageId]", unboundScope["required"])
+	}
+}
+
+func TestReadReviewScopeDefaultsToDiffModeAndTracksCoverage(t *testing.T) {
+	repo := initTestGitRepo(t)
+	host := &diffRangeReviewHost{}
+	runner := NewRunner(RunnerConfig{RepoRoot: repo, ReviewHost: host})
+
+	const lineageID = "review-abc123"
+	tracker := &reviewScopeTracker{}
+
+	out, submitted := runner.executeToolCall("review-risk", nil, lineageID, makeToolCall("read_review_scope", `{"cursor":0}`), tracker)
+	if submitted {
+		t.Fatal("read_review_scope must not report a submission")
+	}
+	if got := host.modes(); len(got) != 1 || got[0] != rdd.ScopeModeDiff {
+		t.Fatalf("default scope mode calls = %v, want [diff]", got)
+	}
+	if !tracker.fullyRead || tracker.readCount != 1 {
+		t.Fatalf("tracker after diff page = %+v, want readCount 1 fullyRead true", tracker)
+	}
+	// Diff pages carry totalLines metadata and echo the mode.
+	if !strings.Contains(out, "totalLines") || !strings.Contains(out, `"mode":"diff"`) {
+		t.Fatalf("diff scope output missing totalLines/mode: %s", out)
+	}
+
+	// Explicit mode "full" is passed through verbatim.
+	_, _ = runner.executeToolCall("review-risk", nil, lineageID,
+		makeToolCall("read_review_scope", `{"cursor":0,"mode":"full"}`), &reviewScopeTracker{})
+	got := host.modes()
+	if len(got) != 2 || got[1] != rdd.ScopeModeFull {
+		t.Fatalf("explicit scope modes = %v, want [diff full]", got)
+	}
+}
+
+func TestReadReviewFileEnforcesBindingAndReturnsFrozenRange(t *testing.T) {
+	repo := initTestGitRepo(t)
+	host := &diffRangeReviewHost{}
+	runner := NewRunner(RunnerConfig{RepoRoot: repo, ReviewHost: host})
+	const lineageID = "review-abc123"
+
+	// Mismatched lineageId is rejected before the host is touched.
+	out, _ := runner.executeToolCall("review-risk", nil, lineageID,
+		makeToolCall("read_review_file", `{"lineageId":"review-zzz999","path":"src/app.go"}`), nil)
+	if !strings.Contains(out, "does not match bound lineage") {
+		t.Fatalf("expected bound-lineage mismatch error, got %s", out)
+	}
+	if n := len(host.calls()); n != 0 {
+		t.Fatalf("ReadFileRange must not be called on mismatch, calls=%d", n)
+	}
+
+	// Empty path is rejected.
+	out, _ = runner.executeToolCall("review-risk", nil, lineageID, makeToolCall("read_review_file", `{"path":"  "}`), nil)
+	if !strings.Contains(out, "path is required") {
+		t.Fatalf("expected path-required error, got %s", out)
+	}
+	if n := len(host.calls()); n != 0 {
+		t.Fatalf("ReadFileRange must not be called with an empty path, calls=%d", n)
+	}
+
+	// Bound lineage + explicit range returns the frozen range JSON.
+	out, submitted := runner.executeToolCall("review-risk", nil, lineageID,
+		makeToolCall("read_review_file", `{"path":"src/app.go","startLine":3,"endLine":5}`), nil)
+	if submitted {
+		t.Fatal("read_review_file must not report a submission")
+	}
+	var rng rdd.FrozenFileRange
+	if err := json.Unmarshal([]byte(out), &rng); err != nil {
+		t.Fatalf("read_review_file output is not JSON: %v (%s)", err, out)
+	}
+	if rng.LineageID != lineageID || rng.Path != "src/app.go" || rng.StartLine != 3 || rng.EndLine != 5 {
+		t.Fatalf("unexpected frozen range: %+v", rng)
+	}
+	if !strings.Contains(rng.Content, "3: func Value() int {") {
+		t.Fatalf("frozen range content not 1-based line-numbered: %q", rng.Content)
+	}
+	if calls := host.calls(); len(calls) != 1 {
+		t.Fatalf("ReadFileRange calls = %d, want 1", len(calls))
+	} else if call := calls[0]; call[0] != lineageID || call[1] != "src/app.go" || call[2] != 3 || call[3] != 5 {
+		t.Fatalf("ReadFileRange args = %v, want [%s src/app.go 3 5]", call, lineageID)
+	}
+
+	// Unbound task requires (and accepts) an explicit lineageId.
+	out, _ = runner.executeToolCall("review-risk", nil, "", makeToolCall("read_review_file", `{"lineageId":"review-abc123","path":"src/app.go"}`), nil)
+	if !strings.Contains(out, lineageID) {
+		t.Fatalf("unbound read_review_file with explicit lineageId must succeed, got %s", out)
+	}
+
+	// The live worktree is never consulted: mutating the file on disk must not
+	// change the frozen range payload.
+	writeRepoFile(t, repo, "src/app.go", "package src\n\n// LIVE WORKTREE MUTATION\nfunc Value() int { return 12345 }\n")
+	out, _ = runner.executeToolCall("review-risk", nil, lineageID, makeToolCall("read_review_file", `{"path":"src/app.go","startLine":1,"endLine":5}`), nil)
+	if strings.Contains(out, "LIVE WORKTREE MUTATION") || strings.Contains(out, "12345") {
+		t.Fatalf("read_review_file leaked live worktree contents: %s", out)
+	}
+
+	// Host errors surface as tool errors.
+	host.rangeErr = errors.New("frozen snapshot missing")
+	out, _ = runner.executeToolCall("review-risk", nil, lineageID, makeToolCall("read_review_file", `{"path":"src/app.go"}`), nil)
+	if !strings.Contains(out, "frozen snapshot missing") {
+		t.Fatalf("expected host error passthrough, got %s", out)
+	}
+}
+
+func TestReadReviewFileUnavailableWithoutRangeHost(t *testing.T) {
+	repo := initTestGitRepo(t)
+	runner := NewRunner(RunnerConfig{RepoRoot: repo, ReviewHost: &mockReviewHost{}})
+
+	// The tool is not advertised, so the call is rejected as not permitted.
+	out, submitted := runner.executeToolCall("review-risk", nil, "review-abc123",
+		makeToolCall("read_review_file", `{"path":"src/app.go"}`), nil)
+	if submitted {
+		t.Fatal("read_review_file must not report a submission")
+	}
+	if !strings.Contains(out, "not permitted") {
+		t.Fatalf("expected not-permitted error without ReviewFileRangeHost, got %s", out)
+	}
+}
+
+func TestBuildSystemPromptMentionsDiffFirstScopeAndFileRange(t *testing.T) {
+	repo := initTestGitRepo(t)
+	// Only the capability preamble is host-gated: the review-*.md Role Contract body
+	// documents read_review_file/odd_review_file regardless of host support, so this
+	// test inspects the prompt strictly before the Role Contract section.
+	preamble := func(prompt string) string {
+		if idx := strings.Index(prompt, "## Role Contract"); idx >= 0 {
+			return prompt[:idx]
+		}
+		return prompt
+	}
+
+	runner := NewRunner(RunnerConfig{RepoRoot: repo, ReviewHost: &diffRangeReviewHost{}})
+	preambleWithHost := preamble(runner.buildSystemPrompt("review-risk", nil, "review-abc123"))
+	if !strings.Contains(preambleWithHost, "read_review_file") {
+		t.Fatalf("system prompt preamble must mention read_review_file: %s", preambleWithHost)
+	}
+	if !strings.Contains(preambleWithHost, "diff-first") {
+		t.Fatalf("system prompt preamble must mention diff-first read_review_scope: %s", preambleWithHost)
+	}
+
+	// Without the optional interfaces the preamble stays free of those hints so
+	// existing review-host prompts are unchanged.
+	plain := NewRunner(RunnerConfig{RepoRoot: repo, ReviewHost: &mockReviewHost{}})
+	plainPreamble := preamble(plain.buildSystemPrompt("review-risk", nil, "review-abc123"))
+	if plainPreamble == "" {
+		t.Fatal("plain ReviewHost prompt missing a preamble section")
+	}
+	if strings.Contains(plainPreamble, "read_review_file") || strings.Contains(plainPreamble, "diff-first") {
+		t.Fatalf("plain ReviewHost preamble must not mention new optional tooling: %s", plainPreamble)
+	}
+}
+
+// READ-2 / REL-3: bound review tool schemas must never serialize "required": null.
+func TestReviewHostToolsNeverSerializeNullRequired(t *testing.T) {
+	repo := initTestGitRepo(t)
+	host := &blockerScopeHost{scriptedScopeHost: scriptedScopeHost{pages: map[int]rdd.ScopePage{}}}
+	runner := NewRunner(RunnerConfig{RepoRoot: repo, ReviewHost: host})
+
+	const lineageID = "review-abc123"
+	tools := runner.reviewHostTools("review-refuter", lineageID)
+
+	byName := map[string]ToolDefinition{}
+	for _, td := range tools {
+		byName[td.Function.Name] = td
+	}
+	for _, want := range []string{"read_review_scope", "submit_review_findings", "read_review_blockers"} {
+		if _, ok := byName[want]; !ok {
+			t.Fatalf("bound review-refuter tools missing %q (have %d tools)", want, len(tools))
+		}
+	}
+
+	raw, err := json.Marshal(tools)
+	if err != nil {
+		t.Fatalf("marshal tools: %v", err)
+	}
+	if strings.Contains(string(raw), `"required":null`) {
+		t.Fatalf("bound tool schemas must never serialize null required: %s", raw)
+	}
+
+	for _, name := range []string{"read_review_scope", "read_review_blockers"} {
+		params := byName[name].Function.Parameters.(map[string]any)
+		required, present := params["required"]
+		if !present {
+			continue
+		}
+		list, ok := required.([]string)
+		if !ok || list == nil {
+			t.Fatalf("%s required = %#v (%T), want non-nil empty slice or omitted", name, required, required)
+		}
+		if len(list) != 0 {
+			t.Fatalf("%s bound required = %v, want empty", name, list)
+		}
+	}
+
+	// Unbound tasks still require lineageId on both schemas.
+	unboundTools := runner.reviewHostTools("review-refuter", "")
+	unboundRaw, err := json.Marshal(unboundTools)
+	if err != nil {
+		t.Fatalf("marshal unbound tools: %v", err)
+	}
+	if strings.Contains(string(unboundRaw), `"required":null`) {
+		t.Fatalf("unbound tool schemas must never serialize null required: %s", unboundRaw)
+	}
+	for _, td := range unboundTools {
+		if td.Function.Name != "read_review_scope" && td.Function.Name != "read_review_blockers" {
+			continue
+		}
+		req, _ := td.Function.Parameters.(map[string]any)["required"].([]string)
+		if len(req) != 1 || req[0] != "lineageId" {
+			t.Fatalf("%s unbound required = %v, want [lineageId]", td.Function.Name, req)
+		}
+	}
+}
+
+// RES-3: resuming an interrupted review task must not force scope re-reads.
+func TestReviewScopeTrackerHydratesFromPriorMessages(t *testing.T) {
+	page0, err := json.Marshal(rdd.ScopePage{TotalFiles: 2, Cursor: 0, NextCursor: 1, HasMore: true, Files: []rdd.FrozenFile{{Path: "a.go"}}})
+	if err != nil {
+		t.Fatalf("marshal page0: %v", err)
+	}
+	page1, err := json.Marshal(rdd.ScopePage{TotalFiles: 2, Cursor: 1, NextCursor: 0, HasMore: false, Files: []rdd.FrozenFile{{Path: "b.go"}}})
+	if err != nil {
+		t.Fatalf("marshal page1: %v", err)
+	}
+
+	tracker := &reviewScopeTracker{}
+	tracker.hydrateFromMessages([]Message{
+		{Role: "user", Name: "read_review_scope", Content: string(page0)},                      // wrong role -> ignored
+		{Role: "tool", Name: "read_review_file", Content: `{"path":"a.go","content":"1: x"}`},  // other tool -> ignored
+		{Role: "tool", Name: "read_review_scope", Content: `{"error":"no page for cursor 9"}`}, // error payload -> ignored
+		{Role: "tool", Name: "read_review_scope", Content: `not json`},                         // invalid -> ignored
+		{Role: "tool", Name: "read_review_scope", Content: `{"lineageId":"review-abc123"}`},    // no page metadata -> ignored
+		{Role: "tool", Name: "read_review_scope", Content: ""},                                 // empty -> ignored
+		{Role: "tool", Name: "read_review_scope", Content: string(page0)},                      // counted
+	})
+	if tracker.readCount != 1 || tracker.fullyRead {
+		t.Fatalf("tracker after partial hydration = %+v, want readCount 1 fullyRead false", tracker)
+	}
+	tracker.hydrateFromMessages([]Message{{Role: "tool", Name: "read_review_scope", Content: string(page1)}})
+	if tracker.readCount != 2 || !tracker.fullyRead {
+		t.Fatalf("tracker after full hydration = %+v, want readCount 2 fullyRead true", tracker)
+	}
+
+	// nil tracker / nil messages must be safe.
+	var nilTracker *reviewScopeTracker
+	nilTracker.hydrateFromMessages([]Message{{Role: "tool", Name: "read_review_scope", Content: string(page0)}})
+	(&reviewScopeTracker{}).hydrateFromMessages(nil)
+}
+
+func TestReviewStartContinueHydratesScopeCoverage(t *testing.T) {
+	repo := initTestGitRepo(t)
+	writeRepoFile(t, repo, "src/app.go", "package src\n\nfunc Value() int {\n\treturn 99\n}\n")
+
+	eng := rdd.NewEngine(repo)
+	startRes, err := eng.Start(rdd.StartRequest{
+		Lenses:       []string{"risk", "reliability"},
+		LensesReason: "resume hydration check",
+	})
+	if err != nil {
+		t.Fatalf("rdd.Start: %v", err)
+	}
+	if _, err := eng.AnswerConsent(startRes.LineageID, "granted"); err != nil {
+		t.Fatalf("rdd.AnswerConsent: %v", err)
+	}
+
+	var calls atomic.Int32
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		n := calls.Add(1)
+		w.Header().Set("Content-Type", "application/json")
+		switch n {
+		case 1:
+			// First attempt: read the (single-page) frozen scope, then hit maxTurns.
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"id": "r1", "model": "deepseek-v4-pro",
+				"choices": []map[string]any{{
+					"index": 0,
+					"message": map[string]any{
+						"role": "assistant", "content": "",
+						"tool_calls": []map[string]any{{
+							"id": "call_scope", "type": "function",
+							"function": map[string]any{"name": "read_review_scope", "arguments": `{"cursor":0}`},
+						}},
+					},
+					"finish_reason": "tool_calls",
+				}},
+			})
+		case 2:
+			// Resumed attempt submits immediately, without re-reading scope.
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"id": "r2", "model": "deepseek-v4-pro",
+				"choices": []map[string]any{{
+					"index": 0,
+					"message": map[string]any{
+						"role": "assistant", "content": "",
+						"tool_calls": []map[string]any{{
+							"id": "call_submit", "type": "function",
+							"function": map[string]any{
+								"name":      "submit_review_findings",
+								"arguments": `{"findings":[{"id":"RISK-1","severity":"SEVERE","causality":"candidate","location":"src/app.go:4","claim":"magic 99"}]}`,
+							},
+						}},
+					},
+					"finish_reason": "tool_calls",
+				}},
+			})
+		default:
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"id": "r3", "model": "deepseek-v4-pro",
+				"choices": []map[string]any{{
+					"index":         0,
+					"message":       map[string]any{"role": "assistant", "content": "stopping"},
+					"finish_reason": "stop",
+				}},
+			})
+		}
+	}))
+	defer srv.Close()
+
+	profiles := config.DefaultProfilesConfig()
+	profiles.ActiveProfile = "deepseek-hybrid"
+	ds := profiles.Providers["deepseek"]
+	ds.BaseURL = srv.URL + "/v1"
+	profiles.Providers["deepseek"] = ds
+	if err := config.SaveProfiles(repo, profiles); err != nil {
+		t.Fatalf("SaveProfiles: %v", err)
+	}
+
+	runner := NewRunner(RunnerConfig{
+		RepoRoot:   repo,
+		ReviewHost: &mockReviewHost{eng: eng},
+		LookupEnv: func(k string) (string, bool) {
+			if k == "DEEPSEEK_API_KEY" {
+				return "ds-key", true
+			}
+			return "", false
+		},
+	})
+
+	countScopeReads := func(msgs []Message) int {
+		n := 0
+		for _, m := range msgs {
+			if m.Role == "tool" && m.Name == "read_review_scope" {
+				n++
+			}
+		}
+		return n
+	}
+
+	rec, err := runner.Run(context.Background(), RunRequest{
+		Role:      "review-risk",
+		LineageID: startRes.LineageID,
+		Task:      "Read the frozen snapshot, then submit findings.",
+		MaxTurns:  1,
+	})
+	if err != nil {
+		t.Fatalf("Runner.Run(review-risk): %v", err)
+	}
+	if rec.Status != TaskStatusMaxTurns {
+		t.Fatalf("status = %q, want %q (%s)", rec.Status, TaskStatusMaxTurns, rec.Error)
+	}
+	if rec.SubmittedToLineage {
+		t.Fatal("first attempt must not have submitted")
+	}
+	if countScopeReads(rec.Messages) != 1 {
+		t.Fatalf("first attempt scope reads = %d, want 1 (messages: %+v)", countScopeReads(rec.Messages), rec.Messages)
+	}
+	var persistedScope bool
+	for _, m := range rec.Messages {
+		if m.Role == "tool" && m.Name == "read_review_scope" && strings.Contains(m.Content, "src/app.go") {
+			persistedScope = true
+		}
+	}
+	if !persistedScope {
+		t.Fatalf("expected a persisted read_review_scope tool response, got %+v", rec.Messages)
+	}
+
+	resumed, err := runner.Continue(context.Background(), ContinueRequest{
+		TaskID:   rec.TaskID,
+		Prompt:   "Submit your findings now.",
+		MaxTurns: 2,
+	})
+	if err != nil {
+		t.Fatalf("Runner.Continue: %v", err)
+	}
+	if resumed.Status != TaskStatusCompleted {
+		t.Fatalf("resumed status = %q, want completed (%s)", resumed.Status, resumed.Error)
+	}
+	if !resumed.SubmittedToLineage {
+		t.Fatal("resumed review must submit using hydrated scope coverage instead of re-reading scope")
+	}
+	if got := calls.Load(); got != 2 {
+		t.Fatalf("LLM HTTP calls = %d, want 2 (scope read, then submit)", got)
+	}
+	if got := countScopeReads(resumed.Messages); got != 1 {
+		t.Fatalf("resumed scope reads = %d, want 1 (resume must not re-read the snapshot)", got)
+	}
+}
+
+func TestBuildSystemPromptIncludesReadReviewFileTurnBudget(t *testing.T) {
+	repo := initTestGitRepo(t)
+
+	const guidance = "batch at most 4-6 targeted read_review_file calls across 1-2 turns"
+
+	runner := NewRunner(RunnerConfig{RepoRoot: repo, ReviewHost: &diffRangeReviewHost{}})
+	prompt := runner.buildSystemPrompt("review-risk", nil, "review-abc123")
+	if !strings.Contains(prompt, guidance) {
+		t.Fatalf("system prompt missing read_review_file turn-budget guidance: %s", prompt)
+	}
+	if contractIdx := strings.Index(prompt, "## Role Contract"); contractIdx >= 0 {
+		if strings.Index(prompt, guidance) > contractIdx {
+			t.Fatal("turn-budget guidance must be part of the capability preamble, before the Role Contract")
+		}
+	}
+	if !strings.Contains(prompt, "submit_review_findings immediately") {
+		t.Fatalf("turn-budget guidance must tell the lens to submit immediately: %s", prompt)
+	}
+
+	// Hosts without ReviewFileRangeHost must not advertise the range budget.
+	plain := NewRunner(RunnerConfig{RepoRoot: repo, ReviewHost: &mockReviewHost{}})
+	if plainPrompt := plain.buildSystemPrompt("review-risk", nil, "review-abc123"); strings.Contains(plainPrompt, guidance) {
+		t.Fatalf("plain ReviewHost prompt must not mention the read_review_file budget: %s", plainPrompt)
+	}
+}

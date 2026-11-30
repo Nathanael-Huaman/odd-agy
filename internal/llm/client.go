@@ -20,9 +20,14 @@ import (
 	"github.com/Nathanael-Huaman/odd-agy/internal/config"
 )
 
+// defaultHeaderTimeout bounds the wait for live response headers and
+// defaultIdleTimeout bounds the wait between live streaming chunks. High-effort
+// reasoning models may think for minutes before emitting the first byte or the
+// next chunk, so both defaults are intentionally generous; tests keep their
+// short custom timeouts intact via WithTimeouts / direct field overrides.
 const (
-	defaultHeaderTimeout     = 90 * time.Second
-	defaultIdleTimeout       = 60 * time.Second
+	defaultHeaderTimeout     = 180 * time.Second
+	defaultIdleTimeout       = 180 * time.Second
 	defaultMaxRequestTimeout = 30 * time.Minute
 	defaultProbeTimeout      = 5 * time.Second
 	maxResponseBytes         = 8 << 20 // 8 MiB
@@ -99,6 +104,32 @@ type ChatRequest struct {
 	ToolChoice  any
 	MaxTokens   int
 	Temperature *float64
+	// ReasoningEffort is the abstract effort level requested for this call
+	// (low|medium|high|xhigh|max). It is normalized per provider compatibility
+	// and omitted entirely when unsupported.
+	ReasoningEffort string
+}
+
+// normalizeWireReasoningEffort maps an abstract effort level onto the value accepted
+// by a provider compatibility mode. deepseek-thinking has no reasoning_effort support,
+// so it is always omitted there.
+func normalizeWireReasoningEffort(effort, compatibility string) string {
+	if compatibility == config.CompatibilityDeepSeekThinking {
+		return ""
+	}
+	switch strings.ToLower(strings.TrimSpace(effort)) {
+	case "low":
+		return "low"
+	case "medium":
+		return "medium"
+	case "high":
+		return "high"
+	case "xhigh", "max":
+		// OpenAI-compatible wire safety: clamp the extended levels to high.
+		return "high"
+	default:
+		return ""
+	}
 }
 
 // Usage tracks token consumption reported by a provider.
@@ -170,6 +201,9 @@ type ResolvedCandidate struct {
 	Endpoint       config.ResolvedEndpoint
 	Skipped        bool
 	SkipReason     string
+	// Effort carries the configured RoleRoute.Effort (low|medium|high|xhigh|max)
+	// for this candidate so the runner can request matching reasoning effort.
+	Effort string
 }
 
 // NativeFallback is returned when role execution falls back to native Antigravity OAuth.
@@ -181,9 +215,13 @@ type NativeFallback struct {
 
 // Client speaks OpenAI-compatible chat completions (including deepseek-thinking).
 type Client struct {
-	httpClient        *http.Client
-	headerTimeout     time.Duration
-	idleTimeout       time.Duration
+	httpClient    *http.Client
+	headerTimeout time.Duration
+	idleTimeout   time.Duration
+	// ownsTransport is true only when the Client created its own default
+	// http.Client/Transport, so WithTimeouts may safely retune that transport
+	// and never mutate a caller-supplied one.
+	ownsTransport     bool
 	maxRequestTimeout time.Duration
 }
 
@@ -205,15 +243,46 @@ func newDefaultHTTPClient(headerTimeout time.Duration) *http.Client {
 
 // NewClient creates a new OpenAI-compatible HTTP client.
 func NewClient(httpClient *http.Client) *Client {
+	ownsTransport := false
 	if httpClient == nil {
 		httpClient = newDefaultHTTPClient(defaultHeaderTimeout)
+		ownsTransport = true
 	}
 	return &Client{
 		httpClient:        httpClient,
+		ownsTransport:     ownsTransport,
 		headerTimeout:     defaultHeaderTimeout,
 		idleTimeout:       defaultIdleTimeout,
 		maxRequestTimeout: defaultMaxRequestTimeout,
 	}
+}
+
+// WithTimeouts overrides the client's default header timeout, stream idle timeout,
+// and total request timeout. Non-positive values leave the corresponding timeout
+// untouched, so callers (and unit tests) can shorten a single dimension without
+// giving up the generous production defaults. It returns the receiver for chaining.
+func (c *Client) WithTimeouts(headerTimeout, idleTimeout, maxRequestTimeout time.Duration) *Client {
+	if c == nil {
+		return nil
+	}
+	if headerTimeout > 0 {
+		c.headerTimeout = headerTimeout
+		// Only retune the transport knob when the client owns that transport, so a
+		// caller-supplied http.Client/Transport is never silently rewritten (even
+		// when its ResponseHeaderTimeout happens to equal our own default).
+		if c.ownsTransport && c.httpClient != nil {
+			if tr, ok := c.httpClient.Transport.(*http.Transport); ok && tr != nil {
+				tr.ResponseHeaderTimeout = headerTimeout
+			}
+		}
+	}
+	if idleTimeout > 0 {
+		c.idleTimeout = idleTimeout
+	}
+	if maxRequestTimeout > 0 {
+		c.maxRequestTimeout = maxRequestTimeout
+	}
+	return c
 }
 
 func (c *Client) effectiveIdleTimeout() time.Duration {
@@ -251,13 +320,14 @@ type wireMessage struct {
 }
 
 type wireChatRequest struct {
-	Model       string           `json:"model"`
-	Messages    []wireMessage    `json:"messages"`
-	Tools       []ToolDefinition `json:"tools,omitempty"`
-	ToolChoice  any              `json:"tool_choice,omitempty"`
-	MaxTokens   int              `json:"max_tokens,omitempty"`
-	Temperature *float64         `json:"temperature,omitempty"`
-	Stream      bool             `json:"stream"`
+	Model           string           `json:"model"`
+	Messages        []wireMessage    `json:"messages"`
+	Tools           []ToolDefinition `json:"tools,omitempty"`
+	ToolChoice      any              `json:"tool_choice,omitempty"`
+	MaxTokens       int              `json:"max_tokens,omitempty"`
+	Temperature     *float64         `json:"temperature,omitempty"`
+	ReasoningEffort string           `json:"reasoning_effort,omitempty"`
+	Stream          bool             `json:"stream"`
 }
 
 // ChatCompletions invokes POST <BaseURL>/chat/completions with compatibility handling.
@@ -305,13 +375,14 @@ func (c *Client) ChatCompletions(ctx context.Context, ep config.ResolvedEndpoint
 	}
 
 	payload := wireChatRequest{
-		Model:       req.Model,
-		Messages:    wireMsgs,
-		Tools:       sortedTools,
-		ToolChoice:  toolChoice,
-		MaxTokens:   req.MaxTokens,
-		Temperature: req.Temperature,
-		Stream:      true,
+		Model:           req.Model,
+		Messages:        wireMsgs,
+		Tools:           sortedTools,
+		ToolChoice:      toolChoice,
+		MaxTokens:       req.MaxTokens,
+		Temperature:     req.Temperature,
+		ReasoningEffort: normalizeWireReasoningEffort(req.ReasoningEffort, ep.Compatibility),
+		Stream:          true,
 	}
 
 	maxTimeout := c.effectiveMaxRequestTimeout()
@@ -925,18 +996,24 @@ func ResolveRoleChain(
 	}
 
 	var targets []config.RoleTarget
+	overrideEffort := ""
 	if strings.TrimSpace(providerOverride) != "" {
 		provCfg, exists := profiles.Providers[providerOverride]
 		if !exists {
 			return nil, nil, fmt.Errorf("unknown provider %q", providerOverride)
 		}
 		model := strings.TrimSpace(modelOverride)
-		if model == "" {
-			if route, hasRole := prof.Roles[role]; hasRole && route.Provider == providerOverride && route.Model != "" {
-				model = route.Model
-			} else {
-				model = provCfg.DefaultModel
+		if route, hasRole := prof.Roles[role]; hasRole {
+			// Only inherit route metadata when the configured route targets the override.
+			if route.Provider == providerOverride {
+				overrideEffort = route.Effort
 			}
+			if model == "" && route.Provider == providerOverride && route.Model != "" {
+				model = route.Model
+			}
+		}
+		if model == "" {
+			model = provCfg.DefaultModel
 		}
 		targets = []config.RoleTarget{{
 			Runtime:  config.RuntimeExternalMCP,
@@ -963,7 +1040,22 @@ func ResolveRoleChain(
 	candidates := make([]ResolvedCandidate, 0, len(targets))
 	var nativeFB *NativeFallback
 
-	for _, t := range targets {
+	// efforts is parallel to targets: only the primary (non-fallback) route carries
+	// a configured Effort; fallback targets inherit none.
+	efforts := make([]string, len(targets))
+	if len(efforts) > 0 {
+		if strings.TrimSpace(providerOverride) != "" {
+			efforts[0] = overrideEffort
+		} else if route, ok := prof.Roles[role]; ok {
+			efforts[0] = route.Effort
+		}
+	}
+
+	for i, t := range targets {
+		targetEffort := ""
+		if i < len(efforts) {
+			targetEffort = efforts[i]
+		}
 		if t.Runtime == config.RuntimeAgyNative {
 			nativeFB = &NativeFallback{
 				Role:   role,
@@ -982,6 +1074,7 @@ func ResolveRoleChain(
 				Target:     t,
 				Skipped:    true,
 				SkipReason: fmt.Sprintf("unknown provider %q", t.Provider),
+				Effort:     targetEffort,
 			})
 			continue
 		}
@@ -993,6 +1086,7 @@ func ResolveRoleChain(
 				ProviderConfig: provCfg,
 				Skipped:        true,
 				SkipReason:     redactError(err),
+				Effort:         targetEffort,
 			})
 			continue
 		}
@@ -1003,6 +1097,7 @@ func ResolveRoleChain(
 				Endpoint:       ep,
 				Skipped:        true,
 				SkipReason:     fmt.Sprintf("missing API key env %q", provCfg.APIKeyEnv),
+				Effort:         targetEffort,
 			})
 			continue
 		}
@@ -1011,6 +1106,7 @@ func ResolveRoleChain(
 			Target:         t,
 			ProviderConfig: provCfg,
 			Endpoint:       ep,
+			Effort:         targetEffort,
 		})
 	}
 

@@ -19,6 +19,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/Nathanael-Huaman/odd-agy/internal/assets"
 	"github.com/Nathanael-Huaman/odd-agy/internal/config"
 	"github.com/Nathanael-Huaman/odd-agy/internal/rdd"
 )
@@ -34,11 +35,11 @@ const (
 	defaultTaskTimeout     = 5 * time.Minute
 	defaultTaskMaxDuration = 30 * time.Minute
 	defaultShellTimeout    = 60 * time.Second
-	maxToolOutputBytes   = 64 * 1024
-	maxReadFileBytes     = 128 * 1024
-	maxGrepMatches       = 100
-	maxGlobMatches       = 200
-	maxDirEntries        = 200
+	maxToolOutputBytes     = 64 * 1024
+	maxReadFileBytes       = 128 * 1024
+	maxGrepMatches         = 100
+	maxGlobMatches         = 200
+	maxDirEntries          = 200
 )
 
 // AttemptInfo records one provider attempt during fallback resolution.
@@ -122,6 +123,180 @@ type ProfilesSummary struct {
 type ReviewHost interface {
 	Scope(lineageID string, cursor int) (any, error)
 	Submit(lineageID, role string, findings []rdd.Finding, verdicts []rdd.RefuterVerdict) (any, error)
+}
+
+// ReviewBlockerHost optionally exposes pending blockers for review-refuter without
+// breaking existing ReviewHost implementations.
+type ReviewBlockerHost interface {
+	Blockers(lineageID string) (any, error)
+}
+
+// ReviewDiffScopeHost optionally supports diff-first scope pagination ("diff" vs "full").
+type ReviewDiffScopeHost interface {
+	ScopeWithMode(lineageID string, cursor int, mode string) (any, error)
+}
+
+// ReviewFileRangeHost optionally exposes bounded line-range reads from the frozen snapshot.
+type ReviewFileRangeHost interface {
+	ReadFileRange(lineageID, path string, startLine, endLine int) (any, error)
+}
+
+// reviewScopeTracker tracks frozen-snapshot coverage for one review attempt so the
+// runner can refuse a submission while pages remain unread.
+type reviewScopeTracker struct {
+	readCount   int
+	coveredUpTo int
+	fullyRead   bool
+}
+
+// scopePageMeta is the generic-JSON fallback shape used when a ReviewHost returns a
+// page type other than rdd.ScopePage.
+type scopePageMeta struct {
+	TotalFiles int         `json:"totalFiles"`
+	Cursor     int         `json:"cursor"`
+	NextCursor int         `json:"nextCursor"`
+	HasMore    bool        `json:"hasMore"`
+	Files      []scopeFile `json:"files"`
+}
+
+type scopeFile struct {
+	Path    string `json:"path"`
+	Content string `json:"content,omitempty"`
+}
+
+// hydrateFromMessages replays previously persisted read_review_scope tool
+// responses (e.g. from a StartContinue resume) into the tracker so an
+// interrupted task is not forced to re-read pages it already consumed.
+func (t *reviewScopeTracker) hydrateFromMessages(msgs []Message) {
+	if t == nil {
+		return
+	}
+	for _, m := range msgs {
+		if m.Role != "tool" || m.Name != "read_review_scope" {
+			continue
+		}
+		content := strings.TrimSpace(m.Content)
+		if content == "" {
+			continue
+		}
+		// Error payloads ({"error": ...}) and non-scope payloads must never count
+		// as coverage, so require a well-formed page with totalFiles metadata.
+		var probe map[string]json.RawMessage
+		if err := json.Unmarshal([]byte(content), &probe); err != nil {
+			continue
+		}
+		if _, isErr := probe["error"]; isErr {
+			continue
+		}
+		if _, hasTotal := probe["totalFiles"]; !hasTotal {
+			continue
+		}
+		var meta scopePageMeta
+		if err := json.Unmarshal([]byte(content), &meta); err != nil {
+			continue
+		}
+		t.observe(meta)
+	}
+}
+
+// observe records progress through the frozen snapshot pages.
+func (t *reviewScopeTracker) observe(page any) {
+	if t == nil {
+		return
+	}
+	meta, ok := scopePageOf(page)
+	if !ok {
+		return
+	}
+	t.readCount++
+	if meta.TotalFiles == 0 {
+		t.fullyRead = true
+		return
+	}
+	end := meta.Cursor + len(meta.Files)
+	if meta.Cursor <= t.coveredUpTo && end > t.coveredUpTo {
+		t.coveredUpTo = end
+	}
+	if !meta.HasMore && t.coveredUpTo >= meta.TotalFiles {
+		t.fullyRead = true
+	}
+}
+
+// scopePageOf coerces a ReviewHost scope result into scopePageMeta.
+func scopePageOf(page any) (scopePageMeta, bool) {
+	switch p := page.(type) {
+	case rdd.ScopePage:
+		meta := scopePageMeta{TotalFiles: p.TotalFiles, Cursor: p.Cursor, NextCursor: p.NextCursor, HasMore: p.HasMore}
+		meta.Files = make([]scopeFile, 0, len(p.Files))
+		for _, f := range p.Files {
+			meta.Files = append(meta.Files, scopeFile{Path: f.Path, Content: f.Content})
+		}
+		return meta, true
+	case *rdd.ScopePage:
+		if p == nil {
+			return scopePageMeta{}, false
+		}
+		return scopePageOf(*p)
+	default:
+		raw, err := json.Marshal(page)
+		if err != nil {
+			return scopePageMeta{}, false
+		}
+		var meta scopePageMeta
+		if err := json.Unmarshal(raw, &meta); err != nil {
+			return scopePageMeta{}, false
+		}
+		if meta.TotalFiles == 0 && len(meta.Files) == 0 && !meta.HasMore && meta.Cursor == 0 {
+			// Nothing scope-shaped in the payload.
+			if _, isObj := page.(map[string]any); !isObj {
+				return scopePageMeta{}, false
+			}
+		}
+		return meta, true
+	}
+}
+
+// numberScopePageContent returns a copy of the scope page whose file Contents carry
+// 1-based line numbers, without duplicating the raw payload or mutating the snapshot.
+func numberScopePageContent(page any) any {
+	switch p := page.(type) {
+	case rdd.ScopePage:
+		return numberRDDScopePage(p)
+	case *rdd.ScopePage:
+		if p == nil {
+			return page
+		}
+		return numberRDDScopePage(*p)
+	default:
+		return page
+	}
+}
+
+func numberRDDScopePage(p rdd.ScopePage) rdd.ScopePage {
+	out := p
+	// Copy the file slice so the host's manifest-backed slice is never mutated.
+	out.Files = append([]rdd.FrozenFile(nil), p.Files...)
+	for i := range out.Files {
+		out.Files[i].Content = numberLines(out.Files[i].Content)
+	}
+	return out
+}
+
+// numberLines prefixes each line with its 1-based index, leaving the redaction
+// placeholder and empty content untouched.
+func numberLines(content string) string {
+	if content == "" || content == "[REDACTED SENSITIVE FILE CONTENT]" {
+		return content
+	}
+	lines := strings.Split(strings.TrimSuffix(content, "\n"), "\n")
+	var b strings.Builder
+	for i, line := range lines {
+		fmt.Fprintf(&b, "%d: %s", i+1, line)
+		if i < len(lines)-1 {
+			b.WriteString("\n")
+		}
+	}
+	return b.String()
 }
 
 // RunnerConfig configures a sandboxed external agentic Runner.
@@ -296,7 +471,7 @@ func (r *Runner) StartRun(ctx context.Context, req RunRequest) (TaskRecord, <-ch
 		AllowedSurfaces: surfaces,
 		LineageID:       lineageID,
 		Messages: []Message{
-			{Role: "system", Content: buildSystemPrompt(role, surfaces, lineageID, r.reviewHost != nil)},
+			{Role: "system", Content: r.buildSystemPrompt(role, surfaces, lineageID)},
 			{Role: "user", Content: req.Task},
 		},
 		Status:    TaskStatusRunning,
@@ -668,14 +843,23 @@ func (r *Runner) executeWithCandidates(
 		var retryOnNext bool
 		attemptSubmitted := rec.SubmittedToLineage
 		hitMaxTurns := false
+		var scopeTracker *reviewScopeTracker
+		if isReviewRole(rec.Role) && r.reviewHost != nil {
+			scopeTracker = &reviewScopeTracker{}
+			// RES-3: a resumed review task (StartContinue) may already carry
+			// read_review_scope tool responses; replay them so submit is not
+			// falsely rejected for pages the lens already read.
+			scopeTracker.hydrateFromMessages(attemptMsgs)
+		}
 
 		for turn := 0; turn < maxTurns; turn++ {
 			turnsTaken++
 			resp, err := r.client.ChatCompletions(ctx, cand.Endpoint, ChatRequest{
-				Model:     cand.Target.Model,
-				Messages:  attemptMsgs,
-				Tools:     tools,
-				MaxTokens: maxTokens,
+				Model:           cand.Target.Model,
+				Messages:        attemptMsgs,
+				Tools:           tools,
+				MaxTokens:       maxTokens,
+				ReasoningEffort: cand.Effort,
 			})
 			if err != nil {
 				loopErr = err
@@ -706,7 +890,7 @@ func (r *Runner) executeWithCandidates(
 			}
 
 			for _, tc := range asstMsg.ToolCalls {
-				toolOut, submitted := r.executeToolCall(rec.Role, rec.AllowedSurfaces, rec.LineageID, tc)
+				toolOut, submitted := r.executeToolCall(rec.Role, rec.AllowedSurfaces, rec.LineageID, tc, scopeTracker)
 				if touch != nil {
 					touch()
 				}
@@ -721,11 +905,14 @@ func (r *Runner) executeWithCandidates(
 				})
 			}
 
+			// Immediate post-submit termination: a review role that already submitted its
+			// structured verdict never needs another LLM turn (no redundant summary call).
+			if isReviewRole(rec.Role) && r.reviewHost != nil && attemptSubmitted {
+				finalResp = fmt.Sprintf("Submitted %s review to lineage %s.", rec.Role, rec.LineageID)
+				break
+			}
+
 			if turn == maxTurns-1 {
-				if attemptSubmitted {
-					finalResp = "submitted review findings to lineage"
-					break
-				}
 				hitMaxTurns = true
 			} else {
 				progressRec := rec
@@ -875,7 +1062,9 @@ func (r *Runner) saveTask(rec TaskRecord) error {
 }
 
 func (r *Runner) reviewHostTools(role, lineageID string) []ToolDefinition {
-	scopeRequired := []string(nil)
+	// Never leave "required" nil: encoding a nil []string yields JSON null, which
+	// strict JSON Schema validators reject. An empty non-nil slice serializes as [].
+	scopeRequired := []string{}
 	if strings.TrimSpace(lineageID) == "" {
 		scopeRequired = []string{"lineageId"}
 	}
@@ -931,7 +1120,7 @@ func (r *Runner) reviewHostTools(role, lineageID string) []ToolDefinition {
 		submitRequired = append([]string{"lineageId"}, submitRequired...)
 	}
 
-	return []ToolDefinition{
+	tools := []ToolDefinition{
 		{
 			Type: "function",
 			Function: FunctionDefinition{
@@ -960,6 +1149,65 @@ func (r *Runner) reviewHostTools(role, lineageID string) []ToolDefinition {
 			},
 		},
 	}
+
+	// Diff-first scope: when the host supports it, expose an optional mode so the lens
+	// can stay on the compact diff payload and pull surrounding context on demand.
+	if _, supportsDiff := r.reviewHost.(ReviewDiffScopeHost); supportsDiff {
+		scopeProps := tools[0].Function.Parameters.(map[string]any)["properties"].(map[string]any)
+		scopeProps["mode"] = map[string]any{
+			"type":        "string",
+			"enum":        []string{rdd.ScopeModeDiff, rdd.ScopeModeFull},
+			"description": `Scope mode: defaults to "diff" (diff-first with totalLines metadata; use read_review_file for surrounding frozen context).`,
+		}
+		tools[0].Function.Description = "Read paginated frozen candidate snapshot pages for the bound RDD review lineage. Defaults to diff-first pages (per-file Diff plus totalLines); pass mode \"full\" only when the whole frozen file content is required. Never reads the live worktree."
+	}
+
+	// Bounded frozen file-range reads: appended for every review role (including
+	// review-refuter) whenever the host can serve them.
+	if _, supportsRange := r.reviewHost.(ReviewFileRangeHost); supportsRange {
+		fileRequired := []string{"path"}
+		if strings.TrimSpace(lineageID) == "" {
+			fileRequired = []string{"lineageId", "path"}
+		}
+		tools = append(tools, ToolDefinition{
+			Type: "function",
+			Function: FunctionDefinition{
+				Name:        "read_review_file",
+				Description: "Read a bounded 1-based line range from a file inside the frozen RDD candidate snapshot (never reads the live worktree).",
+				Parameters: map[string]any{
+					"type": "object",
+					"properties": map[string]any{
+						"lineageId": map[string]any{"type": "string", "description": "RDD review lineage ID (optional when already bound to this task)"},
+						"path":      map[string]any{"type": "string", "description": "Repo-relative frozen file path"},
+						"startLine": map[string]any{"type": "integer", "description": "1-based inclusive start line (default 1)"},
+						"endLine":   map[string]any{"type": "integer", "description": "1-based inclusive end line (optional; capped at 400 lines / 64 KiB)"},
+					},
+					"required": fileRequired,
+				},
+			},
+		})
+	}
+
+	if strings.TrimSpace(role) == "review-refuter" {
+		if _, hasBlockers := r.reviewHost.(ReviewBlockerHost); hasBlockers {
+			tools = append(tools, ToolDefinition{
+				Type: "function",
+				Function: FunctionDefinition{
+					Name:        "read_review_blockers",
+					Description: "Read the exact pending severe blockers for the bound RDD review lineage (no advisories).",
+					Parameters: map[string]any{
+						"type": "object",
+						"properties": map[string]any{
+							"lineageId": map[string]any{"type": "string", "description": "RDD review lineage ID (optional when already bound to this task)"},
+						},
+						"required": scopeRequired,
+					},
+				},
+			})
+		}
+	}
+
+	return tools
 }
 
 func (r *Runner) toolsForRole(role, lineageID string) []ToolDefinition {
@@ -1103,7 +1351,7 @@ func (r *Runner) toolsForRole(role, lineageID string) []ToolDefinition {
 	return tools
 }
 
-func (r *Runner) executeToolCall(role string, allowedSurfaces []string, boundLineageID string, tc ToolCall) (string, bool) {
+func (r *Runner) executeToolCall(role string, allowedSurfaces []string, boundLineageID string, tc ToolCall, tracker *reviewScopeTracker) (string, bool) {
 	allowed := make(map[string]bool)
 	for _, t := range r.toolsForRole(role, boundLineageID) {
 		allowed[t.Function.Name] = true
@@ -1120,6 +1368,7 @@ func (r *Runner) executeToolCall(role string, allowedSurfaces []string, boundLin
 		var args struct {
 			LineageID string `json:"lineageId"`
 			Cursor    int    `json:"cursor"`
+			Mode      string `json:"mode"`
 		}
 		if err := json.Unmarshal([]byte(tc.Function.Arguments), &args); err != nil {
 			return toolErrJSON("invalid arguments: " + err.Error()), false
@@ -1133,11 +1382,86 @@ func (r *Runner) executeToolCall(role string, allowedSurfaces []string, boundLin
 		if lineageID == "" {
 			return toolErrJSON("lineageId is required"), false
 		}
-		page, err := r.reviewHost.Scope(lineageID, args.Cursor)
+		var (
+			page any
+			err  error
+		)
+		if dh, ok := r.reviewHost.(ReviewDiffScopeHost); ok {
+			mode := strings.TrimSpace(args.Mode)
+			if mode == "" {
+				mode = rdd.ScopeModeDiff
+			}
+			page, err = dh.ScopeWithMode(lineageID, args.Cursor, mode)
+		} else {
+			page, err = r.reviewHost.Scope(lineageID, args.Cursor)
+		}
 		if err != nil {
 			return toolErrJSON(err.Error()), false
 		}
-		return mustJSON(page), false
+		pageView := numberScopePageContent(page)
+		if tracker != nil {
+			tracker.observe(page)
+		}
+		return mustJSON(pageView), false
+
+	case "read_review_file":
+		fh, ok := r.reviewHost.(ReviewFileRangeHost)
+		if !ok {
+			return toolErrJSON("read_review_file is not available without ReviewFileRangeHost"), false
+		}
+		var args struct {
+			LineageID string `json:"lineageId"`
+			Path      string `json:"path"`
+			StartLine int    `json:"startLine"`
+			EndLine   int    `json:"endLine"`
+		}
+		if err := json.Unmarshal([]byte(tc.Function.Arguments), &args); err != nil {
+			return toolErrJSON("invalid arguments: " + err.Error()), false
+		}
+		lineageID := strings.TrimSpace(args.LineageID)
+		if lineageID == "" {
+			lineageID = strings.TrimSpace(boundLineageID)
+		} else if boundLineageID != "" && lineageID != boundLineageID {
+			return toolErrJSON(fmt.Sprintf("lineageId %q does not match bound lineage %q", lineageID, boundLineageID)), false
+		}
+		if lineageID == "" {
+			return toolErrJSON("lineageId is required"), false
+		}
+		path := strings.TrimSpace(args.Path)
+		if path == "" {
+			return toolErrJSON("path is required"), false
+		}
+		res, err := fh.ReadFileRange(lineageID, path, args.StartLine, args.EndLine)
+		if err != nil {
+			return toolErrJSON(err.Error()), false
+		}
+		return mustJSON(res), false
+
+	case "read_review_blockers":
+		bh, ok := r.reviewHost.(ReviewBlockerHost)
+		if !ok {
+			return toolErrJSON("read_review_blockers is not available without ReviewBlockerHost"), false
+		}
+		var args struct {
+			LineageID string `json:"lineageId"`
+		}
+		if err := json.Unmarshal([]byte(tc.Function.Arguments), &args); err != nil {
+			return toolErrJSON("invalid arguments: " + err.Error()), false
+		}
+		lineageID := strings.TrimSpace(args.LineageID)
+		if lineageID == "" {
+			lineageID = strings.TrimSpace(boundLineageID)
+		} else if boundLineageID != "" && lineageID != boundLineageID {
+			return toolErrJSON(fmt.Sprintf("lineageId %q does not match bound lineage %q", lineageID, boundLineageID)), false
+		}
+		if lineageID == "" {
+			return toolErrJSON("lineageId is required"), false
+		}
+		res, err := bh.Blockers(lineageID)
+		if err != nil {
+			return toolErrJSON(err.Error()), false
+		}
+		return mustJSON(res), false
 
 	case "submit_review_findings":
 		if r.reviewHost == nil {
@@ -1179,6 +1503,17 @@ func (r *Runner) executeToolCall(role string, allowedSurfaces []string, boundLin
 		}
 		if lineageID == "" {
 			return toolErrJSON("lineageId is required"), false
+		}
+
+		// Hard scope-read completeness gate: never accept a verdict that was formed
+		// without consuming the full frozen snapshot.
+		if tracker != nil {
+			if tracker.readCount == 0 {
+				return toolErrJSON("cannot submit review findings before reading the frozen snapshot via read_review_scope (start with cursor: 0)"), false
+			}
+			if !tracker.fullyRead {
+				return toolErrJSON(fmt.Sprintf("cannot submit review findings while unread frozen snapshot pages remain; call read_review_scope with cursor %d first", tracker.coveredUpTo)), false
+			}
 		}
 
 		findings := make([]rdd.Finding, 0, len(args.Findings))
@@ -1230,12 +1565,21 @@ func (r *Runner) executeToolCall(role string, allowedSurfaces []string, boundLin
 		if err != nil {
 			return toolErrJSON(err.Error()), false
 		}
-		return mustJSON(map[string]any{
+		// Compact ack: expose only this lineage's routing state, never other lenses'
+		// advisories/blockers (which the reviewer must not be able to pre-empt).
+		ack := map[string]any{
 			"submittedToLineage": true,
 			"lineageId":          lineageID,
 			"role":               mappedRole,
-			"result":             res,
-		}), true
+		}
+		if st, ok := res.(rdd.LineageStatus); ok {
+			ack["status"] = st.Status
+			ack["pendingLenses"] = st.PendingLenses
+			ack["nextAction"] = st.NextAction
+		} else if res != nil {
+			ack["result"] = res
+		}
+		return mustJSON(ack), true
 
 	case "read_file":
 		var args struct {
@@ -2873,15 +3217,25 @@ func isSensitiveResolvedPath(realRoot, resolved string) bool {
 	return isSensitiveRelPath(filepath.ToSlash(resolved))
 }
 
-func buildSystemPrompt(role string, surfaces []string, lineageID string, hasReviewHost bool) string {
+func (r *Runner) buildSystemPrompt(role string, surfaces []string, lineageID string) string {
 	var b strings.Builder
 	fmt.Fprintf(&b, "You are the external %s agent for odd-agy.\n", role)
 	b.WriteString("Use only the provided tools within the repository sandbox. ")
 	b.WriteString("Never attempt to access secrets, .env, .ssh, or run git commit/git push.\n")
 	if isReviewRole(role) {
-		if hasReviewHost {
+		if r != nil && r.reviewHost != nil {
 			b.WriteString("Inspect frozen candidate snapshots exclusively via read_review_scope (never access the live worktree).\n")
-			b.WriteString("Submit your structured verdict directly via submit_review_findings, then summarize cleanly.\n")
+			b.WriteString("Submit your structured verdict directly via submit_review_findings once all snapshot pages have been read.\n")
+			if _, hasBlockers := r.reviewHost.(ReviewBlockerHost); hasBlockers && strings.TrimSpace(role) == "review-refuter" {
+				b.WriteString("Use read_review_blockers to fetch the exact pending severe blockers before deciding verdicts.\n")
+			}
+			if _, hasDiffScope := r.reviewHost.(ReviewDiffScopeHost); hasDiffScope {
+				b.WriteString("read_review_scope defaults to diff-first pages: each file carries its Diff plus totalLines metadata instead of the full frozen Content.\n")
+			}
+			if _, hasFileRange := r.reviewHost.(ReviewFileRangeHost); hasFileRange {
+				b.WriteString("Call read_review_file(path, startLine, endLine) whenever a diff hunk or blocker needs surrounding frozen snapshot context.\n")
+				b.WriteString("After reading all read_review_scope pages, batch at most 4-6 targeted read_review_file calls across 1-2 turns for critical surrounding context, then call submit_review_findings immediately.\n")
+			}
 			if lineageID != "" {
 				fmt.Fprintf(&b, "Bound lineageId: %s\n", lineageID)
 			}
@@ -2892,7 +3246,46 @@ func buildSystemPrompt(role string, surfaces []string, lineageID string, hasRevi
 	if len(surfaces) > 0 {
 		fmt.Fprintf(&b, "Allowed edit surfaces: %s\n", strings.Join(surfaces, ", "))
 	}
+	if isReviewRole(role) {
+		if body := r.reviewRoleContract(role); body != "" {
+			b.WriteString("\n## Role Contract\n")
+			b.WriteString(body)
+			b.WriteString("\n")
+		}
+	}
 	return b.String()
+}
+
+// reviewRoleContract loads the role markdown contract body (frontmatter stripped) from the
+// workspace, falling back to the embedded asset copy when the workspace file is absent.
+func (r *Runner) reviewRoleContract(role string) string {
+	relPath, ok := config.RoleAgentRelPath(strings.TrimSpace(role))
+	if !ok {
+		return ""
+	}
+	if r != nil && strings.TrimSpace(r.repoRoot) != "" {
+		if realTarget, _, err := resolveReadPath(r.repoRoot, relPath); err == nil {
+			if data, readErr := os.ReadFile(realTarget); readErr == nil {
+				if _, body, fmErr := assets.ParseFrontmatter(data); fmErr == nil && strings.TrimSpace(body) != "" {
+					return strings.TrimSpace(body)
+				}
+			}
+		}
+	}
+	embeddedRel := strings.TrimPrefix(relPath, ".agents/")
+	agents, err := assets.Agents()
+	if err != nil {
+		return ""
+	}
+	for _, af := range agents {
+		if af.RelPath != embeddedRel {
+			continue
+		}
+		if _, body, fmErr := assets.ParseFrontmatter(af.Content); fmErr == nil && strings.TrimSpace(body) != "" {
+			return strings.TrimSpace(body)
+		}
+	}
+	return ""
 }
 
 var reLineageID = regexp.MustCompile(`\breview-[0-9a-f]+\b`)
