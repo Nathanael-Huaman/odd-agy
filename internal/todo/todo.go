@@ -115,14 +115,15 @@ func (s *Store) Write(items []TaskInput) (State, error) {
 		nextID = 1
 	}
 
+	hasExisting := len(cur.Tasks) > 0
 	seenIDs := make(map[int]bool, len(items))
 	for _, item := range items {
 		if item.ID < 0 {
 			return State{}, fmt.Errorf("invalid negative task id %d", item.ID)
 		}
 		if item.ID > 0 {
-			if !existingIDs[item.ID] {
-				return State{}, fmt.Errorf("unknown task id %d", item.ID)
+			if hasExisting && !existingIDs[item.ID] {
+				return State{}, fmt.Errorf("unknown task id %d (omit id when creating new tasks)", item.ID)
 			}
 			if seenIDs[item.ID] {
 				return State{}, fmt.Errorf("duplicate task id %d", item.ID)

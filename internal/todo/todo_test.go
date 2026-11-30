@@ -221,6 +221,9 @@ func TestStoreValidationInvariantsLeaveStateUnchanged(t *testing.T) {
 	// Write with unknown positive ID or duplicate IDs.
 	_, err = store.Write([]TaskInput{{ID: 99, Title: "Ghost", Status: StatusPending}})
 	assertUnchanged("unknown positive ID Write", err)
+	if err == nil || !strings.Contains(err.Error(), "omit id when creating new tasks") {
+		t.Fatalf("unknown positive ID Write error = %v, want substring %q", err, "omit id when creating new tasks")
+	}
 
 	_, err = store.Write([]TaskInput{
 		{ID: 1, Title: "Dup 1", Status: StatusPending},
@@ -228,3 +231,75 @@ func TestStoreValidationInvariantsLeaveStateUnchanged(t *testing.T) {
 	})
 	assertUnchanged("duplicate ID Write", err)
 }
+
+func TestStoreWriteOnEmptyAcceptsExplicitIDsAndRejectsDuplicates(t *testing.T) {
+	dir := initTempGitRepo(t)
+	store := NewStore(dir)
+
+	// Empty store rejects duplicate IDs without mutating state / creating file.
+	if _, err := store.Write([]TaskInput{
+		{ID: 1, Title: "Dup A", Status: StatusPending},
+		{ID: 1, Title: "Dup B", Status: StatusDone},
+	}); err == nil {
+		t.Fatal("expected duplicate ID Write on empty store to fail")
+	}
+	if _, statErr := os.Stat(store.Path()); !os.IsNotExist(statErr) {
+		t.Fatalf("expected store file not to exist after rejected Write on empty store, statErr=%v", statErr)
+	}
+
+	// Empty store accepts positive unique explicit IDs and sets NextID past max ID.
+	st, err := store.Write([]TaskInput{
+		{ID: 1, Title: "Initial task 1", Status: StatusInProgress},
+		{ID: 2, Title: "Initial task 2", Status: StatusPending},
+	})
+	if err != nil {
+		t.Fatalf("Write on empty store with explicit IDs failed: %v", err)
+	}
+	if len(st.Tasks) != 2 || st.Tasks[0].ID != 1 || st.Tasks[1].ID != 2 || st.NextID != 3 {
+		t.Fatalf("unexpected state after empty Write with explicit IDs: %+v", st)
+	}
+
+	// Subsequent Add assigns 3.
+	st, err = store.Add("Third task", StatusPending, "")
+	if err != nil {
+		t.Fatalf("Add after empty Write failed: %v", err)
+	}
+	if len(st.Tasks) != 3 || st.Tasks[2].ID != 3 || st.NextID != 4 {
+		t.Fatalf("unexpected state after Add: %+v", st)
+	}
+}
+
+func TestStoreWriteOnEmptyMixedExplicitAndOmittedIDs(t *testing.T) {
+	t.Run("explicit positive ID followed by omitted ID", func(t *testing.T) {
+		dir := initTempGitRepo(t)
+		store := NewStore(dir)
+
+		st, err := store.Write([]TaskInput{
+			{ID: 5, Title: "Explicit 5", Status: StatusInProgress},
+			{ID: 0, Title: "Omitted 6", Status: StatusPending},
+		})
+		if err != nil {
+			t.Fatalf("Write failed: %v", err)
+		}
+		if len(st.Tasks) != 2 || st.Tasks[0].ID != 5 || st.Tasks[1].ID != 6 || st.NextID != 7 {
+			t.Fatalf("unexpected state: tasks=%+v nextID=%d (want IDs [5, 6], NextID 7)", st.Tasks, st.NextID)
+		}
+	})
+
+	t.Run("omitted ID followed by explicit ID", func(t *testing.T) {
+		dir := initTempGitRepo(t)
+		store := NewStore(dir)
+
+		st, err := store.Write([]TaskInput{
+			{ID: 0, Title: "Omitted 2", Status: StatusPending},
+			{ID: 1, Title: "Explicit 1", Status: StatusInProgress},
+		})
+		if err != nil {
+			t.Fatalf("Write failed: %v", err)
+		}
+		if len(st.Tasks) != 2 || st.Tasks[0].ID != 2 || st.Tasks[1].ID != 1 || st.NextID != 3 {
+			t.Fatalf("unexpected state: tasks=%+v nextID=%d (want IDs [2, 1], NextID 3)", st.Tasks, st.NextID)
+		}
+	})
+}
+
