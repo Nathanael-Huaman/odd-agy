@@ -1209,3 +1209,311 @@ func mustJSON(t *testing.T, v any) string {
 	}
 	return string(b)
 }
+
+func TestLiveSessionPathAndResolveWorkspaceState(t *testing.T) {
+	if got := LiveSessionPath("/repo/.git", "/repo"); got != filepath.Join("/repo/.git", "odd-agy", "live-session.json") {
+		t.Fatalf("LiveSessionPath(gitDir, oddRoot) = %q", got)
+	}
+	if got := LiveSessionPath("", "/repo"); got != filepath.Join("/repo", ".agents", "odd", ".state", "live-session.json") {
+		t.Fatalf("LiveSessionPath(\"\", oddRoot) = %q", got)
+	}
+	if got := LiveSessionPath("", ""); got != "" {
+		t.Fatalf("LiveSessionPath(\"\", \"\") = %q, want empty", got)
+	}
+
+	root, gitDir := setupODDWorkspace(t, "full-delegation", true, "agy-oauth")
+	sub := filepath.Join(root, "internal", "sub")
+	if err := os.MkdirAll(sub, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	gotGitDir, gotGitRoot, gotBranch, gotOddRoot := ResolveWorkspaceState(sub)
+	if gotGitDir != gitDir || gotGitRoot != root || gotBranch != "main" || gotOddRoot != root {
+		t.Fatalf("ResolveWorkspaceState = (%q, %q, %q, %q), want (%q, %q, %q, %q)",
+			gotGitDir, gotGitRoot, gotBranch, gotOddRoot, gitDir, root, "main", root)
+	}
+}
+
+func TestLiveSessionBridgeWritePermissionsAndNoSecrets(t *testing.T) {
+	t.Run("writes_git_live_session_0600_sanitized_without_secrets", func(t *testing.T) {
+		root, gitDir := setupODDWorkspace(t, "full-delegation", true, "agy-oauth")
+		usedPct := 42.5
+		stdin := mustJSON(t, map[string]any{
+			"cwd":                root,
+			"conversation_id":    "11111111-2222-3333-4444-555555555555",
+			"conversation_title": "Fix \x1b[31mSidebar\x1b[0m\n",
+			"email":              "leaked-email@example.com",
+			"transcript_path":    "/Users/secret/.gemini/transcript.jsonl",
+			"agent_state":        "tool_use\x07",
+			"task_count":         3,
+			"model": map[string]any{
+				"id":           "gemini-4-neon-high",
+				"display_name": "Gemini 4 Neon (High)\x1b[32m",
+				"effort":       "high",
+			},
+			"subagents": []map[string]any{
+				{
+					"name":   "explorer-1",
+					"role":   "explore\x1b[31m",
+					"model":  "gemini-3.8-flash",
+					"status": "running",
+				},
+			},
+			"context_window": map[string]any{
+				"context_window_size": 200000,
+				"used_percentage":     usedPct,
+			},
+			"cost": map[string]any{
+				"total_usd": 0.42,
+				"estimated": true,
+			},
+		})
+
+		out := Render([]byte(stdin), Options{NoColor: true, PricingHomeDir: t.TempDir()})
+		if out == "" {
+			t.Fatal("expected non-empty rendered statusline")
+		}
+
+		p := LiveSessionPath(gitDir, root)
+		info, err := os.Stat(p)
+		if err != nil {
+			t.Fatalf("expected live-session.json at %s: %v", p, err)
+		}
+		if perm := info.Mode().Perm(); perm != 0o600 {
+			t.Fatalf("live-session.json perm = %o, want 0600", perm)
+		}
+
+		raw, err := os.ReadFile(p)
+		if err != nil {
+			t.Fatal(err)
+		}
+		rawStr := string(raw)
+		for _, secret := range []string{"leaked-email@example.com", "/Users/secret", "transcript.jsonl", "\x1b[", "\x07"} {
+			if strings.Contains(rawStr, secret) {
+				t.Fatalf("live-session.json leaked forbidden substring %q: %s", secret, rawStr)
+			}
+		}
+
+		var st LiveSessionState
+		if err := json.Unmarshal(raw, &st); err != nil {
+			t.Fatalf("unmarshal live-session.json: %v", err)
+		}
+		if st.ConversationID != "11111111-2222-3333-4444-555555555555" {
+			t.Fatalf("ConversationID = %q", st.ConversationID)
+		}
+		if st.ConversationTitle != "Fix Sidebar" {
+			t.Fatalf("ConversationTitle = %q", st.ConversationTitle)
+		}
+		if st.AgentState != "tool_use" {
+			t.Fatalf("AgentState = %q", st.AgentState)
+		}
+		if st.TaskCount != 3 {
+			t.Fatalf("TaskCount = %d, want 3", st.TaskCount)
+		}
+		if st.Model == nil || st.Model.DisplayName != "Gemini 4 Neon (High)" {
+			t.Fatalf("Model = %+v", st.Model)
+		}
+		if len(st.Subagents) != 1 || st.Subagents[0].Role != "explore" || st.Subagents[0].Status != "running" {
+			t.Fatalf("Subagents = %+v", st.Subagents)
+		}
+		if st.ContextWindow == nil || st.ContextWindow.UsedPercentage == nil || *st.ContextWindow.UsedPercentage != usedPct {
+			t.Fatalf("ContextWindow = %+v", st.ContextWindow)
+		}
+		if st.Cost == nil || st.Cost.TotalUSD != 0.42 || !st.Cost.Estimated {
+			t.Fatalf("Cost = %+v", st.Cost)
+		}
+		if _, err := time.Parse(time.RFC3339, st.UpdatedAt); err != nil {
+			t.Fatalf("UpdatedAt %q not RFC3339: %v", st.UpdatedAt, err)
+		}
+	})
+
+	t.Run("session_id_fallback_and_non_git_odd_state_dir", func(t *testing.T) {
+		oddRoot := t.TempDir()
+		oddDir := filepath.Join(oddRoot, ".agents", "odd")
+		if err := os.MkdirAll(oddDir, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(oddDir, "config.json"), []byte(`{"schemaVersion":1,"delegationMode":"organic","rddEnabled":false,"installMode":"local","binaryCommand":"odd-agy"}`), 0o644); err != nil {
+			t.Fatal(err)
+		}
+
+		stdin := mustJSON(t, map[string]any{
+			"cwd":        oddRoot,
+			"session_id": "aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee",
+		})
+		_ = Render([]byte(stdin), Options{NoColor: true, PricingHomeDir: t.TempDir()})
+
+		p := LiveSessionPath("", oddRoot)
+		raw, err := os.ReadFile(p)
+		if err != nil {
+			t.Fatalf("expected non-git odd state live-session.json at %s: %v", p, err)
+		}
+		var st LiveSessionState
+		if err := json.Unmarshal(raw, &st); err != nil {
+			t.Fatal(err)
+		}
+		if st.ConversationID != "aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee" {
+			t.Fatalf("ConversationID = %q", st.ConversationID)
+		}
+	})
+
+	t.Run("writes_when_agent_state_and_model_present_without_conv_id", func(t *testing.T) {
+		root, gitDir := setupODDWorkspace(t, "organic", false, "")
+		stdin := mustJSON(t, map[string]any{
+			"cwd":         root,
+			"agent_state": "working",
+			"model":       map[string]any{"id": "gemini-4-neon"},
+		})
+		_ = Render([]byte(stdin), Options{NoColor: true, PricingHomeDir: t.TempDir()})
+		if _, err := os.Stat(LiveSessionPath(gitDir, root)); err != nil {
+			t.Fatalf("expected live-session.json when agent_state+model present: %v", err)
+		}
+	})
+
+	t.Run("skips_when_neither_conv_id_nor_agent_state_model", func(t *testing.T) {
+		root, gitDir := setupODDWorkspace(t, "organic", false, "")
+		stdin := mustJSON(t, map[string]any{
+			"cwd":   root,
+			"model": map[string]any{"id": "gemini-4-neon"},
+		})
+		_ = Render([]byte(stdin), Options{NoColor: true, PricingHomeDir: t.TempDir()})
+		if _, err := os.Stat(LiveSessionPath(gitDir, root)); !os.IsNotExist(err) {
+			t.Fatalf("expected no live-session.json when conv_id and agent_state missing, err=%v", err)
+		}
+	})
+}
+
+func TestLiveSessionBridgeRejectsSymlinks(t *testing.T) {
+	t.Run("rejects_symlinked_target_file", func(t *testing.T) {
+		root, gitDir := setupODDWorkspace(t, "organic", false, "")
+		stateDir := filepath.Join(gitDir, "odd-agy")
+		if err := os.MkdirAll(stateDir, 0o700); err != nil {
+			t.Fatal(err)
+		}
+		outside := filepath.Join(t.TempDir(), "outside.json")
+		if err := os.WriteFile(outside, []byte("keep-intact"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		target := LiveSessionPath(gitDir, root)
+		if err := os.Symlink(outside, target); err != nil {
+			t.Skipf("symlink unsupported: %v", err)
+		}
+
+		stdin := mustJSON(t, map[string]any{
+			"cwd":             root,
+			"conversation_id": "11111111-2222-3333-4444-555555555555",
+			"agent_state":     "working",
+		})
+		out := Render([]byte(stdin), Options{NoColor: true, PricingHomeDir: t.TempDir()})
+		if out == "" {
+			t.Fatal("Render should still succeed when live-session target is a symlink")
+		}
+		got, err := os.ReadFile(outside)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if string(got) != "keep-intact" {
+			t.Fatalf("symlink target was overwritten: %q", string(got))
+		}
+	})
+
+	t.Run("rejects_symlinked_state_dir", func(t *testing.T) {
+		root, gitDir := setupODDWorkspace(t, "organic", false, "")
+		outsideDir := t.TempDir()
+		if err := os.Symlink(outsideDir, filepath.Join(gitDir, "odd-agy")); err != nil {
+			t.Skipf("symlink unsupported: %v", err)
+		}
+
+		stdin := mustJSON(t, map[string]any{
+			"cwd":             root,
+			"conversation_id": "11111111-2222-3333-4444-555555555555",
+		})
+		out := Render([]byte(stdin), Options{NoColor: true, PricingHomeDir: t.TempDir()})
+		if out == "" {
+			t.Fatal("Render should still succeed when odd-agy dir is a symlink")
+		}
+		if _, err := os.Stat(filepath.Join(outsideDir, "live-session.json")); !os.IsNotExist(err) {
+			t.Fatalf("symlinked odd-agy dir must not be written into, err=%v", err)
+		}
+	})
+}
+
+func TestLiveSessionBridgePerformanceUnder50ms(t *testing.T) {
+	root, _ := setupODDWorkspace(t, "full-delegation", true, "agy-oauth")
+	home := t.TempDir()
+	stdin := []byte(mustJSON(t, map[string]any{
+		"cwd":             root,
+		"conversation_id": "11111111-2222-3333-4444-555555555555",
+		"agent_state":     "working",
+		"model":           map[string]any{"display_name": "Gemini 4 Neon (High)"},
+		"context_window":  map[string]any{"context_window_size": 200000, "used_percentage": 25},
+	}))
+
+	start := time.Now()
+	for i := 0; i < 20; i++ {
+		_ = Render(stdin, Options{PricingHomeDir: home})
+	}
+	avg := time.Since(start) / 20
+	if avg >= 50*time.Millisecond {
+		t.Fatalf("average render with live-session write took %v, expected < 50ms", avg)
+	}
+}
+
+func TestPrepareLiveSessionTargetValidatesRealGitHead(t *testing.T) {
+	t.Run("rejects_fake_git_dir_without_HEAD_when_no_oddRoot", func(t *testing.T) {
+		fakeGit := filepath.Join(t.TempDir(), ".git")
+		if err := os.MkdirAll(fakeGit, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		sd, target, ok := prepareLiveSessionTarget(fakeGit, "")
+		if ok || sd != "" || target != "" {
+			t.Fatalf("prepareLiveSessionTarget(fakeGit, \"\") = (%q, %q, %v), want empty/false", sd, target, ok)
+		}
+		WriteLiveSessionBestEffort(Payload{
+			ConversationID: "11111111-2222-3333-4444-555555555555",
+			AgentState:     "working",
+		}, fakeGit, "")
+		if _, err := os.Stat(filepath.Join(fakeGit, "odd-agy", "live-session.json")); !os.IsNotExist(err) {
+			t.Fatalf("must not write into fake .git dir without HEAD, err=%v", err)
+		}
+	})
+
+	t.Run("falls_back_to_oddRoot_when_git_HEAD_missing_or_symlinked", func(t *testing.T) {
+		oddRoot := t.TempDir()
+		oddDir := filepath.Join(oddRoot, ".agents", "odd")
+		if err := os.MkdirAll(oddDir, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		fakeGit := filepath.Join(oddRoot, ".git")
+		if err := os.MkdirAll(fakeGit, 0o755); err != nil {
+			t.Fatal(err)
+		}
+
+		// Missing HEAD -> falls back to oddRoot/.agents/odd/.state
+		sd, target, ok := prepareLiveSessionTarget(fakeGit, oddRoot)
+		wantDir := filepath.Join(oddDir, ".state")
+		wantTarget := filepath.Join(wantDir, "live-session.json")
+		if !ok || sd != wantDir || target != wantTarget {
+			t.Fatalf("missing HEAD fallback = (%q, %q, %v), want (%q, %q, true)", sd, target, ok, wantDir, wantTarget)
+		}
+
+		// Symlinked HEAD -> also rejected, falls back to oddRoot/.agents/odd/.state
+		realHead := filepath.Join(t.TempDir(), "HEAD")
+		_ = os.WriteFile(realHead, []byte("ref: refs/heads/main\n"), 0o644)
+		if err := os.Symlink(realHead, filepath.Join(fakeGit, "HEAD")); err == nil {
+			sd2, target2, ok2 := prepareLiveSessionTarget(fakeGit, oddRoot)
+			if !ok2 || sd2 != wantDir || target2 != wantTarget {
+				t.Fatalf("symlinked HEAD fallback = (%q, %q, %v), want (%q, %q, true)", sd2, target2, ok2, wantDir, wantTarget)
+			}
+		}
+	})
+
+	t.Run("accepts_real_git_dir_with_regular_HEAD", func(t *testing.T) {
+		root, gitDir := setupODDWorkspace(t, "organic", false, "")
+		sd, target, ok := prepareLiveSessionTarget(gitDir, root)
+		wantDir := filepath.Join(gitDir, "odd-agy")
+		wantTarget := filepath.Join(wantDir, "live-session.json")
+		if !ok || sd != wantDir || target != wantTarget {
+			t.Fatalf("valid gitDir = (%q, %q, %v), want (%q, %q, true)", sd, target, ok, wantDir, wantTarget)
+		}
+	})
+}

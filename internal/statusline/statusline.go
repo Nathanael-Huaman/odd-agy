@@ -64,17 +64,43 @@ type ContextWindowInfo struct {
 	CurrentUsage        *TokenUsageInfo `json:"current_usage"`
 }
 
+// SubagentInfo describes an active or recent native subagent in the agy payload.
+type SubagentInfo struct {
+	Name   string `json:"name"`
+	Role   string `json:"role"`
+	Model  string `json:"model"`
+	Status string `json:"status"`
+}
+
 // Payload represents the official agy statusline JSON payload read from stdin.
 // Sensitive or unused fields such as email and transcript_path are intentionally omitted.
 type Payload struct {
 	CWD               string             `json:"cwd"`
+	ConversationID    string             `json:"conversation_id"`
+	SessionID         string             `json:"session_id"`
 	ConversationTitle string             `json:"conversation_title"`
 	Model             *ModelInfo         `json:"model"`
 	Workspace         *WorkspaceInfo     `json:"workspace"`
 	AgentState        string             `json:"agent_state"`
+	Subagents         []SubagentInfo     `json:"subagents"`
+	TaskCount         int                `json:"task_count"`
 	TerminalWidth     int                `json:"terminal_width"`
 	Cost              *CostInfo          `json:"cost"`
 	ContextWindow     *ContextWindowInfo `json:"context_window"`
+}
+
+// LiveSessionState is the secret-free bounded live session snapshot persisted by Render
+// for consumption by odd-agy sidebar and sidecars.
+type LiveSessionState struct {
+	ConversationID    string             `json:"conversationId"`
+	ConversationTitle string             `json:"conversationTitle,omitempty"`
+	Model             *ModelInfo         `json:"model,omitempty"`
+	AgentState        string             `json:"agentState,omitempty"`
+	Subagents         []SubagentInfo     `json:"subagents,omitempty"`
+	ContextWindow     *ContextWindowInfo `json:"contextWindow,omitempty"`
+	Cost              *CostInfo          `json:"cost,omitempty"`
+	TaskCount         int                `json:"taskCount,omitempty"`
+	UpdatedAt         string             `json:"updatedAt"`
 }
 
 // Options configures statusline and title rendering.
@@ -134,8 +160,9 @@ func Render(stdin []byte, opts Options) string {
 
 	p := ParsePayload(stdin)
 	workspace := resolveWorkspace(p, opts.FallbackCWD)
-	gitDir, gitRoot, branch := resolveGit(workspace)
-	oddRoot := resolveODDRoot(workspace, gitRoot)
+	gitDir, _, branch, oddRoot := ResolveWorkspaceState(workspace)
+
+	WriteLiveSessionBestEffort(p, gitDir, oddRoot)
 
 	var out string
 	if oddRoot != "" {
@@ -148,6 +175,220 @@ func Render(stdin []byte, opts Options) string {
 		out = truncateANSI(out, p.TerminalWidth)
 	}
 	return out
+}
+
+// ResolveWorkspaceState resolves git and ODD workspace directories and branch name
+// without spawning subprocesses.
+func ResolveWorkspaceState(workspace string) (gitDir, gitRoot, branch, oddRoot string) {
+	ws := strings.TrimSpace(workspace)
+	if ws == "" {
+		return "", "", "", ""
+	}
+	ws = filepath.Clean(ws)
+	gitDir, gitRoot, branch = resolveGit(ws)
+	oddRoot = resolveODDRoot(ws, gitRoot)
+	return gitDir, gitRoot, branch, oddRoot
+}
+
+// LiveSessionPath returns the path to the live-session bridge JSON file for a workspace,
+// or "" if neither gitDir nor oddRoot is available.
+func LiveSessionPath(gitDir, oddRoot string) string {
+	if gd := strings.TrimSpace(gitDir); gd != "" {
+		return filepath.Join(filepath.Clean(gd), "odd-agy", "live-session.json")
+	}
+	if or := strings.TrimSpace(oddRoot); or != "" {
+		return filepath.Join(filepath.Clean(or), ".agents", "odd", ".state", "live-session.json")
+	}
+	return ""
+}
+
+// WriteLiveSessionBestEffort persists a bounded, sanitized, secret-free LiveSessionState
+// atomically when live session identity or state+model is present and a valid target path exists.
+// It rejects symlinks and silently ignores any I/O errors so Render never slows down or fails.
+func WriteLiveSessionBestEffort(p Payload, gitDir, oddRoot string) {
+	convID := sanitizeText(firstNonEmpty(p.ConversationID, p.SessionID))
+	agentState := sanitizeText(p.AgentState)
+	if convID == "" && (agentState == "" || p.Model == nil) {
+		return
+	}
+
+	stateDir, target, ok := prepareLiveSessionTarget(gitDir, oddRoot)
+	if !ok {
+		return
+	}
+
+	st := LiveSessionState{
+		ConversationID:    convID,
+		ConversationTitle: sanitizeText(p.ConversationTitle),
+		AgentState:        agentState,
+		UpdatedAt:         time.Now().UTC().Format(time.RFC3339),
+	}
+	if p.TaskCount > 0 {
+		st.TaskCount = p.TaskCount
+	}
+	if p.Model != nil {
+		st.Model = &ModelInfo{
+			ID:          sanitizeText(p.Model.ID),
+			DisplayName: sanitizeText(p.Model.DisplayName),
+			Effort:      sanitizeText(p.Model.Effort),
+		}
+	}
+	if len(p.Subagents) > 0 {
+		subs := make([]SubagentInfo, 0, len(p.Subagents))
+		for _, sa := range p.Subagents {
+			subs = append(subs, SubagentInfo{
+				Name:   sanitizeText(sa.Name),
+				Role:   sanitizeText(sa.Role),
+				Model:  sanitizeText(sa.Model),
+				Status: sanitizeText(sa.Status),
+			})
+		}
+		st.Subagents = subs
+	}
+	if p.ContextWindow != nil {
+		st.ContextWindow = sanitizeContextWindow(p.ContextWindow)
+	}
+	if p.Cost != nil {
+		st.Cost = sanitizeCostInfo(p.Cost)
+	}
+
+	data, err := json.Marshal(st)
+	if err != nil {
+		return
+	}
+
+	tmp, err := os.CreateTemp(stateDir, ".tmp-live-session-*.json")
+	if err != nil {
+		return
+	}
+	tmpName := tmp.Name()
+	cleanup := true
+	defer func() {
+		if cleanup {
+			_ = os.Remove(tmpName)
+		}
+	}()
+
+	if _, err := tmp.Write(data); err != nil {
+		_ = tmp.Close()
+		return
+	}
+	if err := tmp.Chmod(0o600); err != nil {
+		_ = tmp.Close()
+		return
+	}
+	if err := tmp.Close(); err != nil {
+		return
+	}
+	if err := os.Rename(tmpName, target); err != nil {
+		return
+	}
+	cleanup = false
+}
+
+func prepareLiveSessionTarget(gitDir, oddRoot string) (stateDir, target string, ok bool) {
+	gd := strings.TrimSpace(gitDir)
+	or := strings.TrimSpace(oddRoot)
+
+	if gd != "" {
+		cleanGD := filepath.Clean(gd)
+		if isRealDir(cleanGD) && isRealRegularFile(filepath.Join(cleanGD, "HEAD")) {
+			stateDir = filepath.Join(cleanGD, "odd-agy")
+		}
+	}
+	if stateDir == "" && or != "" {
+		cleanOR := filepath.Clean(or)
+		agentsDir := filepath.Join(cleanOR, ".agents")
+		oddDir := filepath.Join(agentsDir, "odd")
+		if isRealDir(cleanOR) && isRealDir(agentsDir) && isRealDir(oddDir) {
+			stateDir = filepath.Join(oddDir, ".state")
+		}
+	}
+	if stateDir == "" {
+		return "", "", false
+	}
+
+	if info, err := os.Lstat(stateDir); err == nil {
+		if info.Mode()&os.ModeSymlink != 0 || !info.IsDir() {
+			return "", "", false
+		}
+	} else if os.IsNotExist(err) {
+		if err := os.Mkdir(stateDir, 0o700); err != nil {
+			return "", "", false
+		}
+	} else {
+		return "", "", false
+	}
+
+	target = filepath.Join(stateDir, "live-session.json")
+	if info, err := os.Lstat(target); err == nil {
+		if info.Mode()&os.ModeSymlink != 0 || !info.Mode().IsRegular() {
+			return "", "", false
+		}
+	} else if !os.IsNotExist(err) {
+		return "", "", false
+	}
+
+	return stateDir, target, true
+}
+
+func isRealDir(path string) bool {
+	info, err := os.Lstat(path)
+	return err == nil && info.Mode()&os.ModeSymlink == 0 && info.IsDir()
+}
+
+func isRealRegularFile(path string) bool {
+	info, err := os.Lstat(path)
+	return err == nil && info.Mode()&os.ModeSymlink == 0 && info.Mode().IsRegular()
+}
+
+func firstNonEmpty(values ...string) string {
+	for _, v := range values {
+		if strings.TrimSpace(v) != "" {
+			return v
+		}
+	}
+	return ""
+}
+
+func sanitizeContextWindow(cw *ContextWindowInfo) *ContextWindowInfo {
+	if cw == nil {
+		return nil
+	}
+	cp := &ContextWindowInfo{
+		TotalInputTokens:  cw.TotalInputTokens,
+		TotalOutputTokens: cw.TotalOutputTokens,
+		ContextWindowSize: cw.ContextWindowSize,
+	}
+	if cw.UsedPercentage != nil && !math.IsNaN(*cw.UsedPercentage) && !math.IsInf(*cw.UsedPercentage, 0) {
+		v := *cw.UsedPercentage
+		cp.UsedPercentage = &v
+	}
+	if cw.RemainingPercentage != nil && !math.IsNaN(*cw.RemainingPercentage) && !math.IsInf(*cw.RemainingPercentage, 0) {
+		v := *cw.RemainingPercentage
+		cp.RemainingPercentage = &v
+	}
+	if cw.CurrentUsage != nil {
+		u := *cw.CurrentUsage
+		cp.CurrentUsage = &u
+	}
+	return cp
+}
+
+func sanitizeCostInfo(c *CostInfo) *CostInfo {
+	if c == nil {
+		return nil
+	}
+	cp := &CostInfo{
+		Estimated: c.Estimated,
+	}
+	if !math.IsNaN(c.TotalUSD) && !math.IsInf(c.TotalUSD, 0) {
+		cp.TotalUSD = c.TotalUSD
+	}
+	if !math.IsNaN(c.SubagentUSD) && !math.IsInf(c.SubagentUSD, 0) {
+		cp.SubagentUSD = c.SubagentUSD
+	}
+	return cp
 }
 
 // RenderTitle builds a plain-text single-line terminal/window title (<= 80 runes, never ANSI).
@@ -615,6 +856,12 @@ func colorize(text, code string, noColor bool) string {
 		return text
 	}
 	return code + text + ansiReset
+}
+
+// SanitizeText strips ANSI/terminal escape sequences and ASCII/C1 control characters
+// so untrusted workspace strings cannot inject terminal escapes.
+func SanitizeText(s string) string {
+	return sanitizeText(s)
 }
 
 // sanitizeText strips ANSI/terminal escape sequences and ASCII/C1 control characters
