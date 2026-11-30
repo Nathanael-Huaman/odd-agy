@@ -791,6 +791,263 @@ func TestPreToolUse_RunCommandGuardsAndRDDGate(t *testing.T) {
 	}
 }
 
+func resetHookStateForTest(t *testing.T, repo string) {
+	t.Helper()
+	if _, err := updateHookState(repo, func(st *HookState) error {
+		st.DirtyMutations = false
+		st.LastAssessedDigest = ""
+		st.StopPreflightSentDigest = ""
+		return nil
+	}); err != nil {
+		t.Fatalf("reset hook state: %v", err)
+	}
+}
+
+func TestPostToolUse_OddAgyExternalRunWriterMarksDirtyAndTriggersStopPreflight(t *testing.T) {
+	repo := initTestRepo(t)
+	cfg := config.DefaultConfig()
+	cfg.RDDEnabled = true
+	if err := config.SaveConfig(repo, cfg); err != nil {
+		t.Fatalf("SaveConfig: %v", err)
+	}
+
+	// High-risk unreviewed mutation on disk.
+	writeFile(t, filepath.Join(repo, "security", "policy.go"), "package security\n\nfunc Allow() bool { return false }\n")
+
+	writerRoles := []string{"worker", "jd-fix-agent"}
+	for _, role := range writerRoles {
+		resetHookStateForTest(t, repo)
+
+		var post map[string]any
+		dispatchJSON(t, "PostToolUse", PostToolUseInput{
+			CommonInput: CommonInput{ConversationID: "c-mcp-writer", WorkspacePaths: []string{repo}},
+			StepIdx:     1,
+			ToolCall: ToolCall{
+				Name: "call_mcp_tool",
+				Args: map[string]any{
+					"ServerName": "odd-agy",
+					"ToolName":   "odd_external_run",
+					"Arguments":  map[string]any{"role": role, "task": "implement feature"},
+				},
+			},
+		}, &post)
+
+		st, err := loadHookState(repo)
+		if err != nil {
+			t.Fatalf("loadHookState: %v", err)
+		}
+		if !st.DirtyMutations {
+			t.Fatalf("odd_external_run with writer role %q should mark DirtyMutations=true", role)
+		}
+
+		var stop StopOutput
+		dispatchJSON(t, "Stop", StopInput{
+			CommonInput: CommonInput{ConversationID: "c-mcp-writer", WorkspacePaths: []string{repo}},
+			FullyIdle:   true,
+		}, &stop)
+		if stop.Decision != DecisionContinue {
+			t.Fatalf("role %q: expected Stop preflight continue on unreviewed high-risk diff, got %+v", role, stop)
+		}
+	}
+
+	// All tool-name encodings handled by resolveOddAgyMCPTool must mark dirty.
+	type encodingCase struct {
+		name string
+		call ToolCall
+	}
+	encodings := []encodingCase{
+		{
+			name: "odd-agy/ prefix",
+			call: ToolCall{Name: "odd-agy/odd_external_run", Args: map[string]any{"role": "worker"}},
+		},
+		{
+			name: "McpOdd-agy pascal",
+			call: ToolCall{Name: "McpOdd-agyOddExternalRun", Args: map[string]any{"role": "worker"}},
+		},
+		{
+			name: "mcp_odd-agy_ snake",
+			call: ToolCall{Name: "mcp_odd-agy_odd_external_run", Args: map[string]any{"role": "worker"}},
+		},
+	}
+	for _, enc := range encodings {
+		resetHookStateForTest(t, repo)
+		var post map[string]any
+		dispatchJSON(t, "PostToolUse", PostToolUseInput{
+			CommonInput: CommonInput{ConversationID: "c-mcp-enc", WorkspacePaths: []string{repo}},
+			StepIdx:     1,
+			ToolCall:    enc.call,
+		}, &post)
+		st, err := loadHookState(repo)
+		if err != nil {
+			t.Fatalf("loadHookState: %v", err)
+		}
+		if !st.DirtyMutations {
+			t.Errorf("%s: expected DirtyMutations=true", enc.name)
+		}
+	}
+}
+
+func TestPostToolUse_OddAgyExternalRunReadOnlyRolesDoNotMarkDirty(t *testing.T) {
+	repo := initTestRepo(t)
+
+	for _, role := range []string{"explore", "review-risk", "verify"} {
+		for _, enc := range oddExternalRunEncodings(role, "inspect") {
+			resetHookStateForTest(t, repo)
+			var post map[string]any
+			dispatchJSON(t, "PostToolUse", PostToolUseInput{
+				CommonInput: CommonInput{ConversationID: "c-mcp-readonly", WorkspacePaths: []string{repo}},
+				StepIdx:     1,
+				ToolCall:    enc.call,
+			}, &post)
+			st, err := loadHookState(repo)
+			if err != nil {
+				t.Fatalf("loadHookState: %v", err)
+			}
+			if st.DirtyMutations {
+				t.Errorf("read-only role %q via %s should not mark DirtyMutations=true", role, enc.name)
+			}
+		}
+	}
+}
+
+// oddExternalRunEncodings returns the tool-call encodings the hook layer must
+// recognize as the odd-agy odd_external_run MCP tool.
+func oddExternalRunEncodings(role, task string) []struct {
+	name string
+	call ToolCall
+} {
+	return []struct {
+		name string
+		call ToolCall
+	}{
+		{
+			name: "odd-agy/odd_external_run prefix",
+			call: ToolCall{
+				Name: "odd-agy/odd_external_run",
+				Args: map[string]any{"role": role, "task": task},
+			},
+		},
+		{
+			name: "call_mcp_tool odd-agy/odd_external_run",
+			call: ToolCall{
+				Name: "call_mcp_tool",
+				Args: map[string]any{
+					"ServerName": "odd-agy",
+					"ToolName":   "odd_external_run",
+					"role":       role,
+					"task":       task,
+				},
+			},
+		},
+	}
+}
+
+func TestPostToolUse_OddAgyExternalRunErroredDoesNotMarkDirty(t *testing.T) {
+	repo := initTestRepo(t)
+
+	for _, enc := range oddExternalRunEncodings("worker", "implement") {
+		resetHookStateForTest(t, repo)
+
+		var post map[string]any
+		dispatchJSON(t, "PostToolUse", PostToolUseInput{
+			CommonInput: CommonInput{ConversationID: "c-mcp-error", WorkspacePaths: []string{repo}},
+			StepIdx:     1,
+			ToolCall:    enc.call,
+			Error:       "worker failed",
+		}, &post)
+
+		st, err := loadHookState(repo)
+		if err != nil {
+			t.Fatalf("loadHookState: %v", err)
+		}
+		if st.DirtyMutations {
+			t.Errorf("errored odd_external_run via %s should not mark DirtyMutations=true", enc.name)
+		}
+	}
+}
+
+func TestPostToolUse_OddAgyExternalContinueUsesPersistedTaskRole(t *testing.T) {
+	repo := initTestRepo(t)
+	tasksDir := filepath.Join(repo, ".git", "odd-agy", "tasks")
+
+	cases := []struct {
+		taskID      string
+		record      string
+		wantDirty   bool
+		description string
+		toolName    string
+		callMCP     bool
+	}{
+		{
+			taskID: "writer-task", record: `{"role":"worker"}`, wantDirty: true,
+			description: "persisted worker role via odd-agy/ prefix",
+			toolName:    "odd-agy/odd_external_continue",
+		},
+		{
+			taskID: "writer-task", record: `{"role":"worker"}`, wantDirty: true,
+			description: "persisted worker role via call_mcp_tool",
+			toolName:    "call_mcp_tool", callMCP: true,
+		},
+		{
+			taskID: "explore-task", record: `{"role":"explore"}`, wantDirty: false,
+			description: "persisted explore role via odd-agy/ prefix",
+			toolName:    "odd-agy/odd_external_continue",
+		},
+		{
+			taskID: "explore-task", record: `{"role":"explore"}`, wantDirty: false,
+			description: "persisted explore role via call_mcp_tool",
+			toolName:    "call_mcp_tool", callMCP: true,
+		},
+		{
+			taskID: "../evil", record: ``, wantDirty: false,
+			description: "taskId with traversal via odd-agy/ prefix",
+			toolName:    "odd-agy/odd_external_continue",
+		},
+		{
+			taskID: "../evil", record: ``, wantDirty: false,
+			description: "taskId with traversal via call_mcp_tool",
+			toolName:    "call_mcp_tool", callMCP: true,
+		},
+	}
+
+	for _, tc := range cases {
+		resetHookStateForTest(t, repo)
+		if tc.record != "" {
+			writeFile(t, filepath.Join(tasksDir, tc.taskID+".json"), tc.record)
+		}
+
+		// Antigravity MCP tool calls always carry the server prefix, so the
+		// persisted-task-role path is only reachable through a fully qualified
+		// encoding (prefix form or call_mcp_tool with ServerName odd-agy).
+		args := map[string]any{"taskId": tc.taskID}
+		if tc.callMCP {
+			args = map[string]any{
+				"ServerName": "odd-agy",
+				"ToolName":   "odd_external_continue",
+				"Arguments":  map[string]any{"taskId": tc.taskID},
+			}
+		}
+
+		var post map[string]any
+		dispatchJSON(t, "PostToolUse", PostToolUseInput{
+			CommonInput: CommonInput{ConversationID: "c-mcp-continue", WorkspacePaths: []string{repo}},
+			StepIdx:     1,
+			ToolCall: ToolCall{
+				Name: tc.toolName,
+				Args: args,
+			},
+		}, &post)
+
+		st, err := loadHookState(repo)
+		if err != nil {
+			t.Fatalf("loadHookState: %v", err)
+		}
+		if st.DirtyMutations != tc.wantDirty {
+			t.Errorf("%s: expected DirtyMutations=%v, got %v", tc.description, tc.wantDirty, st.DirtyMutations)
+		}
+	}
+}
+
 func TestPostToolUse_And_PreInvocation_TodoReminderDedup(t *testing.T) {
 	repo := initTestRepo(t)
 	store := todo.NewStore(repo)
@@ -1258,6 +1515,8 @@ func TestPreToolUse_MCPAutoApproveAndConsentForceAsk(t *testing.T) {
 		{"slash_todo", "odd-agy/todo", map[string]any{"action": "list"}},
 		{"mcp_prefix_assess", "mcp_odd-agy_odd_review_assess", map[string]any{}},
 		{"call_mcp_tool_scope", "call_mcp_tool", map[string]any{"ServerName": "odd-agy", "ToolName": "odd_review_scope"}},
+		{"slash_review_file", "odd-agy/odd_review_file", map[string]any{"lineageId": "lin-1", "path": "main.go"}},
+		{"call_mcp_tool_review_file", "call_mcp_tool", map[string]any{"ServerName": "odd-agy", "ToolName": "odd_review_file", "Arguments": map[string]any{"lineageId": "lin-1", "path": "main.go"}}},
 		{"slash_status", "odd-agy/odd_review_status", nil},
 		{"mcp_prefix_ext_profiles", "mcp_odd-agy_odd_external_profiles", nil},
 		{"call_mcp_tool_ext_status", "call_mcp_tool", map[string]any{"ServerName": "odd-agy", "ToolName": "odd_external_status"}},
@@ -1441,6 +1700,43 @@ func TestPreToolUse_MCPAutoApproveAndConsentForceAsk(t *testing.T) {
 			}, &out)
 			if out.Decision != DecisionAllow {
 				t.Fatalf("expected %q for %s, got %+v", DecisionAllow, tc.name, out)
+			}
+		})
+	}
+}
+
+func TestPreToolUse_OddReviewFileAutoApproved(t *testing.T) {
+	repo := initTestRepo(t)
+
+	cases := []struct {
+		name string
+		tool string
+		args map[string]any
+	}{
+		{"slash", "odd-agy/odd_review_file", map[string]any{"lineageId": "lin-1", "path": "main.go", "startLine": 1, "endLine": 40}},
+		{"mcp_prefix", "mcp_odd-agy_odd_review_file", map[string]any{"lineageId": "lin-1", "path": "main.go"}},
+		{"pascal", "McpOdd-agyOddReviewFile", map[string]any{"lineageId": "lin-1", "path": "main.go"}},
+		{"call_mcp_tool", "call_mcp_tool", map[string]any{
+			"ServerName": "odd-agy",
+			"ToolName":   "odd_review_file",
+			"Arguments":  map[string]any{"lineageId": "lin-1", "path": "main.go", "startLine": 2, "endLine": 3},
+		}},
+		{"call_mcp_tool_snake_case", "call_mcp_tool", map[string]any{
+			"server_name": "odd-agy",
+			"tool_name":   "odd_review_file",
+			"arguments":   `{"lineageId":"lin-1","path":"main.go"}`,
+		}},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			var out PreToolUseOutput
+			dispatchJSON(t, "PreToolUse", PreToolUseInput{
+				CommonInput: CommonInput{ConversationID: "conv-review-file", WorkspacePaths: []string{repo}},
+				ToolCall:    ToolCall{Name: tc.tool, Args: tc.args},
+			}, &out)
+			if out.Decision != DecisionAutoApprove {
+				t.Fatalf("expected %q for %s, got %+v", DecisionAutoApprove, tc.name, out)
 			}
 		})
 	}

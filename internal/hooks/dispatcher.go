@@ -151,6 +151,23 @@ func handlePostToolUse(in PostToolUseInput) (PostToolUseOutput, error) {
 			}
 		}
 	}
+	if mcpTool, isCallMCP, ok := resolveOddAgyMCPTool(in.ToolCall.Name, in.ToolCall.Args); ok {
+		switch mcpTool {
+		case "odd_external_run":
+			if mcpArgs, argsOK := extractMCPToolArgs(in.ToolCall.Args, isCallMCP); argsOK {
+				if isWriterRole(getStringArg(mcpArgs, "role")) {
+					isMutating = true
+				}
+			}
+		case "odd_external_continue":
+			if mcpArgs, argsOK := extractMCPToolArgs(in.ToolCall.Args, isCallMCP); argsOK {
+				taskID := strings.TrimSpace(getStringArg(mcpArgs, "taskId"))
+				if role, ok := persistedOddAgyTaskRole(workspace, taskID); ok && isWriterRole(role) {
+					isMutating = true
+				}
+			}
+		}
+	}
 
 	if _, err := updateHookState(workspace, func(st *HookState) error {
 		if isMutating && !errored {
@@ -230,6 +247,33 @@ func handlePreInvocation(in InvocationInput) (InvocationOutput, error) {
 			},
 		}},
 	}, nil
+}
+
+func persistedOddAgyTaskRole(workspace, taskID string) (string, bool) {
+	taskID = strings.TrimSpace(taskID)
+	if taskID == "" || taskID == "." || taskID == ".." {
+		return "", false
+	}
+	if strings.ContainsAny(taskID, `/\`) || strings.Contains(taskID, "..") {
+		return "", false
+	}
+	statePath := resolveHookStatePath(workspace)
+	taskPath := filepath.Join(filepath.Dir(statePath), "tasks", taskID+".json")
+	data, err := os.ReadFile(taskPath)
+	if err != nil {
+		return "", false
+	}
+	var rec struct {
+		Role string `json:"role"`
+	}
+	if err := json.Unmarshal(data, &rec); err != nil {
+		return "", false
+	}
+	role := strings.TrimSpace(rec.Role)
+	if role == "" {
+		return "", false
+	}
+	return role, true
 }
 
 func handleStop(in StopInput) (StopOutput, error) {

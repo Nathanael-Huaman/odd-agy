@@ -44,7 +44,7 @@ func handlePreToolUse(in PreToolUseInput) (PreToolUseOutput, error) {
 				Decision: DecisionForceAsk,
 				Reason:   "Recovering/releasing an RDD review lineage requires explicit human approval.",
 			}, nil
-		case "todo", "odd_review_assess", "odd_review_scope", "odd_review_status", "odd_external_profiles", "odd_external_status":
+		case "todo", "odd_review_assess", "odd_review_scope", "odd_review_file", "odd_review_status", "odd_external_profiles", "odd_external_status":
 			return PreToolUseOutput{Decision: DecisionAutoApprove}, nil
 		case "odd_review_mode":
 			if mcpArgs, argsOK := extractMCPToolArgs(in.ToolCall.Args, isCallMCP); argsOK {
