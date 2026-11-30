@@ -22,6 +22,15 @@ const (
 	minSidebarInterval     = 250 * time.Millisecond
 	maxVisibleChanges      = 8
 	maxVisibleModels       = 6
+
+	// maxRecentFinishedAgents bounds how many finished agents are shown
+	// before the "+N completed · press a" hint appears.
+	maxRecentFinishedAgents = 3
+	// maxSidebarWidth caps the sidebar so extreme --width values cannot
+	// cause huge allocations or unusable layouts.
+	maxSidebarWidth = 200
+
+	footerHintPlain = "↑↓ · ⏎ fold · 1-5 · a · r · q"
 )
 
 const (
@@ -57,17 +66,27 @@ type snapshotMsg struct {
 	includedGitDiff bool
 }
 
+// sectionRange records the 0-based inclusive line indices of a section inside
+// the rendered body lines (top border at start, header at start+1, bottom
+// border at end).
+type sectionRange struct {
+	start int
+	end   int
+}
+
 // Model is the Bubble Tea model for the live odd-agy sidebar.
 type Model struct {
-	opts       TUIOptions
-	snap       Snapshot
-	cache      *TranscriptCache
-	cursor     int
-	collapsed  [sectionCount]bool
-	width      int
-	height     int
-	tickCount  int
-	collecting bool
+	opts          TUIOptions
+	snap          Snapshot
+	cache         *TranscriptCache
+	cursor        int
+	collapsed     [sectionCount]bool
+	width         int
+	height        int
+	tickCount     int
+	collecting    bool
+	showAllAgents bool
+	scrollOffset  int
 }
 
 type sidebarPalette struct {
@@ -136,9 +155,10 @@ func NewModel(opts TUIOptions) Model {
 	}
 }
 
-// Run launches the interactive Bubble Tea sidebar in alt-screen mode.
+// Run launches the interactive Bubble Tea sidebar in alt-screen mode with
+// mouse cell-motion events enabled (wheel scroll + click to fold/focus).
 func Run(opts TUIOptions) error {
-	p := tea.NewProgram(NewModel(opts), tea.WithAltScreen())
+	p := tea.NewProgram(NewModel(opts), tea.WithAltScreen(), tea.WithMouseCellMotion())
 	_, err := p.Run()
 	return err
 }
@@ -191,7 +211,11 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		if msg.Height > 0 {
 			m.height = msg.Height
 		}
+		m.clampScrollOffset()
 		return m, nil
+
+	case tea.MouseMsg:
+		return m.handleMouse(msg)
 
 	case tea.KeyMsg:
 		switch msg.Type {
@@ -201,14 +225,23 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			if m.cursor > 0 {
 				m.cursor--
 			}
+			m.ensureCursorVisible()
 			return m, nil
 		case tea.KeyDown:
 			if m.cursor < sectionCount-1 {
 				m.cursor++
 			}
+			m.ensureCursorVisible()
+			return m, nil
+		case tea.KeyPgUp, tea.KeyCtrlU:
+			m.scrollBy(-m.scrollStep())
+			return m, nil
+		case tea.KeyPgDown, tea.KeyCtrlD:
+			m.scrollBy(m.scrollStep())
 			return m, nil
 		case tea.KeyEnter, tea.KeySpace:
 			m.collapsed[m.cursor] = !m.collapsed[m.cursor]
+			m.clampScrollOffset()
 			return m, nil
 		}
 
@@ -219,14 +252,21 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			if m.cursor > 0 {
 				m.cursor--
 			}
+			m.ensureCursorVisible()
 		case "j":
 			if m.cursor < sectionCount-1 {
 				m.cursor++
 			}
+			m.ensureCursorVisible()
 		case "1", "2", "3", "4", "5":
 			idx := int(msg.String()[0] - '1')
 			m.cursor = idx
 			m.collapsed[idx] = !m.collapsed[idx]
+			m.clampScrollOffset()
+			m.ensureCursorVisible()
+		case "a":
+			m.showAllAgents = !m.showAllAgents
+			m.clampScrollOffset()
 		case "r":
 			if !m.collecting {
 				m.collecting = true
@@ -254,41 +294,225 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			msg.snap.Changes = m.snap.Changes
 		}
 		m.snap = msg.snap
+		m.clampScrollOffset()
 		return m, nil
 	}
 
 	return m, nil
 }
 
+// handleMouse implements wheel scrolling and click-to-fold/focus.
+func (m Model) handleMouse(msg tea.MouseMsg) (tea.Model, tea.Cmd) {
+	switch msg.Button {
+	case tea.MouseButtonWheelUp:
+		m.scrollBy(-3)
+		return m, nil
+	case tea.MouseButtonWheelDown:
+		m.scrollBy(3)
+		return m, nil
+	case tea.MouseButtonLeft:
+		if msg.Action != tea.MouseActionPress {
+			return m, nil
+		}
+		w := m.effectiveWidth()
+		if msg.X < 0 || msg.X >= w {
+			// Click outside the sidebar width — ignore so it cannot trigger a
+			// stray fold/focus change.
+			return m, nil
+		}
+		if msg.Y < 1 {
+			return m, nil
+		}
+		if m.height > 0 && msg.Y >= m.height-1 {
+			// footer (or below) — not a body line.
+			return m, nil
+		}
+		innerW := w - 4
+		_, bodyLines, ranges, _ := m.renderLayout(w, innerW)
+		viewH := m.viewHeight()
+		bodyY := (msg.Y - 1) + clampScroll(m.scrollOffset, len(bodyLines), viewH)
+		for idx := 0; idx < sectionCount; idx++ {
+			r := ranges[idx]
+			if bodyY >= r.start && bodyY <= r.end {
+				m.cursor = idx
+				if bodyY <= r.start+1 {
+					m.collapsed[idx] = !m.collapsed[idx]
+				}
+				m.clampScrollOffset()
+				return m, nil
+			}
+		}
+		return m, nil
+	}
+	return m, nil
+}
+
+// viewHeight returns the number of body lines visible in the viewport, or 0
+// when running in static (--once / RenderOnce) mode.
+func (m Model) viewHeight() int {
+	if m.height <= 0 {
+		return 0
+	}
+	return m.height - 2
+}
+
+// scrollStep returns the number of lines a PgUp/PgDown press scrolls.
+func (m Model) scrollStep() int {
+	step := m.viewHeight() / 2
+	if step < 3 {
+		step = 3
+	}
+	return step
+}
+
+// scrollBy scrolls the viewport by delta lines, clamped to the valid range.
+func (m *Model) scrollBy(delta int) {
+	w := m.effectiveWidth()
+	innerW := w - 4
+	_, bodyLines, _, _ := m.renderLayout(w, innerW)
+	next := m.scrollOffset + delta
+	m.scrollOffset = clampScroll(next, len(bodyLines), m.viewHeight())
+}
+
+// clampScrollOffset clamps m.scrollOffset to the current valid range.
+func (m *Model) clampScrollOffset() {
+	w := m.effectiveWidth()
+	innerW := w - 4
+	_, bodyLines, _, _ := m.renderLayout(w, innerW)
+	m.scrollOffset = clampScroll(m.scrollOffset, len(bodyLines), m.viewHeight())
+}
+
+// ensureCursorVisible auto-scrolls so the focused section is fully visible
+// (or its header is at the top when it is taller than the viewport).
+func (m *Model) ensureCursorVisible() {
+	viewH := m.viewHeight()
+	if viewH <= 0 {
+		return
+	}
+	w := m.effectiveWidth()
+	innerW := w - 4
+	_, bodyLines, ranges, _ := m.renderLayout(w, innerW)
+	r := ranges[m.cursor]
+
+	// Scroll up so the section header is not hidden above the viewport.
+	if r.start < m.scrollOffset {
+		m.scrollOffset = r.start
+	}
+	// Scroll down so the section fits (prefer the whole section, fall back to
+	// aligning its start at the top when it is taller than the viewport).
+	if r.end > m.scrollOffset+viewH-1 {
+		if r.end-r.start+1 <= viewH {
+			m.scrollOffset = r.end - viewH + 1
+		} else {
+			m.scrollOffset = r.start
+		}
+	}
+	m.scrollOffset = clampScroll(m.scrollOffset, len(bodyLines), viewH)
+}
+
+// clampScroll bounds offset to [0, max(0, total-viewH)].
+func clampScroll(offset, total, viewH int) int {
+	if offset < 0 {
+		return 0
+	}
+	if viewH <= 0 {
+		return 0
+	}
+	maxOffset := total - viewH
+	if maxOffset < 0 {
+		maxOffset = 0
+	}
+	if offset > maxOffset {
+		return maxOffset
+	}
+	return offset
+}
+
 // View implements tea.Model.
+//
+// The top bar and footer are always pinned; only the body between them scrolls
+// when a real terminal height is known (interactive mode).
 func (m Model) View() string {
 	w := m.effectiveWidth()
 	innerW := w - 4 // "│ " + content + " │"
 
+	topBar, bodyLines, _, footer := m.renderLayout(w, innerW)
+
+	if m.height <= 0 {
+		// Static mode (--once / RenderOnce): render everything unclipped.
+		var b strings.Builder
+		b.WriteString(topBar)
+		b.WriteByte('\n')
+		for _, line := range bodyLines {
+			b.WriteString(line)
+			b.WriteByte('\n')
+		}
+		b.WriteString(footer)
+		b.WriteByte('\n')
+		return b.String()
+	}
+
+	viewH := m.height - 2
+	if viewH < 1 {
+		if m.height == 2 {
+			return topBar + "\n" + footer + "\n"
+		}
+		return topBar
+	}
+
+	offset := clampScroll(m.scrollOffset, len(bodyLines), viewH)
+	end := offset + viewH
+	if end > len(bodyLines) {
+		end = len(bodyLines)
+	}
+	visible := bodyLines[offset:end]
+
 	var b strings.Builder
-
-	// Top bar
-	b.WriteString(m.renderTopBar(w))
+	b.WriteString(topBar)
 	b.WriteByte('\n')
-
-	// 5 collapsible sections
-	b.WriteString(m.renderAgentsSection(w, innerW))
+	for _, line := range visible {
+		b.WriteString(line)
+		b.WriteByte('\n')
+	}
+	b.WriteString(footer)
 	b.WriteByte('\n')
-	b.WriteString(m.renderChangesSection(w, innerW))
-	b.WriteByte('\n')
-	b.WriteString(m.renderTasksSection(w, innerW))
-	b.WriteByte('\n')
-	b.WriteString(m.renderStatsSection(w, innerW))
-	b.WriteByte('\n')
-	b.WriteString(m.renderIntegrationsSection(w, innerW))
-	b.WriteByte('\n')
-
-	// Bottom key hint
-	hint := truncatePlainCells("↑↓ nav · 1-5/⏎ fold · r refresh · q quit", w)
-	b.WriteString(m.style(gentlePalette.muted, hint))
-	b.WriteByte('\n')
-
 	return b.String()
+}
+
+// renderLayout builds the pinned top bar, the scrollable body lines, the line
+// ranges of each section inside bodyLines, and the pinned footer.
+func (m Model) renderLayout(w, innerW int) (topBar string, bodyLines []string, ranges [sectionCount]sectionRange, footer string) {
+	topBar = m.renderTopBar(w)
+
+	sections := [sectionCount]string{
+		m.renderAgentsSection(w, innerW),
+		m.renderChangesSection(w, innerW),
+		m.renderTasksSection(w, innerW),
+		m.renderStatsSection(w, innerW),
+		m.renderIntegrationsSection(w, innerW),
+	}
+
+	cursor := len(bodyLines)
+	for idx := 0; idx < sectionCount; idx++ {
+		start := cursor
+		for _, line := range strings.Split(sections[idx], "\n") {
+			bodyLines = append(bodyLines, line)
+			cursor++
+		}
+		ranges[idx] = sectionRange{start: start, end: cursor - 1}
+	}
+
+	footer = m.renderFooter(w)
+	return topBar, bodyLines, ranges, footer
+}
+
+// renderFooter renders the pinned, bounded key-hint footer.
+func (m Model) renderFooter(w int) string {
+	if w <= 0 {
+		return ""
+	}
+	hint := truncatePlainCells(footerHintPlain, w)
+	return m.style(gentlePalette.muted, hint)
 }
 
 func (m Model) effectiveWidth() int {
@@ -297,6 +521,9 @@ func (m Model) effectiveWidth() int {
 	}
 	if m.width < minSidebarWidth {
 		return minSidebarWidth
+	}
+	if m.width > maxSidebarWidth {
+		return maxSidebarWidth
 	}
 	return m.width
 }
@@ -348,11 +575,10 @@ func (m Model) renderSectionBlock(idx int, badgePlain string, badgeStyle lipglos
 
 	headerStyle := gentlePalette.secHeader
 	borderStyle := gentlePalette.border
-	tl, hBar, tr, vBar, bl, br := "╭", "─", "╮", "│", "╰", "╯"
+	// Always use rounded borders; focus is conveyed via border/header color.
 	if focused {
 		headerStyle = gentlePalette.secFocus
 		borderStyle = gentlePalette.borderFocus
-		tl, hBar, tr, vBar, bl, br = "┏", "━", "┓", "┃", "┗", "┛"
 	}
 
 	headerLine := alignLeftRight(
@@ -364,33 +590,132 @@ func (m Model) renderSectionBlock(idx int, badgePlain string, badgeStyle lipglos
 	)
 
 	var lines []string
-	lines = append(lines, m.style(borderStyle, tl+strings.Repeat(hBar, w-2)+tr))
-	lines = append(lines, m.style(borderStyle, vBar+" ")+headerLine+m.style(borderStyle, " "+vBar))
+	lines = append(lines, m.style(borderStyle, "╭"+strings.Repeat("─", w-2)+"╮"))
+	lines = append(lines, m.style(borderStyle, "│ ")+headerLine+m.style(borderStyle, " │"))
 
 	if !collapsed {
 		for _, body := range bodyLines {
 			padded := padRightCells(body, innerW)
-			lines = append(lines, m.style(borderStyle, vBar+" ")+padded+m.style(borderStyle, " "+vBar))
+			lines = append(lines, m.style(borderStyle, "│ ")+padded+m.style(borderStyle, " │"))
 		}
 	}
 
-	lines = append(lines, m.style(borderStyle, bl+strings.Repeat(hBar, w-2)+br))
+	lines = append(lines, m.style(borderStyle, "╰"+strings.Repeat("─", w-2)+"╯"))
 	return strings.Join(lines, "\n")
 }
 
-func (m Model) renderAgentsSection(w, innerW int) string {
-	runningCount := 0
-	for _, sa := range m.snap.Agents.Native {
-		if strings.EqualFold(statusline.SanitizeText(sa.Status), "running") {
-			runningCount++
-		}
+// isNativeActive reports whether a native subagent status counts as active.
+func isNativeActive(status string) bool {
+	switch strings.ToLower(strings.TrimSpace(status)) {
+	case "running", "working", "active":
+		return true
 	}
-	for _, ext := range m.snap.Agents.External {
-		if strings.EqualFold(statusline.SanitizeText(ext.Status), "running") {
-			runningCount++
+	return false
+}
+
+// isExternalActive reports whether an external task status counts as active.
+func isExternalActive(status string) bool {
+	return strings.ToLower(strings.TrimSpace(status)) == "running"
+}
+
+// nativeStatusIsActivelyRunning reports whether the status is running/working
+// (green dot) as opposed to merely "active" (cyan dot).
+func nativeStatusIsActivelyRunning(status string) bool {
+	switch strings.ToLower(strings.TrimSpace(status)) {
+	case "running", "working":
+		return true
+	}
+	return false
+}
+
+// isNoisyNativeStatus reports statuses that would be redundant clutter in the
+// compact finished-agent rows.
+func isNoisyNativeStatus(status string) bool {
+	switch strings.ToLower(strings.TrimSpace(status)) {
+	case "", "completed", "done", "idle":
+		return true
+	}
+	return false
+}
+
+func (m Model) renderAgentsSection(w, innerW int) string {
+	var nativeActive, nativeFinished []AgentEntry
+	for _, sa := range m.snap.Agents.Native {
+		if isNativeActive(sa.Status) {
+			nativeActive = append(nativeActive, sa)
+		} else {
+			nativeFinished = append(nativeFinished, sa)
 		}
 	}
 
+	var externalActive, externalFinished []ExternalTaskEntry
+	for _, ext := range m.snap.Agents.External {
+		if isExternalActive(ext.Status) {
+			externalActive = append(externalActive, ext)
+		} else {
+			externalFinished = append(externalFinished, ext)
+		}
+	}
+
+	runningCount := len(nativeActive) + len(externalActive)
+
+	var rows []string
+
+	// Active native subagents first.
+	for _, sa := range nativeActive {
+		role := firstNonEmptyClean(sa.Role, sa.Name, "agent")
+		dotStyle := gentlePalette.cyan
+		if nativeStatusIsActivelyRunning(sa.Status) {
+			dotStyle = gentlePalette.green
+		}
+		text := truncatePlainCells(fmt.Sprintf("%s · agy", role), innerW-2)
+		rows = append(rows, m.style(dotStyle, "●")+" "+m.style(gentlePalette.text, text))
+	}
+	// Active external tasks next.
+	for _, ext := range externalActive {
+		role := firstNonEmptyClean(ext.Role, ext.TaskID, "task")
+		prov := firstNonEmptyClean(ext.Provider, "external")
+		text := truncatePlainCells(fmt.Sprintf("%s · %s (%dt)", role, prov, ext.Turns), innerW-2)
+		rows = append(rows, m.style(gentlePalette.green, "●")+" "+m.style(gentlePalette.text, text))
+	}
+
+	// Finished agents, newest-first.
+	var finishedRows []string
+	for _, ext := range externalFinished {
+		role := firstNonEmptyClean(ext.Role, ext.TaskID, "task")
+		prov := firstNonEmptyClean(ext.Provider, "external")
+		text := truncatePlainCells(fmt.Sprintf("%s · %s (%dt)", role, prov, ext.Turns), innerW-2)
+		finishedRows = append(finishedRows, m.style(gentlePalette.muted, "○")+" "+m.style(gentlePalette.text, text))
+	}
+	for i := len(nativeFinished) - 1; i >= 0; i-- {
+		sa := nativeFinished[i]
+		role := firstNonEmptyClean(sa.Role, sa.Name, "agent")
+		st := statusline.SanitizeText(sa.Status)
+		text := fmt.Sprintf("%s · agy", role)
+		if !isNoisyNativeStatus(st) {
+			text = fmt.Sprintf("%s · agy (%s)", role, st)
+		}
+		text = truncatePlainCells(text, innerW-2)
+		finishedRows = append(finishedRows, m.style(gentlePalette.muted, "○")+" "+m.style(gentlePalette.text, text))
+	}
+
+	if !m.showAllAgents && len(finishedRows) > maxRecentFinishedAgents {
+		rows = append(rows, finishedRows[:maxRecentFinishedAgents]...)
+		hint := fmt.Sprintf("+%d completed · press a", len(finishedRows)-maxRecentFinishedAgents)
+		rows = append(rows, m.style(gentlePalette.muted, truncatePlainCells(hint, innerW)))
+	} else {
+		rows = append(rows, finishedRows...)
+		if m.showAllAgents && len(finishedRows) > maxRecentFinishedAgents {
+			hint := "showing all · press a to fold"
+			rows = append(rows, m.style(gentlePalette.muted, truncatePlainCells(hint, innerW)))
+		}
+	}
+
+	if len(rows) == 0 {
+		rows = append(rows, m.style(gentlePalette.muted, truncatePlainCells("none running", innerW)))
+	}
+
+	// Header badge.
 	state := statusline.SanitizeText(m.snap.Agents.State)
 	badge := "idle"
 	badgeStyle := gentlePalette.muted
@@ -401,40 +726,9 @@ func (m Model) renderAgentsSection(w, innerW int) string {
 	case state != "" && state != "idle":
 		badge = state
 		badgeStyle = gentlePalette.yellow
-	}
-
-	var rows []string
-	for _, sa := range m.snap.Agents.Native {
-		role := firstNonEmptyClean(sa.Role, sa.Name, "agent")
-		st := firstNonEmptyClean(sa.Status, "active")
-		dotStyle := gentlePalette.cyan
-		dot := "●"
-		if strings.EqualFold(st, "running") {
-			dotStyle = gentlePalette.green
-		} else if !strings.EqualFold(st, "active") {
-			dot = "○"
-			dotStyle = gentlePalette.muted
-		}
-		text := fmt.Sprintf("%s · agy (%s)", role, st)
-		text = truncatePlainCells(text, innerW-2)
-		rows = append(rows, m.style(dotStyle, dot)+" "+m.style(gentlePalette.text, text))
-	}
-	for _, ext := range m.snap.Agents.External {
-		role := firstNonEmptyClean(ext.Role, ext.TaskID, "task")
-		prov := firstNonEmptyClean(ext.Provider, "external")
-		st := statusline.SanitizeText(ext.Status)
-		dotStyle := gentlePalette.green
-		dot := "●"
-		if !strings.EqualFold(st, "running") {
-			dot = "○"
-			dotStyle = gentlePalette.muted
-		}
-		text := fmt.Sprintf("%s · %s (%dt)", role, prov, ext.Turns)
-		text = truncatePlainCells(text, innerW-2)
-		rows = append(rows, m.style(dotStyle, dot)+" "+m.style(gentlePalette.text, text))
-	}
-	if len(rows) == 0 {
-		rows = append(rows, m.style(gentlePalette.muted, truncatePlainCells("none running", innerW)))
+	case len(finishedRows) > 0:
+		badge = fmt.Sprintf("idle · %d", len(finishedRows))
+		badgeStyle = gentlePalette.muted
 	}
 
 	return m.renderSectionBlock(secAgents, badge, badgeStyle, rows, w, innerW)
@@ -452,7 +746,11 @@ func (m Model) renderChangesSection(w, innerW int) string {
 	badge := "clean"
 	badgeStyle := gentlePalette.green
 	if !ch.Clean && ch.TotalFiles > 0 {
-		badge = fmt.Sprintf("%d files", ch.TotalFiles)
+		if ch.TotalFiles == 1 {
+			badge = "1 file"
+		} else {
+			badge = fmt.Sprintf("%d files", ch.TotalFiles)
+		}
 		badgeStyle = gentlePalette.yellow
 	}
 
@@ -465,7 +763,24 @@ func (m Model) renderChangesSection(w, innerW int) string {
 			f := ch.Files[i]
 			st := firstNonEmptyClean(f.Status, "M")
 			p := statusline.SanitizeText(f.Path)
-			statPlain := fmt.Sprintf("+%d -%d", f.Added, f.Deleted)
+
+			// Compute the plain and rendered stat in ONE switch so their widths
+			// can never drift apart.
+			untracked := (st == "?" || st == "??") && f.Added == 0 && f.Deleted == 0
+			trackedZero := f.Added == 0 && f.Deleted == 0
+
+			var statPlain, statRendered string
+			switch {
+			case untracked:
+				statPlain = "new"
+				statRendered = m.style(gentlePalette.green, "new")
+			case trackedZero:
+				statPlain = "±0"
+				statRendered = m.style(gentlePalette.muted, "±0")
+			default:
+				statPlain = fmt.Sprintf("+%d -%d", f.Added, f.Deleted)
+				statRendered = m.style(gentlePalette.green, fmt.Sprintf("+%d", f.Added)) + " " + m.style(gentlePalette.red, fmt.Sprintf("-%d", f.Deleted))
+			}
 
 			// Reserve status + space + space + statPlain
 			fixedW := lipgloss.Width(st) + 2 + lipgloss.Width(statPlain)
@@ -487,7 +802,6 @@ func (m Model) renderChangesSection(w, innerW int) string {
 				stStyle = gentlePalette.red
 			}
 			leftRendered := m.style(stStyle, st) + " " + m.style(gentlePalette.text, truncPath)
-			statRendered := m.style(gentlePalette.green, fmt.Sprintf("+%d", f.Added)) + " " + m.style(gentlePalette.red, fmt.Sprintf("-%d", f.Deleted))
 
 			gap := innerW - lipgloss.Width(leftPlain) - lipgloss.Width(statPlain)
 			if gap < 1 {
@@ -520,36 +834,60 @@ func (m Model) renderTasksSection(w, innerW int) string {
 		}
 	}
 
-	badge := rddLabel
-	if tk.Total > 0 {
-		badge = fmt.Sprintf("%d/%d · %s", tk.Done, tk.Total, rddLabel)
-	}
-
+	// Header badge: compact "done/total" when tasks exist, else the RDD label.
+	var badge string
 	badgeStyle := gentlePalette.muted
-	switch {
-	case tk.Blocked > 0 || tk.RDDBlockers > 0 || strings.Contains(rddLabel, "✗"):
-		badgeStyle = gentlePalette.red
-	case strings.Contains(rddLabel, "!") || strings.Contains(rddLabel, "?") || strings.Contains(rddLabel, "…"):
-		badgeStyle = gentlePalette.yellow
-	case strings.Contains(rddLabel, "✓") || rddLabel == "RDD on":
-		badgeStyle = gentlePalette.green
+	if tk.Total > 0 {
+		badge = fmt.Sprintf("%d/%d", tk.Done, tk.Total)
+		switch {
+		case tk.Blocked > 0 || tk.RDDBlockers > 0:
+			badgeStyle = gentlePalette.red
+		case tk.Done == tk.Total:
+			badgeStyle = gentlePalette.green
+		default:
+			badgeStyle = gentlePalette.yellow
+		}
+	} else {
+		badge = rddLabel
+		switch {
+		case tk.Blocked > 0 || tk.RDDBlockers > 0 || strings.Contains(rddLabel, "✗"):
+			badgeStyle = gentlePalette.red
+		case strings.Contains(rddLabel, "!") || strings.Contains(rddLabel, "?") || strings.Contains(rddLabel, "…"):
+			badgeStyle = gentlePalette.yellow
+		case strings.Contains(rddLabel, "✓") || rddLabel == "RDD on":
+			badgeStyle = gentlePalette.green
+		}
 	}
 
+	// Row 1: tasks.
 	var rows []string
 	if title := statusline.SanitizeText(tk.ActiveTitle); title != "" {
 		trunc := truncatePlainCells(title, innerW-2)
 		rows = append(rows, m.style(gentlePalette.cyan, "●")+" "+m.style(gentlePalette.text, trunc))
+	} else if tk.Total > 0 && tk.Done == tk.Total {
+		rows = append(rows, m.renderKeyValRow("tasks", fmt.Sprintf("%d/%d done", tk.Done, tk.Total), gentlePalette.green, innerW))
 	} else if tk.Total > 0 {
-		if tk.Done == tk.Total {
-			rows = append(rows, m.style(gentlePalette.green, truncatePlainCells("all tasks done", innerW)))
-		} else {
-			msg := fmt.Sprintf("%d/%d tasks open", tk.Total-tk.Done, tk.Total)
-			rows = append(rows, m.style(gentlePalette.text, truncatePlainCells(msg, innerW)))
-		}
+		rows = append(rows, m.renderKeyValRow("tasks", fmt.Sprintf("%d/%d open", tk.Total-tk.Done, tk.Total), gentlePalette.text, innerW))
 	} else {
-		rows = append(rows, m.style(gentlePalette.muted, truncatePlainCells("no active tasks", innerW)))
+		rows = append(rows, m.renderKeyValRow("tasks", "none", gentlePalette.muted, innerW))
 	}
 
+	// Row 2: rdd (strip the redundant leading "RDD " prefix).
+	rddVal := strings.TrimPrefix(rddLabel, "RDD ")
+	rddStyle := gentlePalette.green
+	switch {
+	case tk.Blocked > 0 || tk.RDDBlockers > 0 || strings.Contains(rddLabel, "✗"):
+		rddStyle = gentlePalette.red
+	case strings.Contains(rddLabel, "!") || strings.Contains(rddLabel, "?") || strings.Contains(rddLabel, "…"):
+		rddStyle = gentlePalette.yellow
+	case strings.Contains(rddLabel, "✓") || rddLabel == "RDD on":
+		rddStyle = gentlePalette.green
+	default:
+		rddStyle = gentlePalette.muted
+	}
+	rows = append(rows, m.renderKeyValRow("rdd", rddVal, rddStyle, innerW))
+
+	// Row 3: blockers (if any).
 	if tk.Blocked > 0 && tk.RDDBlockers > 0 {
 		msg := fmt.Sprintf("! %d blocked · %d RDD blocker(s)", tk.Blocked, tk.RDDBlockers)
 		rows = append(rows, m.style(gentlePalette.red, truncatePlainCells(msg, innerW)))
@@ -579,23 +917,9 @@ func (m Model) renderStatsSection(w, innerW int) string {
 	rows = append(rows, m.renderKeyValRow("profile", profile, gentlePalette.cyan, innerW))
 
 	// spent + turns
-	spentLeft := "spent    " + costBadge
-	turnsRight := fmt.Sprintf("%d turns", st.Turns)
-	rows = append(rows, alignLeftRight(
-		spentLeft,
-		turnsRight,
-		innerW,
-		func(s string) string {
-			if strings.HasPrefix(s, "spent    ") {
-				val := strings.TrimPrefix(s, "spent    ")
-				return m.style(gentlePalette.muted, "spent    ") + m.style(gentlePalette.magenta, val)
-			}
-			return m.style(gentlePalette.text, s)
-		},
-		func(s string) string { return m.style(gentlePalette.muted, s) },
-	))
+	rows = append(rows, m.renderKeyValWithRight("spent", costBadge, fmt.Sprintf("%d turns", st.Turns), gentlePalette.magenta, gentlePalette.muted, innerW))
 
-	// ctx % (when available)
+	// ctx % + mini progress bar (when available)
 	if st.ContextUsedPct != nil && !math.IsNaN(*st.ContextUsedPct) && !math.IsInf(*st.ContextUsedPct, 0) {
 		pctF := math.Max(0, math.Min(100, *st.ContextUsedPct))
 		pct := int(math.Round(pctF))
@@ -605,7 +929,12 @@ func (m Model) renderStatsSection(w, innerW int) string {
 		} else if pct >= 65 {
 			ctxStyle = gentlePalette.yellow
 		}
-		rows = append(rows, m.renderKeyValRow("ctx", fmt.Sprintf("%d%%", pct), ctxStyle, innerW))
+		ctxVal := renderContextBar(pct, 8)
+		// Fall back to the bare percentage when the bar would not fit.
+		if lipgloss.Width(ctxVal) > innerW-9 {
+			ctxVal = fmt.Sprintf("%d%%", pct)
+		}
+		rows = append(rows, m.renderKeyValRow("ctx", ctxVal, ctxStyle, innerW))
 	}
 
 	// tokens
@@ -623,10 +952,11 @@ func (m Model) renderStatsSection(w, innerW int) string {
 
 	// Per-model breakdown (up to 6)
 	if len(st.Models) > 0 {
+		rows = append(rows, m.style(gentlePalette.border, strings.Repeat("─", innerW)))
 		shown := min(len(st.Models), maxVisibleModels)
 		for i := 0; i < shown; i++ {
 			ms := st.Models[i]
-			modelName := firstNonEmptyClean(ms.Model, ms.MatchedKey, "unknown")
+			modelName := formatDisplayModelName(firstNonEmptyClean(ms.Model, ms.MatchedKey, "unknown"))
 			right := fmt.Sprintf("%dt · %s", ms.Turns, formatCostUSD(ms.CostUSD, st.CostEstimated))
 			rows = append(rows, alignLeftRight(
 				modelName,
@@ -692,6 +1022,76 @@ func (m Model) renderKeyValRow(key, val string, valStyle lipgloss.Style, innerW 
 	return m.style(gentlePalette.muted, prefix) + m.style(valStyle, truncVal)
 }
 
+// renderKeyValWithRight renders "key + val ... right" with the key muted, val
+// in valStyle, and right-aligned content in rightStyle.
+func (m Model) renderKeyValWithRight(key, val, right string, valStyle, rightStyle lipgloss.Style, innerW int) string {
+	prefix := fmt.Sprintf("%-9s", key)
+	if lipgloss.Width(prefix) >= innerW {
+		return m.style(gentlePalette.muted, truncatePlainCells(key, innerW))
+	}
+	leftPlain := prefix + val
+	return alignLeftRight(
+		leftPlain,
+		right,
+		innerW,
+		func(s string) string {
+			// Style the (possibly truncated) argument, never an untruncated
+			// captured value: this keeps rendered width == plain width so the
+			// section border can never overflow.
+			if strings.HasPrefix(s, prefix) {
+				return m.style(gentlePalette.muted, prefix) + m.style(valStyle, strings.TrimPrefix(s, prefix))
+			}
+			return m.style(gentlePalette.muted, s)
+		},
+		func(s string) string { return m.style(rightStyle, s) },
+	)
+}
+
+// renderContextBar renders a mini progress bar plus percentage, e.g.
+// "▰▰▱▱▱▱▱▱ 25%".
+func renderContextBar(pct int, barWidth int) string {
+	if pct < 0 {
+		pct = 0
+	}
+	if pct > 100 {
+		pct = 100
+	}
+	if barWidth <= 0 {
+		return fmt.Sprintf("%d%%", pct)
+	}
+	filled := int(math.Round(float64(pct) / 100.0 * float64(barWidth)))
+	if filled > barWidth {
+		filled = barWidth
+	}
+	empty := barWidth - filled
+	return strings.Repeat("▰", filled) + strings.Repeat("▱", empty) + fmt.Sprintf(" %d%%", pct)
+}
+
+// formatDisplayModelName shortens trailing effort suffixes for TUI display only
+// (never mutates the Snapshot).
+func formatDisplayModelName(name string) string {
+	if name == "" {
+		return name
+	}
+	lower := strings.ToLower(name)
+	replacements := []struct {
+		suffix string
+		short  string
+	}{
+		{"-xhigh", " (xh)"},
+		{"-high", " (hi)"},
+		{"-medium", " (med)"},
+		{"-low", " (lo)"},
+	}
+	for _, r := range replacements {
+		if strings.HasSuffix(lower, r.suffix) {
+			base := name[:len(name)-len(r.suffix)]
+			return base + r.short
+		}
+	}
+	return name
+}
+
 func alignLeftRight(leftPlain, rightPlain string, width int, renderLeft, renderRight func(string) string) string {
 	if width <= 0 {
 		return ""
@@ -699,7 +1099,7 @@ func alignLeftRight(leftPlain, rightPlain string, width int, renderLeft, renderR
 	rw := lipgloss.Width(rightPlain)
 	if rw >= width {
 		r := truncatePlainCells(rightPlain, width)
-		return renderRight(r)
+		return padRightCells(renderRight(r), width)
 	}
 
 	availLeft := width - rw - 1

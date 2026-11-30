@@ -1,6 +1,7 @@
 package sidebar
 
 import (
+	"fmt"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -287,8 +288,11 @@ func TestSidebarStatsAndChangesRenderAccurately(t *testing.T) {
 		"67% hit",
 		"3M read",
 		"3 calls",
-		"gemini-4-neon-high",
-		"claude-opus-5-5-high",
+		"gemini-4-neon (hi)",
+		"claude-opus-5-5 (hi)",
+		"▰",
+		"▱",
+		"rdd",
 		"Build sidebar view",
 		"odd-agy MCP",
 	} {
@@ -298,10 +302,13 @@ func TestSidebarStatsAndChangesRenderAccurately(t *testing.T) {
 	}
 
 	if _, err := exec.LookPath("git"); err == nil {
-		for _, want := range []string{"2 files", "app.go", "notes.txt", "+3 -1"} {
+		for _, want := range []string{"2 files", "app.go", "notes.txt", "new", "+3 -1"} {
 			if !strings.Contains(out, want) {
 				t.Fatalf("expected git change %q in RenderOnce output:\n%s", want, out)
 			}
+		}
+		if strings.Contains(out, "+0 -0") {
+			t.Fatalf("did not expect untracked rows to render as +0 -0:\n%s", out)
 		}
 	}
 }
@@ -420,5 +427,695 @@ func TestSidebarRenderChangesUnavailableError(t *testing.T) {
 	}
 	if strings.Contains(view, "no captured changes") {
 		t.Fatalf("did not expect 'no captured changes' when Changes.Error is set:\n%s", view)
+	}
+}
+
+// sidebarBodyLayout returns the rendered body lines and per-section line ranges
+// for the model, mirroring what View() renders between the pinned bars.
+func sidebarBodyLayout(t *testing.T, m Model) ([]string, [sectionCount]sectionRange) {
+	t.Helper()
+	w := m.effectiveWidth()
+	_, bodyLines, ranges, _ := m.renderLayout(w, w-4)
+	if len(bodyLines) == 0 {
+		t.Fatal("expected non-empty body lines")
+	}
+	return bodyLines, ranges
+}
+
+func countOccurrences(haystack, needle string) int {
+	return strings.Count(haystack, needle)
+}
+
+func TestSidebarAgentsCappingAndToggleAll(t *testing.T) {
+	native := make([]AgentEntry, 0, 11)
+	native = append(native, AgentEntry{Name: "sub-run", Role: "explore", Status: "running"})
+	for i := 1; i <= 10; i++ {
+		native = append(native, AgentEntry{
+			Name:   fmt.Sprintf("agent-%02d", i),
+			Role:   fmt.Sprintf("agent-%02d", i),
+			Status: "completed",
+		})
+	}
+
+	m := Model{
+		opts:  TUIOptions{NoColor: true},
+		width: defaultSidebarWidth,
+		snap: Snapshot{
+			ProjectName: "proj",
+			Branch:      "main",
+			Agents: AgentsSection{
+				State:  "idle",
+				Native: native,
+				External: []ExternalTaskEntry{
+					{TaskID: "ext-1", Role: "refuter", Provider: "codex", Turns: 4, Status: "completed"},
+				},
+			},
+		},
+	}
+
+	view := m.View()
+
+	// Running agent is shown first, before any finished rows.
+	runningIdx := strings.Index(view, "explore · agy")
+	if runningIdx < 0 {
+		t.Fatalf("expected running agent row in view:\n%s", view)
+	}
+	if firstFinished := strings.Index(view, "○"); firstFinished < 0 || firstFinished < runningIdx {
+		t.Fatalf("expected running agent before finished rows:\n%s", view)
+	}
+
+	// Finished agents are capped to maxRecentFinishedAgents, newest-first.
+	if got := countOccurrences(view, "○"); got != maxRecentFinishedAgents {
+		t.Fatalf("finished rows = %d, want %d:\n%s", got, maxRecentFinishedAgents, view)
+	}
+	for _, want := range []string{"agent-10", "agent-09", "refuter · codex"} {
+		if !strings.Contains(view, want) {
+			t.Fatalf("expected newest finished agent %q in view:\n%s", want, view)
+		}
+	}
+	for _, hidden := range []string{"agent-08", "agent-01"} {
+		if strings.Contains(view, hidden) {
+			t.Fatalf("expected capped agent %q to be hidden by default:\n%s", hidden, view)
+		}
+	}
+	if strings.Contains(view, "(completed)") {
+		t.Fatalf("expected noisy '(completed)' status to be omitted:\n%s", view)
+	}
+	if want := "+8 completed · press a"; !strings.Contains(view, want) {
+		t.Fatalf("expected %q hint in view:\n%s", want, view)
+	}
+	if strings.Contains(view, "showing all") {
+		t.Fatalf("did not expect 'showing all' before pressing a:\n%s", view)
+	}
+
+	// Pressing 'a' expands all agents.
+	m, _ = sendSidebarKey(t, m, sidebarKeyRune('a'))
+	if !m.showAllAgents {
+		t.Fatal("expected showAllAgents=true after pressing a")
+	}
+	view = m.View()
+	if !strings.Contains(view, "showing all · press a to fold") {
+		t.Fatalf("expected 'showing all · press a to fold' after expanding:\n%s", view)
+	}
+	if got := countOccurrences(view, "○"); got != 11 {
+		t.Fatalf("expanded finished rows = %d, want 11:\n%s", got, view)
+	}
+	for _, want := range []string{"agent-01", "agent-05", "agent-10", "refuter · codex"} {
+		if !strings.Contains(view, want) {
+			t.Fatalf("expected expanded agent %q in view:\n%s", want, view)
+		}
+	}
+
+	// Pressing 'a' again folds back to the capped view.
+	m, _ = sendSidebarKey(t, m, sidebarKeyRune('a'))
+	if m.showAllAgents {
+		t.Fatal("expected showAllAgents=false after second a")
+	}
+	view = m.View()
+	if strings.Contains(view, "showing all") {
+		t.Fatalf("did not expect 'showing all' after folding back:\n%s", view)
+	}
+	if got := countOccurrences(view, "○"); got != maxRecentFinishedAgents {
+		t.Fatalf("folded finished rows = %d, want %d:\n%s", got, maxRecentFinishedAgents, view)
+	}
+	if !strings.Contains(view, "+8 completed · press a") {
+		t.Fatalf("expected capping hint to return after folding back:\n%s", view)
+	}
+}
+
+func TestSidebarPinnedViewportScrollingAndAutoScroll(t *testing.T) {
+	repo, home, sessionUUID := setupSidebarTestRepo(t)
+	m := NewModel(TUIOptions{
+		Workspace: repo,
+		HomeDir:   home,
+		SessionID: sessionUUID,
+		NoColor:   true,
+	})
+	next, _ := m.Update(tea.WindowSizeMsg{Width: 42, Height: 16})
+	m = next.(Model)
+	if m.width != 42 || m.height != 16 {
+		t.Fatalf("size = (%d,%d), want (42,16)", m.width, m.height)
+	}
+
+	viewH := m.viewHeight()
+	if viewH != 14 {
+		t.Fatalf("viewHeight = %d, want 14", viewH)
+	}
+
+	bodyLines, ranges := sidebarBodyLayout(t, m)
+	if len(bodyLines) <= viewH {
+		t.Fatalf("expected scrollable body (%d lines) taller than viewport (%d)", len(bodyLines), viewH)
+	}
+	maxOffset := len(bodyLines) - viewH
+
+	// Pinned top bar + footer with a bounded number of body lines.
+	view := m.View()
+	lines := strings.Split(strings.TrimSuffix(view, "\n"), "\n")
+	if len(lines) != 16 {
+		t.Fatalf("View() lines = %d, want 16:\n%s", len(lines), view)
+	}
+	if lines[0] != m.renderTopBar(m.effectiveWidth()) {
+		t.Fatalf("line 0 = %q, want pinned top bar", lines[0])
+	}
+	if lines[len(lines)-1] != footerHintPlain {
+		t.Fatalf("last line = %q, want pinned footer %q", lines[len(lines)-1], footerHintPlain)
+	}
+	for i, line := range lines[1 : len(lines)-1] {
+		if line != bodyLines[i] {
+			t.Fatalf("line %d = %q, want body line %q", i+1, line, bodyLines[i])
+		}
+	}
+
+	// PgDown / PgUp scroll within bounds.
+	step := m.scrollStep()
+	if step < 3 {
+		t.Fatalf("scrollStep = %d, want >= 3", step)
+	}
+	m, _ = sendSidebarKey(t, m, tea.KeyMsg{Type: tea.KeyPgDown})
+	if want := clampScroll(step, len(bodyLines), viewH); m.scrollOffset != want {
+		t.Fatalf("scrollOffset after PgDown = %d, want %d", m.scrollOffset, want)
+	}
+	m, _ = sendSidebarKey(t, m, tea.KeyMsg{Type: tea.KeyPgUp})
+	if m.scrollOffset != 0 {
+		t.Fatalf("scrollOffset after PgUp = %d, want 0", m.scrollOffset)
+	}
+
+	// Repeated PgDown stops at the bottom bound.
+	for i := 0; i < 20; i++ {
+		m, _ = sendSidebarKey(t, m, tea.KeyMsg{Type: tea.KeyPgDown})
+		if m.scrollOffset < 0 || m.scrollOffset > maxOffset {
+			t.Fatalf("scrollOffset out of bounds after PgDown #%d: %d (max %d)", i, m.scrollOffset, maxOffset)
+		}
+	}
+	if m.scrollOffset != maxOffset {
+		t.Fatalf("scrollOffset after many PgDown = %d, want clamped max %d", m.scrollOffset, maxOffset)
+	}
+
+	// PgDown when already clamped keeps the offset bounded.
+	m, _ = sendSidebarKey(t, m, tea.KeyMsg{Type: tea.KeyPgDown})
+	if m.scrollOffset != maxOffset {
+		t.Fatalf("scrollOffset overflowed past bound: %d != %d", m.scrollOffset, maxOffset)
+	}
+
+	// Mouse wheel down/up adjusts the offset within bounds.
+	next, _ = m.Update(tea.MouseMsg{Button: tea.MouseButtonWheelUp, Action: tea.MouseActionPress})
+	m = next.(Model)
+	if want := clampScroll(maxOffset-3, len(bodyLines), viewH); m.scrollOffset != want {
+		t.Fatalf("scrollOffset after wheel up = %d, want %d", m.scrollOffset, want)
+	}
+	for i := 0; i < 20; i++ {
+		next, _ = m.Update(tea.MouseMsg{Button: tea.MouseButtonWheelUp, Action: tea.MouseActionPress})
+		m = next.(Model)
+		if m.scrollOffset < 0 || m.scrollOffset > maxOffset {
+			t.Fatalf("scrollOffset out of bounds after wheel up #%d: %d", i, m.scrollOffset)
+		}
+	}
+	if m.scrollOffset != 0 {
+		t.Fatalf("scrollOffset after many wheel up = %d, want 0", m.scrollOffset)
+	}
+	next, _ = m.Update(tea.MouseMsg{Button: tea.MouseButtonWheelDown, Action: tea.MouseActionPress})
+	m = next.(Model)
+	if want := clampScroll(3, len(bodyLines), viewH); m.scrollOffset != want {
+		t.Fatalf("scrollOffset after wheel down = %d, want %d", m.scrollOffset, want)
+	}
+
+	// Moving the cursor down to INTEGRATIONS auto-scrolls it into view.
+	m.scrollOffset = 0
+	m.cursor = 0
+	for i := 0; i < secIntegrations; i++ {
+		m, _ = sendSidebarKey(t, m, tea.KeyMsg{Type: tea.KeyDown})
+	}
+	if m.cursor != secIntegrations {
+		t.Fatalf("cursor = %d, want %d", m.cursor, secIntegrations)
+	}
+	if m.scrollOffset == 0 {
+		t.Fatalf("expected auto-scroll after moving to INTEGRATIONS on a short terminal")
+	}
+	bodyLines, ranges = sidebarBodyLayout(t, m)
+	r := ranges[secIntegrations]
+	if r.start < m.scrollOffset || r.end > m.scrollOffset+viewH-1 {
+		t.Fatalf(
+			"INTEGRATIONS range [%d,%d] not visible in viewport [%d,%d]",
+			r.start, r.end, m.scrollOffset, m.scrollOffset+viewH-1,
+		)
+	}
+	lines = strings.Split(strings.TrimSuffix(m.View(), "\n"), "\n")
+	if len(lines) != 16 {
+		t.Fatalf("View() lines after auto-scroll = %d, want 16:\n%s", len(lines), m.View())
+	}
+	if lines[0] != m.renderTopBar(m.effectiveWidth()) {
+		t.Fatalf("top bar not pinned after auto-scroll: %q", lines[0])
+	}
+	if lines[len(lines)-1] != footerHintPlain {
+		t.Fatalf("footer not pinned after auto-scroll: %q", lines[len(lines)-1])
+	}
+}
+
+func TestSidebarMouseClickFoldAndFocus(t *testing.T) {
+	repo, home, sessionUUID := setupSidebarTestRepo(t)
+	m := NewModel(TUIOptions{
+		Workspace: repo,
+		HomeDir:   home,
+		SessionID: sessionUUID,
+		NoColor:   true,
+	})
+	next, _ := m.Update(tea.WindowSizeMsg{Width: 42, Height: 16})
+	m = next.(Model)
+
+	_, ranges := sidebarBodyLayout(t, m)
+	target := secChanges
+	r := ranges[target]
+	if r.start+1 >= m.viewHeight() {
+		t.Fatalf("section %d header not visible in viewport", target)
+	}
+
+	// Click on the section header line: focus moves AND the section folds.
+	headerY := r.start + 1 + 1 // +1 for the pinned top bar
+	next, _ = m.Update(tea.MouseMsg{
+		X:      4,
+		Y:      headerY,
+		Button: tea.MouseButtonLeft,
+		Action: tea.MouseActionPress,
+	})
+	m = next.(Model)
+	if m.cursor != target {
+		t.Fatalf("cursor = %d after header click, want %d", m.cursor, target)
+	}
+	if !m.collapsed[target] {
+		t.Fatalf("expected section %d collapsed after header click", target)
+	}
+	if !strings.Contains(m.View(), "▸ CHANGES") {
+		t.Fatalf("expected folded CHANGES header after click:\n%s", m.View())
+	}
+
+	// Clicking the same header again expands it.
+	next, _ = m.Update(tea.MouseMsg{
+		X:      4,
+		Y:      headerY,
+		Button: tea.MouseButtonLeft,
+		Action: tea.MouseActionPress,
+	})
+	m = next.(Model)
+	if m.collapsed[target] {
+		t.Fatalf("expected section %d expanded after second header click", target)
+	}
+
+	// Click on a body line of another section: focus moves WITHOUT folding.
+	_, ranges = sidebarBodyLayout(t, m)
+	bodyTarget := secTasks
+	rb := ranges[bodyTarget]
+	if rb.start+2 >= m.viewHeight() {
+		t.Fatalf("section %d body line not visible in viewport", bodyTarget)
+	}
+	bodyY := rb.start + 2 + 1 // first body row below the header + pinned top bar
+	if m.collapsed[bodyTarget] {
+		t.Fatalf("expected section %d expanded before body click", bodyTarget)
+	}
+	next, _ = m.Update(tea.MouseMsg{
+		X:      4,
+		Y:      bodyY,
+		Button: tea.MouseButtonLeft,
+		Action: tea.MouseActionPress,
+	})
+	m = next.(Model)
+	if m.cursor != bodyTarget {
+		t.Fatalf("cursor = %d after body click, want %d", m.cursor, bodyTarget)
+	}
+	if m.collapsed[bodyTarget] {
+		t.Fatalf("body click must not collapse section %d", bodyTarget)
+	}
+	if strings.Contains(m.View(), "▸ TASKS & RDD") {
+		t.Fatalf("expected TASKS & RDD to stay expanded after body click:\n%s", m.View())
+	}
+
+	// Left clicks with a non-press action (release) are ignored.
+	cursorBefore := m.cursor
+	next, _ = m.Update(tea.MouseMsg{
+		X:      4,
+		Y:      headerY,
+		Button: tea.MouseButtonLeft,
+		Action: tea.MouseActionRelease,
+	})
+	m = next.(Model)
+	if m.cursor != cursorBefore {
+		t.Fatalf("cursor changed on mouse release: %d != %d", m.cursor, cursorBefore)
+	}
+}
+
+func TestSidebarRoundedBordersWidthCapAndAlignPadding(t *testing.T) {
+	m := Model{
+		opts:  TUIOptions{NoColor: true},
+		width: defaultSidebarWidth,
+		snap: Snapshot{
+			ProjectName: "proj",
+			Branch:      "main",
+			Changes: ChangesSection{
+				Clean:      false,
+				TotalFiles: 1,
+				Files:      []FileChange{{Status: "M", Path: "app.go", Added: 1, Deleted: 0}},
+			},
+		},
+	}
+
+	for _, cursor := range []int{secAgents, secStats} {
+		m.cursor = cursor
+		view := m.View()
+		if !strings.Contains(view, "╭") || !strings.Contains(view, "╰") {
+			t.Fatalf("expected rounded corners in view (cursor=%d):\n%s", cursor, view)
+		}
+		for _, heavy := range []string{"┏", "┓", "┗", "┛"} {
+			if strings.Contains(view, heavy) {
+				t.Fatalf("expected never-heavy border %q (cursor=%d):\n%s", heavy, cursor, view)
+			}
+		}
+		// Focus is conveyed without changing the border glyph set.
+		if got, want := countOccurrences(view, "╭"), sectionCount; got != want {
+			t.Fatalf("rounded top-left corners = %d, want %d (cursor=%d)", got, want, cursor)
+		}
+	}
+
+	// effectiveWidth caps extreme widths and floors tiny ones.
+	for _, tc := range []struct {
+		in   int
+		want int
+	}{
+		{0, defaultSidebarWidth},
+		{-7, defaultSidebarWidth},
+		{1, minSidebarWidth},
+		{minSidebarWidth - 1, minSidebarWidth},
+		{minSidebarWidth, minSidebarWidth},
+		{42, 42},
+		{maxSidebarWidth, maxSidebarWidth},
+		{5000, maxSidebarWidth},
+	} {
+		m.width = tc.in
+		if got := m.effectiveWidth(); got != tc.want {
+			t.Fatalf("effectiveWidth(%d) = %d, want %d", tc.in, got, tc.want)
+		}
+	}
+	m.width = 5000
+	if m.width != 5000 {
+		t.Fatalf("expected model width to stay 5000, got %d", m.width)
+	}
+	view := m.View()
+	for _, line := range strings.Split(strings.TrimSuffix(view, "\n"), "\n") {
+		if lw := lipgloss.Width(line); lw > maxSidebarWidth {
+			t.Fatalf("capped width line exceeds %d: %d (%q)", maxSidebarWidth, lw, line)
+		}
+	}
+
+	identity := func(s string) string { return s }
+
+	// rightPlain wider than width with double-width CJK runes must be padded.
+	got := alignLeftRight("left", "日本語日本語", 6, identity, identity)
+	if lw := lipgloss.Width(got); lw != 6 {
+		t.Fatalf("alignLeftRight(CJK overflow) width = %d, want 6 (%q)", lw, got)
+	}
+	if got != "日本… " {
+		t.Fatalf("alignLeftRight(CJK overflow) = %q, want %q", got, "日本… ")
+	}
+
+	// Double-width left content keeps the total cell width pinned.
+	got = alignLeftRight("日本語", "x", 8, identity, identity)
+	if lw := lipgloss.Width(got); lw != 8 {
+		t.Fatalf("alignLeftRight(wide left) width = %d, want 8 (%q)", lw, got)
+	}
+	if got != "日本語"+" "+"x" {
+		t.Fatalf("alignLeftRight(wide left) = %q", got)
+	}
+
+	// Double-width right content pads the gap correctly.
+	got = alignLeftRight("ab", "日本", 10, identity, identity)
+	if lw := lipgloss.Width(got); lw != 10 {
+		t.Fatalf("alignLeftRight(wide right) width = %d, want 10 (%q)", lw, got)
+	}
+	if got != "ab"+"    "+"日本" {
+		t.Fatalf("alignLeftRight(wide right) = %q", got)
+	}
+
+	// Exactly-fitting content is padded to the full width.
+	got = alignLeftRight("k", "v", 10, identity, identity)
+	if lw := lipgloss.Width(got); lw != 10 {
+		t.Fatalf("alignLeftRight(pad) width = %d, want 10 (%q)", lw, got)
+	}
+}
+
+// TestSidebarNarrowWidthNoBorderOverflow is the regression test for rel-1:
+// renderKeyValWithRight must style the truncated argument, so rendered width
+// can never exceed the plain width and overflow the panel border at
+// minSidebarWidth (innerW = 24) even with large turn counts.
+func TestSidebarNarrowWidthNoBorderOverflow(t *testing.T) {
+	for _, noColor := range []bool{true, false} {
+		m := Model{
+			opts:  TUIOptions{NoColor: noColor},
+			width: minSidebarWidth,
+			snap: Snapshot{
+				ProjectName: "proj",
+				Branch:      "feat/narrow-sidebar-branch-name",
+				Stats: StatsSection{
+					Profile:       "deepseek-hybrid",
+					Turns:         99999,
+					TotalCostUSD:  8.0,
+					CostEstimated: true,
+					ToolCalls:     1234,
+					Models: []ModelStats{
+						{Model: "gemini-4-neon-high", Turns: 99999, CostUSD: 4.5},
+					},
+				},
+			},
+		}
+		if got := m.effectiveWidth(); got != minSidebarWidth {
+			t.Fatalf("effectiveWidth = %d, want %d", got, minSidebarWidth)
+		}
+		view := m.View()
+		for i, line := range strings.Split(strings.TrimSuffix(view, "\n"), "\n") {
+			if lw := lipgloss.Width(line); lw > minSidebarWidth {
+				t.Fatalf("noColor=%v line %d width %d > %d (border overflow): %q\n%s",
+					noColor, i, lw, minSidebarWidth, line, view)
+			}
+		}
+		// The narrow stats rows must still be present (just truncated).
+		if !strings.Contains(view, "spent") {
+			t.Fatalf("noColor=%v expected truncated 'spent' row:\n%s", noColor, view)
+		}
+	}
+}
+
+// TestSidebarTrackedZeroStatAlignment is the regression test for rdb-01/rel-4:
+// plain and rendered stat widths must be computed in a single switch so the
+// right border stays aligned, and tracked zero-change files show "±0".
+func TestSidebarTrackedZeroStatAlignment(t *testing.T) {
+	w := defaultSidebarWidth
+	m := Model{
+		opts:  TUIOptions{NoColor: true},
+		width: w,
+		snap: Snapshot{
+			ProjectName: "proj",
+			Branch:      "main",
+			Changes: ChangesSection{
+				Clean:      false,
+				TotalFiles: 2,
+				Files: []FileChange{
+					{Status: "M", Path: "zero.go", Added: 0, Deleted: 0},
+					{Status: "??", Path: "notes.txt", Added: 0, Deleted: 0},
+				},
+			},
+		},
+	}
+
+	view := m.View()
+	var zeroRow, newRow string
+	for _, line := range strings.Split(view, "\n") {
+		if strings.Contains(line, "zero.go") {
+			zeroRow = line
+		}
+		if strings.Contains(line, "notes.txt") {
+			newRow = line
+		}
+	}
+	if zeroRow == "" {
+		t.Fatalf("expected tracked zero-stat row for zero.go:\n%s", view)
+	}
+	if !strings.Contains(zeroRow, "±0") {
+		t.Fatalf("expected tracked zero-stat row to render '±0', got %q", zeroRow)
+	}
+	if !strings.Contains(zeroRow, "zero.go") {
+		t.Fatalf("expected path in tracked zero-stat row, got %q", zeroRow)
+	}
+	if lw := lipgloss.Width(zeroRow); lw != w {
+		t.Fatalf("tracked zero-stat row width = %d, want exact right-border alignment %d: %q", lw, w, zeroRow)
+	}
+	// Right border must sit at the last cell.
+	if !strings.HasSuffix(zeroRow, "│") {
+		t.Fatalf("tracked zero-stat row does not end on the right border: %q", zeroRow)
+	}
+
+	if newRow == "" {
+		t.Fatalf("expected untracked row for notes.txt (status %q):\n%s", "??", view)
+	}
+	if !strings.Contains(newRow, "new") {
+		t.Fatalf("expected \"??\" row to render 'new', got %q", newRow)
+	}
+	if strings.Contains(newRow, "±0") || strings.Contains(newRow, "+0 -0") {
+		t.Fatalf("untracked row must not render zero line counts: %q", newRow)
+	}
+	if lw := lipgloss.Width(newRow); lw != w {
+		t.Fatalf("untracked row width = %d, want %d: %q", lw, w, newRow)
+	}
+}
+
+// TestSidebarMouseClickOutsideWidthIgnored is the regression test for rel-2:
+// clicks outside the effective sidebar width must never change focus/fold.
+func TestSidebarMouseClickOutsideWidthIgnored(t *testing.T) {
+	repo, home, sessionUUID := setupSidebarTestRepo(t)
+	m := NewModel(TUIOptions{
+		Workspace: repo,
+		HomeDir:   home,
+		SessionID: sessionUUID,
+		NoColor:   true,
+	})
+	next, _ := m.Update(tea.WindowSizeMsg{Width: 42, Height: 16})
+	m = next.(Model)
+	w := m.effectiveWidth()
+
+	_, ranges := sidebarBodyLayout(t, m)
+	r := ranges[secChanges]
+	headerY := r.start + 1 + 1 // header line + pinned top bar
+
+	for _, x := range []int{w, w + 20, -1, -100} {
+		cursorBefore := m.cursor
+		collapsedBefore := m.collapsed
+		next, _ = m.Update(tea.MouseMsg{
+			X:      x,
+			Y:      headerY,
+			Button: tea.MouseButtonLeft,
+			Action: tea.MouseActionPress,
+		})
+		m = next.(Model)
+		if m.cursor != cursorBefore {
+			t.Fatalf("X=%d (effectiveWidth=%d): cursor changed %d -> %d", x, w, cursorBefore, m.cursor)
+		}
+		if m.collapsed != collapsedBefore {
+			t.Fatalf("X=%d (effectiveWidth=%d): collapsed changed %v -> %v", x, w, collapsedBefore, m.collapsed)
+		}
+	}
+
+	// Sanity check: an in-bounds click still folds/focuses.
+	next, _ = m.Update(tea.MouseMsg{
+		X:      4,
+		Y:      headerY,
+		Button: tea.MouseButtonLeft,
+		Action: tea.MouseActionPress,
+	})
+	m = next.(Model)
+	if m.cursor != secChanges || !m.collapsed[secChanges] {
+		t.Fatalf("in-bounds click ignored: cursor=%d collapsed=%v", m.cursor, m.collapsed)
+	}
+}
+
+// TestSidebarViewHeightTwoTrailingNewline guards rel-5: every View() branch ends
+// with exactly one trailing newline.
+func TestSidebarViewHeightTwo(t *testing.T) {
+	m := Model{
+		opts:   TUIOptions{NoColor: true},
+		width:  defaultSidebarWidth,
+		height: 2,
+		snap:   Snapshot{ProjectName: "proj"},
+	}
+	view := m.View()
+	if !strings.HasSuffix(view, "\n") {
+		t.Fatalf("height==2 View() must end with a newline, got %q", view)
+	}
+	if got, want := strings.Count(view, "\n"), 2; got != want {
+		t.Fatalf("height==2 View() newlines = %d, want %d (%q)", got, want, view)
+	}
+}
+
+func TestSidebarChangesSingularAndUntrackedAndTasksLayout(t *testing.T) {
+	single := Model{
+		opts:  TUIOptions{NoColor: true},
+		width: defaultSidebarWidth,
+		snap: Snapshot{
+			ProjectName: "proj",
+			Branch:      "main",
+			Changes: ChangesSection{
+				Clean:      false,
+				TotalFiles: 1,
+				TotalAdded: 3,
+				Files: []FileChange{
+					{Status: "?", Path: "notes.txt", Added: 0, Deleted: 0},
+				},
+			},
+		},
+	}
+
+	view := single.View()
+	if !strings.Contains(view, "1 file") {
+		t.Fatalf("expected singular '1 file' badge:\n%s", view)
+	}
+	if strings.Contains(view, "1 files") {
+		t.Fatalf("did not expect plural '1 files' badge:\n%s", view)
+	}
+	if strings.Contains(view, "+0 -0") || strings.Contains(view, "±0") {
+		t.Fatalf("did not expect zero line counts for untracked files:\n%s", view)
+	}
+	untrackedRow := ""
+	for _, line := range strings.Split(view, "\n") {
+		if strings.Contains(line, "notes.txt") {
+			untrackedRow = line
+			break
+		}
+	}
+	if untrackedRow == "" {
+		t.Fatalf("expected untracked row for notes.txt:\n%s", view)
+	}
+	if !strings.Contains(untrackedRow, "new") {
+		t.Fatalf("expected untracked row to render 'new', got %q", untrackedRow)
+	}
+
+	tasks := Model{
+		opts:  TUIOptions{NoColor: true},
+		width: defaultSidebarWidth,
+		snap: Snapshot{
+			ProjectName: "proj",
+			Branch:      "main",
+			RDDEnabled:  true,
+			Tasks: TasksSection{
+				Done:     3,
+				Total:    5,
+				RDDLabel: "RDD ✓ burned",
+			},
+		},
+	}
+
+	innerW := tasks.effectiveWidth() - 4
+	sect := tasks.renderTasksSection(tasks.effectiveWidth(), innerW)
+	lines := strings.Split(sect, "\n")
+	// top border + header + 2 rows + bottom border
+	if len(lines) != 5 {
+		t.Fatalf("TASKS & RDD lines = %d, want uncluttered 5 (2 rows):\n%s", len(lines), sect)
+	}
+	if !strings.Contains(lines[1], "3/5") {
+		t.Fatalf("expected short done/total badge '3/5' in header, got %q", lines[1])
+	}
+	if !strings.Contains(lines[2], "tasks") {
+		t.Fatalf("expected tasks key row, got %q", lines[2])
+	}
+	if !strings.Contains(lines[3], "rdd") {
+		t.Fatalf("expected rdd key row, got %q", lines[3])
+	}
+	if strings.Contains(lines[3], "RDD") {
+		t.Fatalf("expected redundant 'RDD ' prefix stripped, got %q", lines[3])
+	}
+	if !strings.Contains(lines[3], "✓ burned") {
+		t.Fatalf("expected rdd value '✓ burned', got %q", lines[3])
+	}
+	if !strings.Contains(lines[2], "2/5 open") {
+		t.Fatalf("expected '2/5 open' tasks value, got %q", lines[2])
+	}
+	for i, line := range lines {
+		if lw := lipgloss.Width(line); lw > tasks.effectiveWidth() {
+			t.Fatalf("line %d exceeds width (%d > %d): %q", i, lw, tasks.effectiveWidth(), line)
+		}
 	}
 }
