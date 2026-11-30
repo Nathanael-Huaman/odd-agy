@@ -269,12 +269,17 @@ func (m Model) renderActions(b *strings.Builder) {
 	if m.globalMCPToggleIsEnabled() {
 		globalMCPAction = "Revoke global MCP rule & registration"
 	}
+	statuslineAction := "Enable agy live statusline"
+	if m.statuslineErr == nil && m.statuslineState.ManagedByOddAgy && m.statuslineState.Enabled {
+		statuslineAction = "Disable agy live statusline"
+	}
 	actions := []string{
 		"Init (.agents/)",
 		"Sync",
 		"Doctor",
 		"Uninstall",
 		globalMCPAction,
+		statuslineAction,
 	}
 	b.WriteString("Project Lifecycle Actions:\n")
 	for i, act := range actions {
@@ -314,6 +319,21 @@ func (m Model) renderActions(b *strings.Builder) {
 	b.WriteString(fmt.Sprintf("  App Perms   (%s): %s\n", installer.GlobalAppConfigPath(m.opts.HomeDir), appPermState))
 	b.WriteString(fmt.Sprintf("  MCP server  (%s): %s\n", installer.GlobalMCPConfigPath(m.opts.HomeDir), regState))
 	b.WriteString(fmt.Sprintf("  Engram MCP  (%s): %s\n", installer.GlobalMCPConfigPath(m.opts.HomeDir), engramState))
+	statuslineStateLabel := "disabled"
+	if m.statuslineErr != nil {
+		statuslineStateLabel = fmt.Sprintf("error (%v)", m.statuslineErr)
+	} else if m.statuslineState.ManagedByOddAgy && m.statuslineState.Enabled {
+		if m.statuslineState.StackWithDefault {
+			statuslineStateLabel = "enabled (managed, stacked)"
+		} else {
+			statuslineStateLabel = "enabled (managed, replaces default)"
+		}
+	} else if m.statuslineState.ManagedByOddAgy && !m.statuslineState.Enabled {
+		statuslineStateLabel = "disabled (managed)"
+	} else if m.statuslineState.CustomConflict {
+		statuslineStateLabel = "custom (not managed by odd-agy)"
+	}
+	b.WriteString(fmt.Sprintf("  Statusline  (%s): %s\n", installer.GlobalSettingsPath(m.opts.HomeDir), statuslineStateLabel))
 	if len(m.engramPluginCollisions) > 0 {
 		summary := installer.FormatEngramMCPPlugins(m.engramPluginCollisions)
 		var warnMsg string

@@ -3800,5 +3800,96 @@ func TestDetectEngramMCPPluginsHardeningAndSanitization(t *testing.T) {
 	})
 }
 
+func TestDoctorStatuslineCheck(t *testing.T) {
+	ws := t.TempDir()
+	if _, err := Init(ws, InitOptions{
+		LookPath: fakeLookPath(map[string]string{"agy": "/bin/agy"}),
+	}); err != nil {
+		t.Fatalf("Init: %v", err)
+	}
+
+	findStatuslineCheck := func(t *testing.T, home string) Check {
+		t.Helper()
+		rep, err := Doctor(ws, DoctorOptions{
+			HomeDir:  home,
+			LookPath: fakeLookPath(map[string]string{"agy": "/bin/agy"}),
+		})
+		if err != nil {
+			t.Fatalf("Doctor: %v", err)
+		}
+		for _, c := range rep.Checks {
+			if c.Name == "statusline" {
+				return c
+			}
+		}
+		t.Fatalf("Doctor missing statusline check in %+v", rep.Checks)
+		return Check{}
+	}
+
+	t.Run("opt_in_disabled", func(t *testing.T) {
+		home := t.TempDir()
+		c := findStatuslineCheck(t, home)
+		if c.Status != CheckOK || c.Detail != "not enabled (opt-in: run 'odd-agy statusline enable')" {
+			t.Fatalf("statusline check disabled = %+v", c)
+		}
+	})
+
+	t.Run("enabled_stacked", func(t *testing.T) {
+		home := t.TempDir()
+		if _, err := EnableStatusline(home, StatuslineEnableOptions{}); err != nil {
+			t.Fatal(err)
+		}
+		c := findStatuslineCheck(t, home)
+		if c.Status != CheckOK || !strings.Contains(c.Detail, "enabled") || !strings.Contains(c.Detail, "stack_with_default=true") {
+			t.Fatalf("statusline check enabled stacked = %+v", c)
+		}
+	})
+
+	t.Run("enabled_replace_default", func(t *testing.T) {
+		home := t.TempDir()
+		if _, err := EnableStatusline(home, StatuslineEnableOptions{ReplaceDefault: true}); err != nil {
+			t.Fatal(err)
+		}
+		c := findStatuslineCheck(t, home)
+		if c.Status != CheckOK || !strings.Contains(c.Detail, "enabled") || !strings.Contains(c.Detail, "stack_with_default=false") {
+			t.Fatalf("statusline check enabled replace = %+v", c)
+		}
+	})
+
+	t.Run("custom_conflict", func(t *testing.T) {
+		home := t.TempDir()
+		p := GlobalSettingsPath(home)
+		if err := os.MkdirAll(filepath.Dir(p), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(p, []byte(`{"statusLine":{"type":"command","command":"my-custom-status.sh","enabled":true}}`), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		c := findStatuslineCheck(t, home)
+		if c.Status != CheckOK || !strings.Contains(c.Detail, "custom") || !strings.Contains(c.Detail, "not managed by odd-agy") {
+			t.Fatalf("statusline check custom = %+v", c)
+		}
+	})
+
+	t.Run("symlink_or_parse_error_warns_safely", func(t *testing.T) {
+		home := t.TempDir()
+		p := GlobalSettingsPath(home)
+		if err := os.MkdirAll(filepath.Dir(p), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(p, []byte("{corrupt\x1b[31mjson"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		c := findStatuslineCheck(t, home)
+		if c.Status != CheckWarn {
+			t.Fatalf("statusline check parse error = %+v, want CheckWarn", c)
+		}
+		if strings.Contains(c.Detail, "\x1b") {
+			t.Fatalf("Doctor statusline detail leaked escape char: %q", c.Detail)
+		}
+	})
+}
+
+
 
 

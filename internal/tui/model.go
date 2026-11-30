@@ -75,6 +75,8 @@ type Model struct {
 	globalEngramCommand    string
 	globalEngramManaged    bool
 	engramPluginCollisions []installer.EngramMCPPlugin
+	statuslineState        installer.StatuslineState
+	statuslineErr          error
 
 	screen        screenKind
 	cursor        int
@@ -181,6 +183,9 @@ func (m *Model) reload() {
 	}
 	collisions, _ := installer.DetectEngramMCPPlugins(homeDir)
 	m.engramPluginCollisions = collisions
+	st, stErr := installer.CheckStatusline(homeDir)
+	m.statuslineState = st
+	m.statuslineErr = stErr
 
 	cfg, err := config.LoadConfig(m.cwd)
 	if err != nil {
@@ -465,7 +470,7 @@ func (m Model) maxCursorIndex() int {
 		}
 		return len(m.providerNames) - 1
 	case screenActions:
-		return 4
+		return 5
 	default:
 		return 0
 	}
@@ -888,6 +893,37 @@ func (m Model) handleActionsKey(key string) (tea.Model, tea.Cmd) {
 				} else {
 					m.statusMsg += fmt.Sprintf(" — warning: %d pre-existing Engram plugin(s) detected (will duplicate engram if enabled globally)", pluginCount)
 				}
+			}
+		}
+
+	case 5: // Toggle opt-in agy live statusline (~/.gemini/antigravity-cli/settings.json)
+		homeDir := strings.TrimSpace(m.opts.HomeDir)
+		if homeDir == "" {
+			homeDir, _ = os.UserHomeDir()
+		}
+		if m.statuslineErr == nil && m.statuslineState.ManagedByOddAgy && m.statuslineState.Enabled {
+			res, err := installer.DisableStatusline(homeDir, installer.StatuslineDisableOptions{})
+			if err != nil {
+				m.reload()
+				m.errMsg = err.Error()
+				return m, nil
+			}
+			m.reload()
+			m.errMsg = ""
+			m.statusMsg = fmt.Sprintf("Disabled agy live statusline (%s)", res.SettingsPath)
+		} else {
+			res, err := installer.EnableStatusline(homeDir, installer.StatuslineEnableOptions{})
+			if err != nil {
+				m.reload()
+				m.errMsg = err.Error()
+				return m, nil
+			}
+			m.reload()
+			m.errMsg = ""
+			if res.BackupPath != "" {
+				m.statusMsg = fmt.Sprintf("Enabled agy live statusline (backup created; %s)", res.SettingsPath)
+			} else {
+				m.statusMsg = fmt.Sprintf("Enabled agy live statusline (%s)", res.SettingsPath)
 			}
 		}
 	}

@@ -17,6 +17,7 @@ import (
 	"github.com/Nathanael-Huaman/odd-agy/internal/assets"
 	"github.com/Nathanael-Huaman/odd-agy/internal/config"
 	"github.com/Nathanael-Huaman/odd-agy/internal/installer"
+	"github.com/Nathanael-Huaman/odd-agy/internal/sidebar"
 	"github.com/Nathanael-Huaman/odd-agy/internal/version"
 )
 
@@ -1848,5 +1849,600 @@ func TestEngramPluginWarningsInCLI(t *testing.T) {
 	}
 }
 
+func TestStatuslineCommand(t *testing.T) {
+	dir := t.TempDir()
+	t.Setenv("NO_COLOR", "")
+
+	// Initialize an ODD workspace + git repo.
+	if err := os.MkdirAll(filepath.Join(dir, ".git"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(dir, ".git", "HEAD"), []byte("ref: refs/heads/feat/sl\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	code, _, errOut := runCLI(t, dir, "init", "--delegation=organic", "--profile=agy-oauth")
+	if code != 0 || errOut != "" {
+		t.Fatalf("init => code=%d err=%q", code, errOut)
+	}
+
+	payload, _ := json.Marshal(map[string]any{
+		"cwd":                dir,
+		"conversation_title": "Build statusline",
+		"cost":               map[string]any{"total_usd": 0.12},
+	})
+
+	// 1. Default statusline emits ANSI color and trailing newline, exit 0.
+	code, out, errOut := runCLIWithIO(t, dir, string(payload), "statusline")
+	if code != 0 || errOut != "" {
+		t.Fatalf("statusline => code=%d out=%q err=%q", code, out, errOut)
+	}
+	if !strings.Contains(out, "\x1b[") || !strings.HasSuffix(out, "\n") {
+		t.Fatalf("expected ANSI colors and trailing newline, got %q", out)
+	}
+	if !strings.Contains(out, "organic") || !strings.Contains(out, "feat/sl") || !strings.Contains(out, "$0.12") {
+		t.Fatalf("unexpected statusline output: %q", out)
+	}
+
+	// 2. --no-color strips ANSI codes.
+	code, out, errOut = runCLIWithIO(t, dir, string(payload), "statusline", "--no-color")
+	if code != 0 || errOut != "" {
+		t.Fatalf("statusline --no-color => code=%d out=%q err=%q", code, out, errOut)
+	}
+	if strings.Contains(out, "\x1b[") {
+		t.Fatalf("--no-color emitted ANSI codes: %q", out)
+	}
+	wantPlain := "ODD organic · agy-oauth · RDD on · ⎇ feat/sl · $0.12\n"
+	if out != wantPlain {
+		t.Fatalf("statusline --no-color = %q, want %q", out, wantPlain)
+	}
+
+	// 3. NO_COLOR env var disables ANSI codes.
+	t.Setenv("NO_COLOR", "1")
+	code, out, errOut = runCLIWithIO(t, dir, string(payload), "statusline")
+	if code != 0 || errOut != "" {
+		t.Fatalf("statusline with NO_COLOR => code=%d out=%q err=%q", code, out, errOut)
+	}
+	if strings.Contains(out, "\x1b[") || out != wantPlain {
+		t.Fatalf("statusline with NO_COLOR = %q, want %q", out, wantPlain)
+	}
+	t.Setenv("NO_COLOR", "")
+
+	// 4. --title emits plain text window title (zero ANSI codes).
+	code, out, errOut = runCLIWithIO(t, dir, string(payload), "statusline", "--title")
+	if code != 0 || errOut != "" {
+		t.Fatalf("statusline --title => code=%d out=%q err=%q", code, out, errOut)
+	}
+	if strings.Contains(out, "\x1b[") {
+		t.Fatalf("--title emitted ANSI codes: %q", out)
+	}
+	wantTitle := filepath.Base(dir) + " · Build statusline\n"
+	if out != wantTitle {
+		t.Fatalf("statusline --title = %q, want %q", out, wantTitle)
+	}
+
+	// 5. Malformed JSON stdin returns exit 0 and degrades gracefully using targetCwd.
+	code, out, errOut = runCLIWithIO(t, dir, "{malformed json", "statusline", "--no-color")
+	if code != 0 || errOut != "" {
+		t.Fatalf("statusline malformed stdin => code=%d out=%q err=%q", code, out, errOut)
+	}
+	if !strings.Contains(out, "ODD organic") || !strings.Contains(out, "⎇ feat/sl") {
+		t.Fatalf("expected graceful fallback render on malformed stdin, got %q", out)
+	}
+
+	// 6. Help output documents statusline.
+	code, helpOut, _ := runCLI(t, dir, "--help")
+	if code != 0 || !strings.Contains(helpOut, "statusline") || !strings.Contains(helpOut, "statusline [enable|disable|status]") {
+		t.Fatalf("help output missing statusline subcommands:\n%s", helpOut)
+	}
+}
+
+func TestStatuslineManageCommands(t *testing.T) {
+	dir := t.TempDir()
+	fakeHome := t.TempDir()
+	t.Setenv("HOME", fakeHome)
+
+	// 1. statusline status when disabled
+	code, out, errOut := runCLI(t, dir, "statusline", "status")
+	if code != 0 || errOut != "" {
+		t.Fatalf("statusline status => code=%d out=%q err=%q", code, out, errOut)
+	}
+	if !strings.Contains(out, "statusline: disabled") || !strings.Contains(out, "settings.json") {
+		t.Fatalf("unexpected statusline status output:\n%s", out)
+	}
+
+	// 2. statusline enable --with-title --replace-default
+	code, out, errOut = runCLI(t, dir, "statusline", "enable", "--with-title", "--replace-default")
+	if code != 0 || errOut != "" {
+		t.Fatalf("statusline enable => code=%d out=%q err=%q", code, out, errOut)
+	}
+	if !strings.Contains(out, "enabled") || !strings.Contains(out, "stack_with_default=false") || !strings.Contains(out, "withTitle=true") {
+		t.Fatalf("unexpected statusline enable output:\n%s", out)
+	}
+
+	st, err := installer.CheckStatusline(fakeHome)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !st.ManagedByOddAgy || !st.Enabled || st.StackWithDefault || !st.TitleManagedByOddAgy || !st.TitleEnabled {
+		t.Fatalf("unexpected state after CLI enable: %+v", st)
+	}
+
+	// 3. statusline status reflects enabled state
+	code, out, errOut = runCLI(t, dir, "statusline", "status")
+	if code != 0 || errOut != "" {
+		t.Fatalf("statusline status enabled => code=%d out=%q err=%q", code, out, errOut)
+	}
+	if !strings.Contains(out, "statusline: enabled") || !strings.Contains(out, "title: enabled") {
+		t.Fatalf("unexpected statusline status enabled output:\n%s", out)
+	}
+
+	// 4. statusline disable
+	code, out, errOut = runCLI(t, dir, "statusline", "disable")
+	if code != 0 || errOut != "" {
+		t.Fatalf("statusline disable => code=%d out=%q err=%q", code, out, errOut)
+	}
+	if !strings.Contains(out, "disabled") {
+		t.Fatalf("unexpected statusline disable output:\n%s", out)
+	}
+	st, err = installer.CheckStatusline(fakeHome)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if st.Configured || st.TitleConfigured {
+		t.Fatalf("expected clean state after CLI disable, got %+v", st)
+	}
+
+	// 5. Custom conflict blocks enable & disable without --force, succeeds with --force
+	settingsPath := installer.GlobalSettingsPath(fakeHome)
+	if err := os.WriteFile(settingsPath, []byte(`{"statusLine":{"type":"command","command":"/custom/sl.sh","enabled":true}}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	code, _, errOut = runCLI(t, dir, "statusline", "enable")
+	if code != exitError || errOut == "" {
+		t.Fatalf("statusline enable on custom conflict => code=%d err=%q, want exitError", code, errOut)
+	}
+	code, _, errOut = runCLI(t, dir, "statusline", "disable")
+	if code != exitError || errOut == "" {
+		t.Fatalf("statusline disable on custom conflict => code=%d err=%q, want exitError", code, errOut)
+	}
+	code, _, errOut = runCLI(t, dir, "statusline", "enable", "--force")
+	if code != 0 || errOut != "" {
+		t.Fatalf("statusline enable --force => code=%d err=%q", code, errOut)
+	}
+	code, _, errOut = runCLI(t, dir, "statusline", "disable", "--force")
+	if code != 0 || errOut != "" {
+		t.Fatalf("statusline disable --force => code=%d err=%q", code, errOut)
+	}
+
+	// 5b. statusline disable --force preserves custom title; --force --with-title removes both
+	if err := os.WriteFile(settingsPath, []byte(`{"statusLine":{"type":"command","command":"/custom/sl.sh","enabled":true},"title":{"type":"command","command":"/custom/title.sh","enabled":true}}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	code, _, errOut = runCLI(t, dir, "statusline", "disable", "--force")
+	if code != 0 || errOut != "" {
+		t.Fatalf("statusline disable --force with custom title => code=%d err=%q", code, errOut)
+	}
+	st, err = installer.CheckStatusline(fakeHome)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if st.Configured || !st.TitleCustomConflict || st.TitleCommand != "/custom/title.sh" {
+		t.Fatalf("expected custom title preserved after disable --force, got %+v", st)
+	}
+	code, _, errOut = runCLI(t, dir, "statusline", "disable", "--with-title")
+	if code != exitError || errOut == "" {
+		t.Fatalf("statusline disable --with-title without --force on custom title => code=%d err=%q, want exitError", code, errOut)
+	}
+	code, _, errOut = runCLI(t, dir, "statusline", "disable", "--force", "--with-title")
+	if code != 0 || errOut != "" {
+		t.Fatalf("statusline disable --force --with-title => code=%d err=%q", code, errOut)
+	}
+	st, err = installer.CheckStatusline(fakeHome)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if st.Configured || st.TitleConfigured {
+		t.Fatalf("expected both statusLine and title removed after disable --force --with-title, got %+v", st)
+	}
+
+	// 6. Invalid flag / subcommand exits 2
+	for _, args := range [][]string{
+		{"statusline", "bogus"},
+		{"statusline", "enable", "--bogus"},
+		{"statusline", "disable", "--bogus"},
+		{"statusline", "status", "extra"},
+	} {
+		code, _, errOut = runCLI(t, dir, args...)
+		if code != exitUsage || errOut == "" {
+			t.Fatalf("args %v => code=%d err=%q, want exitUsage", args, code, errOut)
+		}
+	}
+}
+
+func TestStatuslineStatusSanitizesEscapes(t *testing.T) {
+	dir := t.TempDir()
+	fakeHome := t.TempDir()
+	t.Setenv("HOME", fakeHome)
+
+	settingsPath := installer.GlobalSettingsPath(fakeHome)
+	if err := os.MkdirAll(filepath.Dir(settingsPath), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	payload := map[string]any{
+		"statusLine": map[string]any{
+			"type":    "command",
+			"command": "\x1b[31m/custom/sl.sh\x1b[0m\x1b]0;pwn\x07",
+			"enabled": true,
+		},
+		"title": map[string]any{
+			"type":    "command",
+			"command": "\x1b[32m/custom/title.sh\x1b]2;evil\x07\x08",
+			"enabled": true,
+		},
+	}
+	raw, err := json.Marshal(payload)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(settingsPath, raw, 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	code, out, errOut := runCLI(t, dir, "statusline", "status")
+	if code != 0 || errOut != "" {
+		t.Fatalf("statusline status => code=%d out=%q err=%q", code, out, errOut)
+	}
+	if !strings.Contains(out, "command=/custom/sl.sh") || !strings.Contains(out, "command=/custom/title.sh") {
+		t.Fatalf("expected sanitized commands in output, got:\n%s", out)
+	}
+	for _, forbidden := range []string{"\x1b", "\x07", "\x08", "[31m", "[32m", "pwn", "evil"} {
+		if strings.Contains(out, forbidden) {
+			t.Fatalf("statusline status leaked escape/control sequence %q in output:\n%s", forbidden, out)
+		}
+	}
+}
+
+func TestStatuslinePricesCommands(t *testing.T) {
+	dir := t.TempDir()
+	fakeHome := t.TempDir()
+	t.Setenv("HOME", fakeHome)
+
+	// 1. --help documents init-prices and update-prices
+	code, helpOut, _ := runCLI(t, dir, "--help")
+	if code != 0 || !strings.Contains(helpOut, "statusline init-prices") || !strings.Contains(helpOut, "statusline update-prices [--url <url> | --file <path>]") {
+		t.Fatalf("help output missing statusline prices commands:\n%s", helpOut)
+	}
+
+	// 2. statusline init-prices creates odd-agy-prices.json
+	code, out, errOut := runCLI(t, dir, "statusline", "init-prices")
+	if code != 0 || errOut != "" {
+		t.Fatalf("statusline init-prices => code=%d out=%q err=%q", code, out, errOut)
+	}
+	if !strings.Contains(out, "statusline prices initialized (path=") || !strings.Contains(out, "catalog=") || !strings.Contains(out, "aliases=") || !strings.Contains(out, "overrides=0)") {
+		t.Fatalf("unexpected init-prices output: %q", out)
+	}
+
+	// Re-running init-prices writes backup=...
+	code, out, errOut = runCLI(t, dir, "statusline", "init-prices")
+	if code != 0 || errOut != "" {
+		t.Fatalf("statusline init-prices rerun => code=%d out=%q err=%q", code, out, errOut)
+	}
+	if !strings.Contains(out, "backup=") {
+		t.Fatalf("expected backup= on init-prices rerun, got: %q", out)
+	}
+
+	// 3. statusline update-prices --file <path>
+	ltFile := filepath.Join(t.TempDir(), "litellm.json")
+	if err := os.WriteFile(ltFile, []byte(`{
+  "cli-file-model": {
+    "input_cost_per_token": 2e-6,
+    "output_cost_per_token": 8e-6
+  }
+}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	code, out, errOut = runCLI(t, dir, "statusline", "update-prices", "--file", ltFile)
+	if code != 0 || errOut != "" {
+		t.Fatalf("statusline update-prices --file => code=%d out=%q err=%q", code, out, errOut)
+	}
+	if !strings.Contains(out, "statusline prices updated (path=") || !strings.Contains(out, "updated=1") || !strings.Contains(out, "backup=") {
+		t.Fatalf("unexpected update-prices --file output: %q", out)
+	}
+
+	// --file=<path> form
+	code, out, errOut = runCLI(t, dir, "statusline", "update-prices", "--file="+ltFile)
+	if code != 0 || errOut != "" || !strings.Contains(out, "updated=1") {
+		t.Fatalf("statusline update-prices --file= => code=%d out=%q err=%q", code, out, errOut)
+	}
+
+	// 4. statusline update-prices --url <url> and --url=<url>
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_, _ = w.Write([]byte(`{
+  "anthropic": {
+    "models": {
+      "cli-url-model": { "cost": { "input": 3.0, "output": 15.0 } }
+    }
+  }
+}`))
+	}))
+	defer srv.Close()
+
+	code, out, errOut = runCLI(t, dir, "statusline", "update-prices", "--url", srv.URL+"/api.json")
+	if code != 0 || errOut != "" {
+		t.Fatalf("statusline update-prices --url => code=%d out=%q err=%q", code, out, errOut)
+	}
+	if !strings.Contains(out, "statusline prices updated (path=") || !strings.Contains(out, "source="+srv.URL+"/api.json") || !strings.Contains(out, "updated=1") {
+		t.Fatalf("unexpected update-prices --url output: %q", out)
+	}
+
+	code, out, errOut = runCLI(t, dir, "statusline", "update-prices", "--url="+srv.URL+"/api.json")
+	if code != 0 || errOut != "" || !strings.Contains(out, "updated=1") {
+		t.Fatalf("statusline update-prices --url= => code=%d out=%q err=%q", code, out, errOut)
+	}
+
+	// 5. Invalid flags & conflicting flags rejected
+	for _, args := range [][]string{
+		{"statusline", "init-prices", "--extra"},
+		{"statusline", "init-prices", "extra"},
+		{"statusline", "update-prices", "--bogus"},
+		{"statusline", "update-prices", "positional"},
+		{"statusline", "update-prices", "--url"},
+		{"statusline", "update-prices", "--file"},
+		{"statusline", "update-prices", "--url="},
+		{"statusline", "update-prices", "--file="},
+	} {
+		code, _, errOut = runCLI(t, dir, args...)
+		if code != exitUsage || errOut == "" {
+			t.Fatalf("args %v => code=%d err=%q, want exitUsage", args, code, errOut)
+		}
+	}
+
+	// Conflicting --url and --file returns non-zero error
+	code, _, errOut = runCLI(t, dir, "statusline", "update-prices", "--url", srv.URL, "--file", ltFile)
+	if code == 0 || errOut == "" {
+		t.Fatalf("conflicting --url and --file should fail, got code=%d err=%q", code, errOut)
+	}
+
+	// 6. Regression: error stderr sanitizes escape/control sequences and redacts URL credentials/queries.
+	code, _, errOut = runCLI(t, dir, "statusline", "update-prices", "--file", "/tmp/missing\x1b[31m\x07.json")
+	if code == 0 || errOut == "" {
+		t.Fatalf("missing --file should fail, got code=%d err=%q", code, errOut)
+	}
+	for _, forbidden := range []string{"\x1b", "\x07"} {
+		if strings.Contains(errOut, forbidden) {
+			t.Fatalf("update-prices --file stderr leaked %q: %q", forbidden, errOut)
+		}
+	}
+
+	code, _, errOut = runCLI(t, dir, "statusline", "update-prices", "--url", "http://user:secretpass@127.0.0.1:1/api.json?token=leak")
+	if code == 0 || errOut == "" {
+		t.Fatalf("unreachable --url should fail, got code=%d err=%q", code, errOut)
+	}
+	for _, forbidden := range []string{"secretpass", "user", "token=leak", "\x1b", "\x07"} {
+		if strings.Contains(errOut, forbidden) {
+			t.Fatalf("update-prices --url stderr leaked %q: %q", forbidden, errOut)
+		}
+	}
+
+	// Also verify enable/disable/status/init-prices sanitize error output on stderr.
+	evilHome := filepath.Join(t.TempDir(), "home\x1b[31m\x07")
+	evilCfgDir := filepath.Join(evilHome, ".gemini", "antigravity-cli")
+	if err := os.MkdirAll(evilCfgDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(evilCfgDir, "settings.json"), []byte("{corrupt"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(evilCfgDir, "odd-agy-prices.json"), []byte("{corrupt"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("HOME", evilHome)
+	for _, sub := range [][]string{
+		{"statusline", "status"},
+		{"statusline", "enable"},
+		{"statusline", "disable"},
+		{"statusline", "init-prices"},
+	} {
+		code, _, errOut = runCLI(t, dir, sub...)
+		if code == 0 || errOut == "" {
+			t.Fatalf("%v should fail on corrupt files, got code=%d err=%q", sub, code, errOut)
+		}
+		for _, forbidden := range []string{"\x1b", "\x07"} {
+			if strings.Contains(errOut, forbidden) {
+				t.Fatalf("%v stderr leaked %q: %q", sub, forbidden, errOut)
+			}
+		}
+	}
+}
+
+func TestStatuslineCheckPriceCommand(t *testing.T) {
+	dir := t.TempDir()
+	fakeHome := t.TempDir()
+	t.Setenv("HOME", fakeHome)
+
+	// 1. --help documents statusline check-price <model>
+	code, helpOut, _ := runCLI(t, dir, "--help")
+	if code != 0 || !strings.Contains(helpOut, "statusline check-price <model>") {
+		t.Fatalf("help output missing statusline check-price:\n%s", helpOut)
+	}
+
+	// 2. Exact built-in match with cacheRead > 0
+	code, out, errOut := runCLI(t, dir, "statusline", "check-price", "Gemini 4 Neon (High)")
+	if code != 0 || errOut != "" {
+		t.Fatalf("statusline check-price Gemini 4 Neon (High) => code=%d out=%q err=%q", code, out, errOut)
+	}
+	wantNeon := "model=Gemini 4 Neon (High) matched=gemini-4-neon source=builtin input=$3.00/1M output=$15.00/1M cacheRead=$0.15/1M\n"
+	if out != wantNeon {
+		t.Fatalf("check-price output = %q, want %q", out, wantNeon)
+	}
+
+	// 3. Sub-cent cacheRead formatting
+	code, out, errOut = runCLI(t, dir, "statusline", "check-price", "deepseek-v4-flash")
+	if code != 0 || errOut != "" {
+		t.Fatalf("statusline check-price deepseek-v4-flash => code=%d out=%q err=%q", code, out, errOut)
+	}
+	if !strings.Contains(out, "matched=deepseek-v4-flash") || !strings.Contains(out, "input=$0.15/1M") || !strings.Contains(out, "output=$0.60/1M") || !strings.Contains(out, "cacheRead=$0.003/1M") {
+		t.Fatalf("unexpected deepseek-v4-flash output: %q", out)
+	}
+
+	// 4. Custom override with cacheRead == 0 omits cacheRead=
+	pPath := filepath.Join(fakeHome, ".gemini", "antigravity-cli", "odd-agy-prices.json")
+	if err := os.MkdirAll(filepath.Dir(pPath), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(pPath, []byte(`{"schemaVersion":1,"prices":{"custom-zero-cache":{"inputPer1M":4.5,"outputPer1M":18.0}}}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	code, out, errOut = runCLI(t, dir, "statusline", "check-price", "custom-zero-cache")
+	if code != 0 || errOut != "" {
+		t.Fatalf("statusline check-price custom-zero-cache => code=%d out=%q err=%q", code, out, errOut)
+	}
+	wantCustom := "model=custom-zero-cache matched=custom-zero-cache source=override input=$4.50/1M output=$18.00/1M\n"
+	if out != wantCustom {
+		t.Fatalf("check-price custom output = %q, want %q", out, wantCustom)
+	}
+
+	// 5. Unknown model exits 1 and sanitizes ANSI/control chars
+	code, out, errOut = runCLI(t, dir, "statusline", "check-price", "gemini-9\x1b[31m-ultra\x07")
+	if code != exitError || out != "" || errOut == "" {
+		t.Fatalf("check-price unknown => code=%d out=%q err=%q, want exitError=%d", code, out, errOut, exitError)
+	}
+	if !strings.Contains(errOut, "gemini-9-ultra") {
+		t.Fatalf("expected sanitized model name in stderr, got %q", errOut)
+	}
+	for _, forbidden := range []string{"\x1b", "\x07"} {
+		if strings.Contains(errOut, forbidden) {
+			t.Fatalf("check-price stderr leaked %q: %q", forbidden, errOut)
+		}
+	}
+
+	// 6. Missing or extra arguments exit 2 (exitUsage)
+	for _, args := range [][]string{
+		{"statusline", "check-price"},
+		{"statusline", "check-price", "   "},
+		{"statusline", "check-price", "a", "b"},
+	} {
+		code, _, errOut = runCLI(t, dir, args...)
+		if code != exitUsage || errOut == "" {
+			t.Fatalf("args %v => code=%d err=%q, want exitUsage=%d", args, code, errOut, exitUsage)
+		}
+	}
+}
+
+func TestSidebarCommand(t *testing.T) {
+	dir := t.TempDir()
+	fakeHome := t.TempDir()
+	t.Setenv("HOME", fakeHome)
+	t.Setenv("NO_COLOR", "")
+
+	code, _, errOut := runCLI(t, dir, "init", "--profile=agy-oauth")
+	if code != 0 || errOut != "" {
+		t.Fatalf("init => code=%d err=%q", code, errOut)
+	}
+
+	sessionUUID := "11111111-2222-3333-4444-555555555555"
+
+	// 1. --once --no-color renders clean frame with zero ANSI escapes
+	code, out, errOut := runCLI(t, dir, "sidebar", "--once", "--no-color", "--width", "40", "--session", sessionUUID, "--interval", "500ms")
+	if code != 0 || errOut != "" {
+		t.Fatalf("sidebar --once => code=%d out=%q err=%q", code, out, errOut)
+	}
+	if strings.Contains(out, "\x1b[") {
+		t.Fatalf("sidebar --once --no-color emitted ANSI escapes:\n%q", out)
+	}
+	for _, want := range []string{"AGENTS", "CHANGES", "TASKS & RDD", "STATS", "INTEGRATIONS", "agy-oauth"} {
+		if !strings.Contains(out, want) {
+			t.Fatalf("sidebar --once missing %q:\n%s", want, out)
+		}
+	}
+
+	// 2. NO_COLOR env var honored by --once
+	t.Setenv("NO_COLOR", "1")
+	code, out, errOut = runCLI(t, dir, "sidebar", "--once")
+	if code != 0 || errOut != "" {
+		t.Fatalf("sidebar --once with NO_COLOR => code=%d err=%q", code, errOut)
+	}
+	if strings.Contains(out, "\x1b[") {
+		t.Fatalf("sidebar --once with NO_COLOR emitted ANSI escapes:\n%q", out)
+	}
+	t.Setenv("NO_COLOR", "")
+
+	// 3. --json outputs valid pretty JSON Snapshot
+	code, out, errOut = runCLI(t, dir, "sidebar", "--json", "--session="+sessionUUID)
+	if code != 0 || errOut != "" {
+		t.Fatalf("sidebar --json => code=%d out=%q err=%q", code, out, errOut)
+	}
+	var snap sidebar.Snapshot
+	if err := json.Unmarshal([]byte(out), &snap); err != nil {
+		t.Fatalf("sidebar --json invalid JSON: %v\n%s", err, out)
+	}
+	if !snap.IsODDWorkspace || snap.ActiveProfile != "agy-oauth" || snap.Stats.SessionID != sessionUUID {
+		t.Fatalf("unexpected sidebar --json snapshot: %+v", snap)
+	}
+
+	// 4. Invalid --session UUID rejected with exitUsage
+	for _, args := range [][]string{
+		{"sidebar", "--session", "not-a-uuid"},
+		{"sidebar", "--session=../bad"},
+		{"sidebar", "--session"},
+	} {
+		code, _, errOut = runCLI(t, dir, args...)
+		if code != exitUsage || errOut == "" {
+			t.Fatalf("args %v => code=%d err=%q, want exitUsage", args, code, errOut)
+		}
+	}
+
+	// 5. Invalid --interval duration rejected with exitUsage
+	for _, args := range [][]string{
+		{"sidebar", "--interval", "bogus"},
+		{"sidebar", "--interval=0s"},
+		{"sidebar", "--interval=-1s"},
+		{"sidebar", "--interval"},
+	} {
+		code, _, errOut = runCLI(t, dir, args...)
+		if code != exitUsage || errOut == "" {
+			t.Fatalf("args %v => code=%d err=%q, want exitUsage", args, code, errOut)
+		}
+	}
+
+	// 6. Unknown flags, invalid width, positional args, conflicting --once --json rejected with exitUsage
+	for _, args := range [][]string{
+		{"sidebar", "--bogus"},
+		{"sidebar", "positional"},
+		{"sidebar", "--width", "abc"},
+		{"sidebar", "--width=0"},
+		{"sidebar", "--width"},
+		{"sidebar", "--once", "--json"},
+	} {
+		code, _, errOut = runCLI(t, dir, args...)
+		if code != exitUsage || errOut == "" {
+			t.Fatalf("args %v => code=%d err=%q, want exitUsage", args, code, errOut)
+		}
+	}
+
+	// 7. Interactive mode calls runSidebarTUI with parsed options
+	origSidebar := runSidebarTUI
+	defer func() { runSidebarTUI = origSidebar }()
+	var gotOpts sidebar.TUIOptions
+	called := false
+	runSidebarTUI = func(opts sidebar.TUIOptions) error {
+		called = true
+		gotOpts = opts
+		return nil
+	}
+	code, _, errOut = runCLI(t, dir, "sidebar", "--session", sessionUUID, "--interval=750ms", "--no-color")
+	if code != 0 || errOut != "" || !called {
+		t.Fatalf("interactive sidebar => code=%d err=%q called=%t", code, errOut, called)
+	}
+	if gotOpts.Workspace != dir || gotOpts.SessionID != sessionUUID || gotOpts.Interval.Milliseconds() != 750 || !gotOpts.NoColor {
+		t.Fatalf("unexpected TUIOptions passed to runSidebarTUI: %+v", gotOpts)
+	}
+
+	// 8. --help contains sidebar
+	code, helpOut, _ := runCLI(t, dir, "--help")
+	if code != 0 || !strings.Contains(helpOut, "sidebar") {
+		t.Fatalf("help output missing sidebar:\n%s", helpOut)
+	}
+}
 
 

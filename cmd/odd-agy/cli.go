@@ -2,20 +2,26 @@ package main
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
+	"math"
 	"os"
 	"os/exec"
 	"path/filepath"
 	"sort"
+	"strconv"
 	"strings"
+	"time"
 
 	"github.com/Nathanael-Huaman/odd-agy/internal/config"
 	"github.com/Nathanael-Huaman/odd-agy/internal/hooks"
 	"github.com/Nathanael-Huaman/odd-agy/internal/installer"
 	"github.com/Nathanael-Huaman/odd-agy/internal/llm"
 	"github.com/Nathanael-Huaman/odd-agy/internal/mcp"
+	"github.com/Nathanael-Huaman/odd-agy/internal/sidebar"
+	"github.com/Nathanael-Huaman/odd-agy/internal/statusline"
 	"github.com/Nathanael-Huaman/odd-agy/internal/tui"
 	"github.com/Nathanael-Huaman/odd-agy/internal/upstream"
 	"github.com/Nathanael-Huaman/odd-agy/internal/version"
@@ -29,6 +35,7 @@ const (
 
 var (
 	runTUI         = tui.Run
+	runSidebarTUI  = sidebar.Run
 	lookPath       = exec.LookPath
 	runExternalCmd = func(dir string, stdin io.Reader, stdout, stderr io.Writer, name string, args ...string) int {
 		cmd := exec.Command(name, args...)
@@ -122,6 +129,10 @@ func RunWithIO(args []string, stdin io.Reader, stdout, stderr io.Writer, cwd str
 		return runProfile(rest, stdout, stderr, targetCwd)
 	case "upstream":
 		return runUpstream(rest, stdout, stderr, targetCwd)
+	case "statusline":
+		return runStatusline(rest, stdin, stdout, stderr, targetCwd)
+	case "sidebar":
+		return runSidebar(rest, stdout, stderr, targetCwd)
 	default:
 		fmt.Fprintf(stderr, "odd-agy: unknown command %q (run 'odd-agy --help' for usage)\n", cmd)
 		return exitUsage
@@ -1005,6 +1016,361 @@ func printUpstreamGroup(w io.Writer, label string, entries []upstream.EntryResul
 	}
 }
 
+func runStatusline(args []string, stdin io.Reader, stdout, stderr io.Writer, cwd string) int {
+	if len(args) > 0 && !strings.HasPrefix(args[0], "-") {
+		sub := args[0]
+		rest := args[1:]
+		switch sub {
+		case "enable":
+			var opts installer.StatuslineEnableOptions
+			for _, arg := range rest {
+				switch arg {
+				case "--force":
+					opts.Force = true
+				case "--with-title":
+					opts.WithTitle = true
+				case "--replace-default":
+					opts.ReplaceDefault = true
+				default:
+					fmt.Fprintf(stderr, "odd-agy statusline enable: unknown or unexpected argument %q\n", arg)
+					return exitUsage
+				}
+			}
+			st, err := installer.EnableStatusline("", opts)
+			if err != nil {
+				fmt.Fprintf(stderr, "odd-agy statusline enable: %s\n", installer.SanitizeDisplay(err.Error()))
+				return exitError
+			}
+			fmt.Fprintf(stdout, "statusline enabled (settings=%s stack_with_default=%t withTitle=%t",
+				installer.SanitizeDisplay(st.SettingsPath), st.StackWithDefault, st.TitleManagedByOddAgy && st.TitleEnabled)
+			if st.BackupPath != "" {
+				fmt.Fprintf(stdout, " backup=%s", installer.SanitizeDisplay(st.BackupPath))
+			}
+			fmt.Fprintln(stdout, ")")
+			return exitOK
+
+		case "disable":
+			var opts installer.StatuslineDisableOptions
+			for _, arg := range rest {
+				switch arg {
+				case "--force":
+					opts.Force = true
+				case "--with-title":
+					opts.WithTitle = true
+				default:
+					fmt.Fprintf(stderr, "odd-agy statusline disable: unknown or unexpected argument %q\n", arg)
+					return exitUsage
+				}
+			}
+			st, err := installer.DisableStatusline("", opts)
+			if err != nil {
+				fmt.Fprintf(stderr, "odd-agy statusline disable: %s\n", installer.SanitizeDisplay(err.Error()))
+				return exitError
+			}
+			fmt.Fprintf(stdout, "statusline disabled (settings=%s", installer.SanitizeDisplay(st.SettingsPath))
+			if st.BackupPath != "" {
+				fmt.Fprintf(stdout, " backup=%s", installer.SanitizeDisplay(st.BackupPath))
+			}
+			fmt.Fprintln(stdout, ")")
+			return exitOK
+
+		case "status":
+			if len(rest) > 0 {
+				fmt.Fprintf(stderr, "odd-agy statusline status: unexpected arguments %v\n", rest)
+				return exitUsage
+			}
+			st, err := installer.CheckStatusline("")
+			if err != nil {
+				fmt.Fprintf(stderr, "odd-agy statusline status: %s\n", installer.SanitizeDisplay(err.Error()))
+				return exitError
+			}
+			settingsPath := installer.SanitizeDisplay(st.SettingsPath)
+			cmd := installer.SanitizeDisplay(st.Command)
+			titleCmd := installer.SanitizeDisplay(st.TitleCommand)
+			switch {
+			case st.ManagedByOddAgy && st.Enabled:
+				fmt.Fprintf(stdout, "statusline: enabled (managed, command=%s, stack_with_default=%t) (%s)\n",
+					cmd, st.StackWithDefault, settingsPath)
+			case st.ManagedByOddAgy && !st.Enabled:
+				fmt.Fprintf(stdout, "statusline: disabled (managed, command=%s) (%s)\n",
+					cmd, settingsPath)
+			case st.CustomConflict:
+				fmt.Fprintf(stdout, "statusline: custom (not managed by odd-agy, command=%s, enabled=%t) (%s)\n",
+					cmd, st.Enabled, settingsPath)
+			default:
+				fmt.Fprintf(stdout, "statusline: disabled (%s)\n", settingsPath)
+			}
+			switch {
+			case st.TitleManagedByOddAgy && st.TitleEnabled:
+				fmt.Fprintf(stdout, "title: enabled (managed, command=%s) (%s)\n", titleCmd, settingsPath)
+			case st.TitleManagedByOddAgy && !st.TitleEnabled:
+				fmt.Fprintf(stdout, "title: disabled (managed, command=%s) (%s)\n", titleCmd, settingsPath)
+			case st.TitleCustomConflict:
+				fmt.Fprintf(stdout, "title: custom (not managed by odd-agy, command=%s, enabled=%t) (%s)\n",
+					titleCmd, st.TitleEnabled, settingsPath)
+			default:
+				fmt.Fprintf(stdout, "title: disabled (%s)\n", settingsPath)
+			}
+			return exitOK
+
+		case "init-prices":
+			if len(rest) > 0 {
+				fmt.Fprintf(stderr, "odd-agy statusline init-prices: unexpected arguments %v\n", rest)
+				return exitUsage
+			}
+			res, err := installer.InitStatuslinePrices("")
+			if err != nil {
+				fmt.Fprintf(stderr, "odd-agy statusline init-prices: %s\n", installer.SanitizeDisplay(err.Error()))
+				return exitError
+			}
+			fmt.Fprintf(stdout, "statusline prices initialized (path=%s catalog=%d aliases=%d overrides=%d",
+				installer.SanitizeDisplay(res.Path),
+				res.TotalCatalogModels,
+				res.Aliases,
+				res.UserOverrides)
+			if res.BackupPath != "" {
+				fmt.Fprintf(stdout, " backup=%s", installer.SanitizeDisplay(res.BackupPath))
+			}
+			fmt.Fprintln(stdout, ")")
+			return exitOK
+
+		case "update-prices":
+			var opts installer.PricesUpdateOptions
+			for i := 0; i < len(rest); i++ {
+				if val, nextIdx, matched, err := parseValueFlag(rest, i, "--url"); matched {
+					if err != nil {
+						fmt.Fprintf(stderr, "odd-agy statusline update-prices: %s\n", installer.SanitizeDisplay(err.Error()))
+						return exitUsage
+					}
+					if strings.TrimSpace(val) == "" {
+						fmt.Fprintf(stderr, "odd-agy statusline update-prices: --url requires a non-empty value\n")
+						return exitUsage
+					}
+					opts.URL = val
+					i = nextIdx
+					continue
+				}
+				if val, nextIdx, matched, err := parseValueFlag(rest, i, "--file"); matched {
+					if err != nil {
+						fmt.Fprintf(stderr, "odd-agy statusline update-prices: %s\n", installer.SanitizeDisplay(err.Error()))
+						return exitUsage
+					}
+					if strings.TrimSpace(val) == "" {
+						fmt.Fprintf(stderr, "odd-agy statusline update-prices: --file requires a non-empty value\n")
+						return exitUsage
+					}
+					opts.File = val
+					i = nextIdx
+					continue
+				}
+				fmt.Fprintf(stderr, "odd-agy statusline update-prices: unknown or unexpected argument %q\n", rest[i])
+				return exitUsage
+			}
+			res, err := installer.UpdateStatuslinePrices("", opts)
+			if err != nil {
+				fmt.Fprintf(stderr, "odd-agy statusline update-prices: %s\n", installer.SanitizeDisplay(err.Error()))
+				return exitError
+			}
+			fmt.Fprintf(stdout, "statusline prices updated (path=%s source=%s updated=%d catalog=%d overrides=%d",
+				installer.SanitizeDisplay(res.Path),
+				installer.SanitizeDisplay(res.Source),
+				res.UpdatedModels,
+				res.TotalCatalogModels,
+				res.UserOverrides)
+			if res.BackupPath != "" {
+				fmt.Fprintf(stdout, " backup=%s", installer.SanitizeDisplay(res.BackupPath))
+			}
+			fmt.Fprintln(stdout, ")")
+			return exitOK
+
+		case "check-price":
+			if len(rest) != 1 || strings.TrimSpace(rest[0]) == "" {
+				fmt.Fprintf(stderr, "odd-agy statusline check-price: expected exactly 1 <model> argument\n")
+				return exitUsage
+			}
+			modelArg := rest[0]
+			safeModel := installer.SanitizeDisplay(modelArg)
+			rp, ok := statusline.ResolveModelPrice(&statusline.ModelInfo{ID: modelArg, DisplayName: modelArg}, "")
+			if !ok {
+				fmt.Fprintf(stderr, "odd-agy statusline check-price: no pricing tariff found for %q\n", safeModel)
+				return exitError
+			}
+			line := fmt.Sprintf("model=%s matched=%s source=%s input=$%s/1M output=$%s/1M",
+				safeModel,
+				installer.SanitizeDisplay(rp.ModelKey),
+				installer.SanitizeDisplay(rp.Source),
+				formatUSDPer1M(rp.Tariff.InputPer1M),
+				formatUSDPer1M(rp.Tariff.OutputPer1M))
+			if rp.Tariff.CacheReadPer1M > 0 {
+				line += fmt.Sprintf(" cacheRead=$%s/1M", formatUSDPer1M(rp.Tariff.CacheReadPer1M))
+			}
+			fmt.Fprintln(stdout, line)
+			return exitOK
+
+		default:
+			fmt.Fprintf(stderr, "odd-agy statusline: unknown or unexpected argument %q\n", sub)
+			return exitUsage
+		}
+	}
+
+	titleMode := false
+	noColor := os.Getenv("NO_COLOR") != ""
+
+	for i := 0; i < len(args); i++ {
+		arg := args[i]
+		switch arg {
+		case "--title":
+			titleMode = true
+		case "--no-color":
+			noColor = true
+		default:
+			fmt.Fprintf(stderr, "odd-agy statusline: unknown or unexpected argument %q\n", arg)
+			return exitUsage
+		}
+	}
+
+	var stdinBytes []byte
+	if stdin != nil {
+		skipRead := false
+		if f, ok := stdin.(*os.File); ok {
+			if fi, err := f.Stat(); err == nil && fi.Mode()&os.ModeCharDevice != 0 {
+				skipRead = true
+			}
+		}
+		if !skipRead {
+			stdinBytes, _ = io.ReadAll(io.LimitReader(stdin, 1<<20))
+		}
+	}
+
+	opts := statusline.Options{
+		FallbackCWD: cwd,
+		NoColor:     noColor,
+	}
+
+	var out string
+	if titleMode {
+		out = statusline.RenderTitle(stdinBytes, opts)
+	} else {
+		out = statusline.Render(stdinBytes, opts)
+	}
+	if out != "" {
+		fmt.Fprintln(stdout, out)
+	}
+	return exitOK
+}
+
+func runSidebar(args []string, stdout, stderr io.Writer, cwd string) int {
+	opts := sidebar.TUIOptions{
+		Workspace: cwd,
+		Interval:  time.Second,
+		NoColor:   os.Getenv("NO_COLOR") != "",
+	}
+	once := false
+	jsonMode := false
+	width := 42
+
+	for i := 0; i < len(args); i++ {
+		arg := args[i]
+		switch arg {
+		case "--once":
+			once = true
+			continue
+		case "--json":
+			jsonMode = true
+			continue
+		case "--no-color":
+			opts.NoColor = true
+			continue
+		}
+		if val, nextIdx, matched, err := parseValueFlag(args, i, "--session"); matched {
+			if err != nil {
+				fmt.Fprintf(stderr, "odd-agy sidebar: %v\n", err)
+				return exitUsage
+			}
+			if !sidebar.IsValidUUID(val) {
+				fmt.Fprintf(stderr, "odd-agy sidebar: invalid --session UUID %q\n", installer.SanitizeDisplay(val))
+				return exitUsage
+			}
+			opts.SessionID = val
+			i = nextIdx
+			continue
+		}
+		if val, nextIdx, matched, err := parseValueFlag(args, i, "--interval"); matched {
+			if err != nil {
+				fmt.Fprintf(stderr, "odd-agy sidebar: %v\n", err)
+				return exitUsage
+			}
+			d, err := time.ParseDuration(val)
+			if err != nil || d <= 0 {
+				fmt.Fprintf(stderr, "odd-agy sidebar: invalid --interval duration %q (must be > 0, e.g. 1s or 500ms)\n", installer.SanitizeDisplay(val))
+				return exitUsage
+			}
+			opts.Interval = d
+			i = nextIdx
+			continue
+		}
+		if val, nextIdx, matched, err := parseValueFlag(args, i, "--width"); matched {
+			if err != nil {
+				fmt.Fprintf(stderr, "odd-agy sidebar: %v\n", err)
+				return exitUsage
+			}
+			w, err := strconv.Atoi(val)
+			if err != nil || w <= 0 {
+				fmt.Fprintf(stderr, "odd-agy sidebar: invalid --width %q (must be a positive integer)\n", installer.SanitizeDisplay(val))
+				return exitUsage
+			}
+			width = w
+			i = nextIdx
+			continue
+		}
+		fmt.Fprintf(stderr, "odd-agy sidebar: unknown or unexpected argument %q\n", installer.SanitizeDisplay(arg))
+		return exitUsage
+	}
+
+	if once && jsonMode {
+		fmt.Fprintf(stderr, "odd-agy sidebar: --once and --json cannot be used together\n")
+		return exitUsage
+	}
+
+	if jsonMode {
+		snap := sidebar.Collect(cwd, sidebar.CollectOptions{
+			SessionID:      opts.SessionID,
+			IncludeGitDiff: true,
+		})
+		enc := json.NewEncoder(stdout)
+		enc.SetIndent("", "  ")
+		if err := enc.Encode(snap); err != nil {
+			fmt.Fprintf(stderr, "odd-agy sidebar: encode json: %v\n", err)
+			return exitError
+		}
+		return exitOK
+	}
+
+	if once {
+		out := sidebar.RenderOnce(cwd, opts, width)
+		if out != "" {
+			if !strings.HasSuffix(out, "\n") {
+				out += "\n"
+			}
+			fmt.Fprint(stdout, out)
+		}
+		return exitOK
+	}
+
+	if err := runSidebarTUI(opts); err != nil {
+		fmt.Fprintf(stderr, "odd-agy sidebar: %v\n", err)
+		return exitError
+	}
+	return exitOK
+}
+
+func formatUSDPer1M(v float64) string {
+	if math.Abs(v*100-math.Round(v*100)) < 1e-9 {
+		return fmt.Sprintf("%.2f", v)
+	}
+	return strconv.FormatFloat(v, 'f', -1, 64)
+}
+
 func sanitizeProviderErr(p config.ProviderConfig, err error) string {
 	if p.BaseURLEnv != "" {
 		if val, ok := os.LookupEnv(p.BaseURLEnv); ok && strings.TrimSpace(val) != "" {
@@ -1039,6 +1405,15 @@ Commands:
   hook <SessionStart|PreToolUse|PostToolUse|PreInvocation|Stop>
                                             Dispatch an Antigravity lifecycle hook via stdin/stdout JSON
   mcp                                       Run the unified stdio MCP server (todo, RDD, external runner)
+  statusline [enable|disable|status]        Manage opt-in live statusline in ~/.gemini/antigravity-cli/settings.json
+                                            (enable: [--force] [--with-title] [--replace-default]; disable: [--force] [--with-title])
+  statusline init-prices                    Initialize editable ~/.gemini/antigravity-cli/odd-agy-prices.json
+  statusline update-prices [--url <url> | --file <path>]
+                                            Sync model pricing catalog into odd-agy-prices.json (preserves user overrides)
+  statusline check-price <model>            Inspect exact pricing tariff resolution for a model name or ID
+  statusline [--title] [--no-color]         Render compact statusline (or plain-text window title) from agy stdin JSON
+  sidebar [--session=<uuid>] [--interval=<dur>] [--once] [--json] [--width=<n>] [--no-color]
+                                            Launch live Bubbletea workspace sidebar TUI (or render single frame / JSON)
   upstream check [--lock=...] [--source-dir=...] [--ref=...]
                                             Check tracked Gentle Shell/AI upstream drift
   upstream sync [--ref=...] [--lock=...] [--source-dir=...]
