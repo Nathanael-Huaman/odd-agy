@@ -2,6 +2,7 @@ package rdd
 
 import (
 	"encoding/json"
+	"fmt"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -9,6 +10,7 @@ import (
 	"strings"
 	"sync"
 	"testing"
+	"unicode/utf8"
 
 	"github.com/Nathanael-Huaman/odd-agy/internal/config"
 )
@@ -644,6 +646,40 @@ func TestStartRequestContextPathValidationAndPrivatePermissions(t *testing.T) {
 	}
 }
 
+func TestStartRequestContextPathRejectsSensitiveAndGitTargets(t *testing.T) {
+	dir := initTempRepo(t)
+	eng := NewEngine(dir)
+
+	writeFile(t, dir, "app.go", "package app\n", 0o644)
+	writeFile(t, dir, ".env", "TOKEN=secret\n", 0o600)
+	writeFile(t, dir, "cert.pem", "-----BEGIN CERTIFICATE-----\n", 0o600)
+	if err := os.Symlink(filepath.Join(dir, "cert.pem"), filepath.Join(dir, "link.pem")); err != nil {
+		t.Fatalf("symlink link.pem: %v", err)
+	}
+	if err := os.Symlink(filepath.Join(dir, ".env"), filepath.Join(dir, "link-env.txt")); err != nil {
+		t.Fatalf("symlink link-env.txt: %v", err)
+	}
+
+	for _, bad := range []string{".env", ".git/config", "link.pem", "link-env.txt"} {
+		_, err := eng.Start(StartRequest{
+			Lenses:             []string{"risk"},
+			LensesReason:       "sensitive request context rejection",
+			RequestContextPath: bad,
+		})
+		if err == nil {
+			t.Fatalf("expected Start to reject requestContextPath %q", bad)
+		}
+		if !strings.Contains(err.Error(), "targets a sensitive or .git path") {
+			t.Fatalf("requestContextPath %q error = %v, want sensitive/.git rejection", bad, err)
+		}
+	}
+
+	entries, err := os.ReadDir(filepath.Join(dir, ".git", "odd-agy", "candidates"))
+	if err == nil && len(entries) > 0 {
+		t.Fatalf("expected no snapshots created for rejected requestContextPath, found %d", len(entries))
+	}
+}
+
 func TestUntrackedSymlinkHighRisk(t *testing.T) {
 	dir := initTempRepo(t)
 	eng := NewEngine(dir)
@@ -876,13 +912,13 @@ func TestScopeRedactsSensitiveFilesAndIsConcurrencySafe(t *testing.T) {
 	}
 
 	sensitivePaths := map[string]bool{
-		".env":               true,
-		".env.production":    true,
-		"certs/server.key":   true,
-		"certs/ca.pem":       true,
-		"secrets.json":       true,
-		"keys/id_rsa":        true,
-		"keys/id_ed25519":    true,
+		".env":             true,
+		".env.production":  true,
+		"certs/server.key": true,
+		"certs/ca.pem":     true,
+		"secrets.json":     true,
+		"keys/id_rsa":      true,
+		"keys/id_ed25519":  true,
 	}
 	secretNeedles := []string{
 		"super-secret-env-val",
@@ -1581,5 +1617,1409 @@ func TestAbandonAndRecoverLifecycle(t *testing.T) {
 	}
 }
 
+// --- T1 RED tests (S1 frozen requestContext, S2 byte budget + scope audit, S3 rev-2 archival) ---
 
+func TestScopePageFrozenRequestContextOnFirstPageOnly(t *testing.T) {
+	dir := initTempRepo(t)
+	eng := NewEngine(dir)
 
+	frozenCtx := "# Frozen Spec\nImmutable request context body\n"
+	writeFile(t, dir, "app.go", "package app\nfunc Run() int { return 1 }\n", 0o644)
+	writeFile(t, dir, "docs/spec.md", frozenCtx, 0o644)
+	writeFile(t, dir, "docs/extra.md", "# Extra\n", 0o644)
+	writeFile(t, dir, "docs/more.md", "# More\n", 0o644)
+
+	st, err := eng.Start(StartRequest{
+		Lenses:             []string{"risk"},
+		LensesReason:       "frozen request context delivery",
+		RequestContextPath: "docs/spec.md",
+	})
+	if err != nil {
+		t.Fatalf("Start failed: %v", err)
+	}
+	if _, err := eng.AnswerConsent(st.LineageID, "granted"); err != nil {
+		t.Fatalf("AnswerConsent failed: %v", err)
+	}
+
+	page1, err := eng.Scope(st.LineageID, 0, 1)
+	if err != nil {
+		t.Fatalf("Scope page 1 failed: %v", err)
+	}
+	if page1.RequestContext != frozenCtx {
+		t.Fatalf("page1.RequestContext = %q, want exact frozen %q", page1.RequestContext, frozenCtx)
+	}
+
+	// Page 0 with a large limit must still carry the frozen context.
+	fullPage, err := eng.Scope(st.LineageID, 0, 100)
+	if err != nil {
+		t.Fatalf("Scope full page failed: %v", err)
+	}
+	if fullPage.RequestContext != frozenCtx {
+		t.Fatalf("fullPage.RequestContext = %q, want exact frozen %q", fullPage.RequestContext, frozenCtx)
+	}
+
+	// Subsequent pages must omit the request context entirely (no payload repetition).
+	if !page1.HasMore {
+		t.Fatalf("expected hasMore on page 1, got %+v", page1)
+	}
+	page2, err := eng.Scope(st.LineageID, page1.NextCursor, 1)
+	if err != nil {
+		t.Fatalf("Scope page 2 failed: %v", err)
+	}
+	if page2.Cursor == 0 {
+		t.Fatalf("expected non-zero cursor for page 2, got %+v", page2)
+	}
+	if page2.RequestContext != "" {
+		t.Fatalf("page2.RequestContext = %q, want omitted on cursor > 0", page2.RequestContext)
+	}
+
+	rawJSON, err := json.Marshal(page2)
+	if err != nil {
+		t.Fatalf("marshal page2: %v", err)
+	}
+	if strings.Contains(string(rawJSON), "requestContext") {
+		t.Fatalf("expected requestContext omitted from subsequent page JSON, got %s", string(rawJSON))
+	}
+
+	// A lineage frozen without a requestContextPath never exposes requestContext.
+	dir2 := initTempRepo(t)
+	eng2 := NewEngine(dir2)
+	writeFile(t, dir2, "app.go", "package app\n", 0o644)
+	st2, err := eng2.Start(StartRequest{Lenses: []string{"risk"}, LensesReason: "no context"})
+	if err != nil {
+		t.Fatalf("Start without context failed: %v", err)
+	}
+	if _, err := eng2.AnswerConsent(st2.LineageID, "granted"); err != nil {
+		t.Fatalf("AnswerConsent failed: %v", err)
+	}
+	noCtxPage, err := eng2.Scope(st2.LineageID, 0, 10)
+	if err != nil {
+		t.Fatalf("Scope without context failed: %v", err)
+	}
+	if noCtxPage.RequestContext != "" {
+		t.Fatalf("expected empty RequestContext without frozen context, got %q", noCtxPage.RequestContext)
+	}
+	noCtxJSON, err := json.Marshal(noCtxPage)
+	if err != nil {
+		t.Fatalf("marshal noCtxPage: %v", err)
+	}
+	if strings.Contains(string(noCtxJSON), "requestContext") {
+		t.Fatalf("expected requestContext omitted when not frozen, got %s", string(noCtxJSON))
+	}
+}
+
+func TestScopeByteBudgetPaginationAlwaysAdvancesAndTracksAudit(t *testing.T) {
+	dir := initTempRepo(t)
+	eng := NewEngine(dir)
+
+	writeFile(t, dir, "README.md", "# Base\n", 0o644)
+	runGit(t, dir, "add", "README.md")
+	runGit(t, dir, "commit", "-m", "base")
+
+	// Sorted order: f0_big.txt, f1.txt, f2.txt, f3.txt, f4.txt
+	// f0_big.txt alone already exceeds the 128 KiB budget but must still be returned.
+	writeFile(t, dir, "f0_big.txt", strings.Repeat("B", 200*1024), 0o644)
+	chunk := strings.Repeat("A", 40*1024)
+	for _, name := range []string{"f1.txt", "f2.txt", "f3.txt", "f4.txt"} {
+		writeFile(t, dir, name, chunk+"\n", 0o644)
+	}
+
+	st, err := eng.Start(StartRequest{Lenses: []string{"risk"}, LensesReason: "byte budget pagination"})
+	if err != nil {
+		t.Fatalf("Start failed: %v", err)
+	}
+	if _, err := eng.AnswerConsent(st.LineageID, "granted"); err != nil {
+		t.Fatalf("AnswerConsent failed: %v", err)
+	}
+
+	before, err := eng.Status(st.LineageID)
+	if err != nil {
+		t.Fatalf("Status before scope failed: %v", err)
+	}
+	if before.ScopeReadCount != 0 || before.ScopeFullyRead {
+		t.Fatalf("expected fresh audit state, got %+v", before)
+	}
+
+	var allPaths []string
+	cursor := 0
+	pageCount := 0
+	for {
+		page, err := eng.Scope(st.LineageID, cursor, 0)
+		if err != nil {
+			t.Fatalf("Scope(cursor=%d) failed: %v", cursor, err)
+		}
+		pageCount++
+		if len(page.Files) == 0 {
+			t.Fatalf("page at cursor %d returned zero files; pagination must always advance", cursor)
+		}
+		if page.Limit != defaultScopeLimit {
+			t.Fatalf("page.Limit = %d, want default %d", page.Limit, defaultScopeLimit)
+		}
+		if len(page.Files) > defaultScopeLimit {
+			t.Fatalf("page at cursor %d returned %d files, exceeding limit %d", cursor, len(page.Files), defaultScopeLimit)
+		}
+		byteSum := 0
+		for _, f := range page.Files {
+			byteSum += len(f.Diff) + len(f.Content)
+			allPaths = append(allPaths, f.Path)
+		}
+		if len(page.Files) > 1 && byteSum > defaultScopeMaxBytes {
+			t.Fatalf("page at cursor %d returned %d files totalling %d bytes, exceeding budget %d", cursor, len(page.Files), byteSum, defaultScopeMaxBytes)
+		}
+		if page.HasMore {
+			if page.NextCursor <= cursor {
+				t.Fatalf("page at cursor %d has hasMore=true but nextCursor=%d does not advance", cursor, page.NextCursor)
+			}
+		} else if page.NextCursor != 0 {
+			t.Fatalf("terminal page has nextCursor=%d, want 0", page.NextCursor)
+		}
+		cursor = page.NextCursor
+		if !page.HasMore {
+			break
+		}
+		if pageCount > 100 {
+			t.Fatal("pagination did not terminate")
+		}
+	}
+
+	if pageCount < 2 {
+		t.Fatalf("expected the snapshot to be split across multiple pages, got %d page(s)", pageCount)
+	}
+	wantPaths := []string{"f0_big.txt", "f1.txt", "f2.txt", "f3.txt", "f4.txt"}
+	if !slices.Equal(allPaths, wantPaths) {
+		t.Fatalf("pagination coverage = %v, want %v", allPaths, wantPaths)
+	}
+
+	after, err := eng.Status(st.LineageID)
+	if err != nil {
+		t.Fatalf("Status after scope failed: %v", err)
+	}
+	if after.ScopeReadCount != pageCount {
+		t.Fatalf("ScopeReadCount = %d, want %d", after.ScopeReadCount, pageCount)
+	}
+	if !after.ScopeFullyRead {
+		t.Fatalf("expected ScopeFullyRead=true after reading every page, got %+v", after)
+	}
+}
+
+func TestScopeByteBudgetSingleOversizedFileStillAdvances(t *testing.T) {
+	dir := initTempRepo(t)
+	eng := NewEngine(dir)
+
+	writeFile(t, dir, "README.md", "# Base\n", 0o644)
+	runGit(t, dir, "add", "README.md")
+	runGit(t, dir, "commit", "-m", "base")
+	writeFile(t, dir, "huge.txt", strings.Repeat("Z", defaultScopeMaxBytes+4096), 0o644)
+
+	st, err := eng.Start(StartRequest{Lenses: []string{"risk"}, LensesReason: "single oversized file"})
+	if err != nil {
+		t.Fatalf("Start failed: %v", err)
+	}
+	if _, err := eng.AnswerConsent(st.LineageID, "granted"); err != nil {
+		t.Fatalf("AnswerConsent failed: %v", err)
+	}
+
+	page, err := eng.Scope(st.LineageID, 0, 0)
+	if err != nil {
+		t.Fatalf("Scope failed: %v", err)
+	}
+	if len(page.Files) != 1 || page.Files[0].Path != "huge.txt" {
+		t.Fatalf("expected exactly the oversized file on page 0, got %+v", page.Files)
+	}
+	if page.HasMore || page.NextCursor != 0 {
+		t.Fatalf("expected terminal single-file page, got hasMore=%v nextCursor=%d", page.HasMore, page.NextCursor)
+	}
+	status, err := eng.Status(st.LineageID)
+	if err != nil {
+		t.Fatalf("Status failed: %v", err)
+	}
+	if !status.ScopeFullyRead {
+		t.Fatalf("expected ScopeFullyRead=true for single-file snapshot, got %+v", status)
+	}
+}
+
+func TestApplyCorrectionArchivesRevisionAndResetsAdvisories(t *testing.T) {
+	dir := initTempRepo(t)
+	eng := NewEngine(dir)
+
+	writeFile(t, dir, "svc.go", "package svc\nfunc Do() int { return 1 }\n", 0o644)
+	runGit(t, dir, "add", "svc.go")
+	runGit(t, dir, "commit", "-m", "base")
+	writeFile(t, dir, "svc.go", "package svc\nfunc Do() int { return 2 }\n", 0o644)
+
+	st, err := eng.Start(StartRequest{Lenses: []string{"risk", "reliability"}, LensesReason: "rev2 archival"})
+	if err != nil {
+		t.Fatalf("Start failed: %v", err)
+	}
+	if _, err := eng.AnswerConsent(st.LineageID, "granted"); err != nil {
+		t.Fatalf("AnswerConsent failed: %v", err)
+	}
+	rev1Status, err := eng.Status(st.LineageID)
+	if err != nil {
+		t.Fatalf("Status failed: %v", err)
+	}
+	rev1Digest := rev1Status.CandidateDigest
+
+	// Accumulate scope audit state in rev 1 so the correction reset is observable.
+	if _, err := eng.Scope(st.LineageID, 0, 10); err != nil {
+		t.Fatalf("Scope rev1 failed: %v", err)
+	}
+
+	if _, err := eng.Submit(SubmitRequest{
+		LineageID: st.LineageID,
+		Lens:      "risk",
+		Findings: []Finding{
+			{ID: "rel-1", Severity: SeverityWARNING, Causality: CausalityCandidate, Location: "svc.go:2", Claim: "rev1 warning"},
+			{ID: "rel-2", Severity: SeveritySUGGESTION, Causality: CausalityCandidate, Location: "svc.go:2", Claim: "rev1 suggestion"},
+			{ID: "rel-blk", Severity: SeveritySEVERE, Causality: CausalityCandidate, Location: "svc.go:2", Claim: "rev1 blocker"},
+		},
+	}); err != nil {
+		t.Fatalf("Submit risk rev1 failed: %v", err)
+	}
+	if _, err := eng.Submit(SubmitRequest{LineageID: st.LineageID, Lens: "reliability"}); err != nil {
+		t.Fatalf("Submit reliability rev1 failed: %v", err)
+	}
+	if _, err := eng.Submit(SubmitRequest{
+		LineageID: st.LineageID,
+		Lens:      "refuter",
+		Verdicts:  []RefuterVerdict{{FindingID: "rel-blk", Verdict: VerdictConfirmed, Rationale: "real bug"}},
+	}); err != nil {
+		t.Fatalf("Submit refuter rev1 failed: %v", err)
+	}
+
+	preCorrection, err := eng.Status(st.LineageID)
+	if err != nil {
+		t.Fatalf("Status before correction failed: %v", err)
+	}
+	if preCorrection.ScopeReadCount == 0 || !preCorrection.ScopeFullyRead {
+		t.Fatalf("expected rev1 scope audit state before correction, got %+v", preCorrection)
+	}
+
+	rev2Status, err := eng.ApplyCorrection(st.LineageID)
+	if err != nil {
+		t.Fatalf("ApplyCorrection failed: %v", err)
+	}
+
+	// Rev-1 snapshot archived and rev-2 state reset.
+	if len(rev2Status.RevisionHistory) != 1 {
+		t.Fatalf("RevisionHistory length = %d, want 1 (%+v)", len(rev2Status.RevisionHistory), rev2Status.RevisionHistory)
+	}
+	archived := rev2Status.RevisionHistory[0]
+	if archived.Revision != 1 || archived.CandidateDigest != rev1Digest {
+		t.Fatalf("archived record = %+v, want revision 1 / digest %s", archived, rev1Digest)
+	}
+	if len(archived.Advisories) != 2 || len(archived.Blockers) != 1 || len(archived.RefuterVerdicts) != 1 {
+		t.Fatalf("archived findings = %+v, want 2 advisories / 1 blocker / 1 verdict", archived)
+	}
+	if archived.Advisories[0].ID != "rel-1" || archived.Blockers[0].ID != "rel-blk" || archived.RefuterVerdicts[0].FindingID != "rel-blk" {
+		t.Fatalf("archived findings content unexpected: %+v", archived)
+	}
+	if len(rev2Status.Advisories) != 0 || len(rev2Status.Blockers) != 0 || rev2Status.RefuterVerdicts != nil {
+		t.Fatalf("expected rev-2 advisories/blockers/verdicts reset, got %+v", rev2Status)
+	}
+	if rev2Status.ScopeReadCount != 0 || rev2Status.ScopeFullyRead {
+		t.Fatalf("expected scope audit reset on correction, got count=%d fully=%v", rev2Status.ScopeReadCount, rev2Status.ScopeFullyRead)
+	}
+
+	// Rev-2 accepts finding IDs that existed in rev-1 advisories/blockers.
+	rev2AfterSubmit, err := eng.Submit(SubmitRequest{
+		LineageID: st.LineageID,
+		Lens:      "risk",
+		Findings: []Finding{
+			{ID: "rel-1", Severity: SeverityWARNING, Causality: CausalityCandidate, Location: "svc.go:2", Claim: "rev2 warning"},
+			{ID: "rel-2", Severity: SeverityWARNING, Causality: CausalityCandidate, Location: "svc.go:2", Claim: "rev2 warning two"},
+			{ID: "rel-blk", Severity: SeveritySEVERE, Causality: CausalityCandidate, Location: "svc.go:2", Claim: "rev2 blocker"},
+		},
+	})
+	if err != nil {
+		t.Fatalf("rev-2 Submit with rev-1 finding ids failed: %v", err)
+	}
+	if len(rev2AfterSubmit.Advisories) != 2 || len(rev2AfterSubmit.Blockers) != 1 {
+		t.Fatalf("unexpected rev-2 findings after submit: %+v", rev2AfterSubmit)
+	}
+	for _, f := range rev2AfterSubmit.Advisories {
+		if f.Claim == "rev1 warning" || f.Claim == "rev1 suggestion" {
+			t.Fatalf("rev-2 advisories leaked rev-1 finding %+v", f)
+		}
+	}
+
+	// Duplicates within the same revision are still rejected.
+	if _, err := eng.Submit(SubmitRequest{
+		LineageID: st.LineageID,
+		Lens:      "reliability",
+		Findings:  []Finding{{ID: "rel-1", Severity: SeverityWARNING, Causality: CausalityCandidate, Location: "svc.go:2", Claim: "dup across lenses"}},
+	}); err == nil {
+		t.Fatal("expected cross-lens duplicate finding id in the same revision to be rejected")
+	} else if !strings.Contains(err.Error(), "duplicate finding id") {
+		t.Fatalf("expected duplicate finding id error, got %v", err)
+	}
+
+	// RevisionHistory must be deep-copied out of Status.
+	first, err := eng.Status(st.LineageID)
+	if err != nil {
+		t.Fatalf("Status failed: %v", err)
+	}
+	first.RevisionHistory[0].Advisories[0].Claim = "mutated"
+	second, err := eng.Status(st.LineageID)
+	if err != nil {
+		t.Fatalf("Status failed: %v", err)
+	}
+	if second.RevisionHistory[0].Advisories[0].Claim == "mutated" {
+		t.Fatal("RevisionHistory is not deep-copied by cloneStatus")
+	}
+}
+
+func TestSubmitWithoutScopeStaysAllowedAndScopeAuditTracksCoverage(t *testing.T) {
+	dir := initTempRepo(t)
+	eng := NewEngine(dir)
+
+	writeFile(t, dir, "a.txt", "alpha\n", 0o644)
+	writeFile(t, dir, "b.txt", "beta\n", 0o644)
+	st, err := eng.Start(StartRequest{Lenses: []string{"risk"}, LensesReason: "submit without scope"})
+	if err != nil {
+		t.Fatalf("Start failed: %v", err)
+	}
+	if _, err := eng.AnswerConsent(st.LineageID, "granted"); err != nil {
+		t.Fatalf("AnswerConsent failed: %v", err)
+	}
+
+	// Direct Engine.Submit without any Scope call stays backward-compatible.
+	if _, err := eng.Submit(SubmitRequest{LineageID: st.LineageID, Lens: "risk"}); err != nil {
+		t.Fatalf("Submit without prior Scope must remain allowed, got %v", err)
+	}
+
+	dir2 := initTempRepo(t)
+	eng2 := NewEngine(dir2)
+	for i := 0; i < 3; i++ {
+		writeFile(t, dir2, fmt.Sprintf("f%d.txt", i), fmt.Sprintf("content-%d\n", i), 0o644)
+	}
+	st2, err := eng2.Start(StartRequest{Lenses: []string{"risk"}, LensesReason: "coverage tracking"})
+	if err != nil {
+		t.Fatalf("Start failed: %v", err)
+	}
+	if _, err := eng2.AnswerConsent(st2.LineageID, "granted"); err != nil {
+		t.Fatalf("AnswerConsent failed: %v", err)
+	}
+
+	first, err := eng2.Scope(st2.LineageID, 0, 1)
+	if err != nil {
+		t.Fatalf("Scope page 1 failed: %v", err)
+	}
+	if !first.HasMore {
+		t.Fatalf("expected hasMore on page 1, got %+v", first)
+	}
+	mid, err := eng2.Status(st2.LineageID)
+	if err != nil {
+		t.Fatalf("Status failed: %v", err)
+	}
+	if mid.ScopeReadCount != 1 {
+		t.Fatalf("ScopeReadCount = %d, want 1", mid.ScopeReadCount)
+	}
+	if mid.ScopeFullyRead {
+		t.Fatal("ScopeFullyRead must stay false until every page is read")
+	}
+
+	// Re-reading the same page must not falsely mark full coverage.
+	if _, err := eng2.Scope(st2.LineageID, 0, 1); err != nil {
+		t.Fatalf("Scope re-read failed: %v", err)
+	}
+	reRead, err := eng2.Status(st2.LineageID)
+	if err != nil {
+		t.Fatalf("Status failed: %v", err)
+	}
+	if reRead.ScopeFullyRead {
+		t.Fatal("re-reading page 0 must not mark ScopeFullyRead")
+	}
+	if reRead.ScopeReadCount != 2 {
+		t.Fatalf("ScopeReadCount = %d, want 2", reRead.ScopeReadCount)
+	}
+}
+
+func TestPreserveScopePageAndLineageStatusWireCompatibility(t *testing.T) {
+	dir := initTempRepo(t)
+	eng := NewEngine(dir)
+
+	writeFile(t, dir, "a.txt", "alpha\n", 0o644)
+	st, err := eng.Start(StartRequest{Lenses: []string{"risk"}, LensesReason: "wire compatibility"})
+	if err != nil {
+		t.Fatalf("Start failed: %v", err)
+	}
+	if _, err := eng.AnswerConsent(st.LineageID, "granted"); err != nil {
+		t.Fatalf("AnswerConsent failed: %v", err)
+	}
+
+	// Fresh lineage: every pre-existing Status field survives and new fields stay omitted.
+	fresh, err := eng.Status(st.LineageID)
+	if err != nil {
+		t.Fatalf("Status failed: %v", err)
+	}
+	freshJSON, err := json.Marshal(fresh)
+	if err != nil {
+		t.Fatalf("marshal fresh status: %v", err)
+	}
+	for _, key := range []string{
+		`"lineageId"`, `"status"`, `"revision"`, `"manifestSha256"`, `"candidateDigest"`,
+		`"lenses"`, `"lensesReason"`, `"pendingLenses"`, `"completedLenses"`,
+		`"advisories"`, `"blockers"`, `"correctionBudget"`, `"correctionsUsed"`,
+		`"authority"`, `"nextAction"`, `"createdAt"`, `"updatedAt"`,
+	} {
+		if !strings.Contains(string(freshJSON), key) {
+			t.Fatalf("LineageStatus JSON lost pre-existing key %s: %s", key, string(freshJSON))
+		}
+	}
+	for _, key := range []string{`"scopeReadCount"`, `"scopeFullyRead"`, `"revisionHistory"`, `"scopeCoveredUpTo"`} {
+		if strings.Contains(string(freshJSON), key) {
+			t.Fatalf("LineageStatus JSON must omit %s when zero/nil, got %s", key, string(freshJSON))
+		}
+	}
+
+	page, err := eng.Scope(st.LineageID, 0, 0)
+	if err != nil {
+		t.Fatalf("Scope failed: %v", err)
+	}
+	pageJSON, err := json.Marshal(page)
+	if err != nil {
+		t.Fatalf("marshal scope page: %v", err)
+	}
+	for _, key := range []string{
+		`"lineageId"`, `"revision"`, `"manifestSha256"`, `"totalFiles"`, `"cursor"`,
+		`"limit"`, `"nextCursor"`, `"hasMore"`, `"files"`, `"diff"`, `"content"`,
+	} {
+		if !strings.Contains(string(pageJSON), key) {
+			t.Fatalf("ScopePage JSON lost pre-existing key %s: %s", key, string(pageJSON))
+		}
+	}
+	if strings.Contains(string(pageJSON), `"requestContext"`) {
+		t.Fatalf("ScopePage JSON must omit requestContext when absent, got %s", string(pageJSON))
+	}
+
+	// Cursor past the end stays a well-formed empty terminal page (no error, no advance).
+	over, err := eng.Scope(st.LineageID, 9999, 0)
+	if err != nil {
+		t.Fatalf("Scope with cursor past end failed: %v", err)
+	}
+	if len(over.Files) != 0 || over.HasMore || over.NextCursor != 0 {
+		t.Fatalf("cursor past end = %+v, want empty terminal page", over)
+	}
+
+	// A lineage without a frozen manifest still fails closed exactly as before.
+	candidateDir := filepath.Join(dir, ".git", "odd-agy", "candidates", st.LineageID)
+	// freezeSnapshot locks the snapshot tree (dirs 0o500, files 0o400), which makes
+	// os.RemoveAll fail with permission denied. Relax modes during a pre-walk first.
+	if err := filepath.WalkDir(candidateDir, func(path string, d os.DirEntry, walkErr error) error {
+		if walkErr != nil {
+			return walkErr
+		}
+		if d.IsDir() {
+			return os.Chmod(path, 0o700)
+		}
+		return os.Chmod(path, 0o600)
+	}); err != nil {
+		t.Fatalf("relax candidate dir modes: %v", err)
+	}
+	if err := os.RemoveAll(candidateDir); err != nil {
+		t.Fatalf("remove candidate dir: %v", err)
+	}
+	if _, err := eng.Scope(st.LineageID, 0, 10); err == nil {
+		t.Fatal("expected Scope to fail closed when the frozen manifest is missing")
+	}
+}
+
+// writeLineFile builds deterministic multi-line content with n padded lines.
+func writeLineFile(n, lineLen int, prefix string) string {
+	var sb strings.Builder
+	for i := 1; i <= n; i++ {
+		body := fmt.Sprintf("%s-%04d ", prefix, i)
+		if pad := lineLen - len(body); pad > 0 {
+			body += strings.Repeat("x", pad)
+		}
+		sb.WriteString(body)
+		sb.WriteString("\n")
+	}
+	return sb.String()
+}
+
+func TestScopeWithOptionsDiffModeOmitsContentAndSetsTotalLines(t *testing.T) {
+	dir := initTempRepo(t)
+	eng := NewEngine(dir)
+
+	writeFile(t, dir, "svc.go", "package svc\n\nfunc Run() int { return 1 }\n", 0o644)
+	runGit(t, dir, "add", "svc.go")
+	runGit(t, dir, "commit", "-m", "base")
+	frozenContent := "package svc\n\nfunc Run() int { return 2 }\n\n// tail\n"
+	writeFile(t, dir, "svc.go", frozenContent, 0o644)
+
+	st, err := eng.Start(StartRequest{Lenses: []string{"risk"}, LensesReason: "diff scope mode"})
+	if err != nil {
+		t.Fatalf("Start failed: %v", err)
+	}
+	if _, err := eng.AnswerConsent(st.LineageID, "granted"); err != nil {
+		t.Fatalf("AnswerConsent failed: %v", err)
+	}
+
+	diffPage, err := eng.ScopeWithOptions(st.LineageID, ScopeOptions{Mode: ScopeModeDiff})
+	if err != nil {
+		t.Fatalf("ScopeWithOptions(diff) failed: %v", err)
+	}
+	if diffPage.Mode != ScopeModeDiff {
+		t.Fatalf("diff page Mode = %q, want %q", diffPage.Mode, ScopeModeDiff)
+	}
+	if len(diffPage.Files) != 1 {
+		t.Fatalf("diff page files = %d, want 1", len(diffPage.Files))
+	}
+	diffFile := diffPage.Files[0]
+	if diffFile.Path != "svc.go" {
+		t.Fatalf("diff page file path = %q, want svc.go", diffFile.Path)
+	}
+	if diffFile.Content != "" {
+		t.Fatalf("diff mode must omit Content, got %q", diffFile.Content)
+	}
+	if diffFile.Diff == "" {
+		t.Fatal("diff mode must keep the frozen Diff payload")
+	}
+	if diffFile.TotalLines != 5 {
+		t.Fatalf("TotalLines = %d, want 5", diffFile.TotalLines)
+	}
+
+	diffJSON, err := json.Marshal(diffPage)
+	if err != nil {
+		t.Fatalf("marshal diff page: %v", err)
+	}
+	if !strings.Contains(string(diffJSON), `"mode":"diff"`) {
+		t.Fatalf("diff page JSON missing mode=diff: %s", string(diffJSON))
+	}
+	if !strings.Contains(string(diffJSON), `"totalLines":5`) {
+		t.Fatalf("diff page JSON missing totalLines: %s", string(diffJSON))
+	}
+
+	// Default (full) mode is unchanged: raw Content present, TotalLines zero, Mode empty.
+	fullPage, err := eng.ScopeWithOptions(st.LineageID, ScopeOptions{Mode: ""})
+	if err != nil {
+		t.Fatalf("ScopeWithOptions(default) failed: %v", err)
+	}
+	if fullPage.Mode != "" {
+		t.Fatalf("full page Mode = %q, want empty for wire compatibility", fullPage.Mode)
+	}
+	if len(fullPage.Files) != 1 {
+		t.Fatalf("full page files = %d, want 1", len(fullPage.Files))
+	}
+	if fullPage.Files[0].Content != frozenContent {
+		t.Fatalf("full mode Content = %q, want raw frozen content", fullPage.Files[0].Content)
+	}
+	if fullPage.Files[0].TotalLines != 0 {
+		t.Fatalf("full mode TotalLines = %d, want 0", fullPage.Files[0].TotalLines)
+	}
+	fullJSON, err := json.Marshal(fullPage)
+	if err != nil {
+		t.Fatalf("marshal full page: %v", err)
+	}
+	if strings.Contains(string(fullJSON), `"mode"`) {
+		t.Fatalf("full page JSON must omit mode: %s", string(fullJSON))
+	}
+	if strings.Contains(string(fullJSON), `"totalLines"`) {
+		t.Fatalf("full page JSON must omit totalLines: %s", string(fullJSON))
+	}
+
+	// Engine.Scope stays a full-mode delegate.
+	legacyPage, err := eng.Scope(st.LineageID, 0, 0)
+	if err != nil {
+		t.Fatalf("Scope failed: %v", err)
+	}
+	if legacyPage.Mode != "" || legacyPage.Files[0].Content == "" {
+		t.Fatalf("Scope must delegate to full mode, got %+v", legacyPage)
+	}
+
+	// Mode normalization lowercases and trims.
+	upperPage, err := eng.ScopeWithOptions(st.LineageID, ScopeOptions{Mode: "  DIFF  "})
+	if err != nil {
+		t.Fatalf("ScopeWithOptions(normalized DIFF) failed: %v", err)
+	}
+	if upperPage.Mode != ScopeModeDiff {
+		t.Fatalf("normalized mode page Mode = %q, want diff", upperPage.Mode)
+	}
+
+	// Unknown modes are rejected with a clear error.
+	if _, err := eng.ScopeWithOptions(st.LineageID, ScopeOptions{Mode: "sideways"}); err == nil {
+		t.Fatal("expected error for unknown scope mode")
+	} else if !strings.Contains(err.Error(), "invalid scope mode") {
+		t.Fatalf("unknown mode error = %v, want it to mention invalid scope mode", err)
+	}
+
+	// Freeze path never persists TotalLines, so manifest SHA-256 hashes stay stable.
+	manifestPath := filepath.Join(dir, ".git", "odd-agy", "candidates", st.LineageID, "manifest.json")
+	rawManifest, err := os.ReadFile(manifestPath)
+	if err != nil {
+		t.Fatalf("read manifest.json: %v", err)
+	}
+	if strings.Contains(string(rawManifest), "totalLines") {
+		t.Fatal("manifest.json must never persist totalLines")
+	}
+}
+
+func TestScopeWithOptionsDiffModeBudgetsOnDiffBytesOnly(t *testing.T) {
+	dir := initTempRepo(t)
+	eng := NewEngine(dir)
+
+	bigContent := writeLineFile(2000, 100, "big")
+	for i := 0; i < 3; i++ {
+		writeFile(t, dir, fmt.Sprintf("f%d.txt", i), bigContent, 0o644)
+	}
+	runGit(t, dir, "add", ".")
+	runGit(t, dir, "commit", "-m", "base")
+	// Tiny diffs, huge untouched Content: only diff bytes may drive the budget.
+	for i := 0; i < 3; i++ {
+		writeFile(t, dir, fmt.Sprintf("f%d.txt", i), bigContent+fmt.Sprintf("tweak-%d\n", i), 0o644)
+	}
+
+	st, err := eng.Start(StartRequest{Lenses: []string{"risk"}, LensesReason: "diff byte budget"})
+	if err != nil {
+		t.Fatalf("Start failed: %v", err)
+	}
+	if _, err := eng.AnswerConsent(st.LineageID, "granted"); err != nil {
+		t.Fatalf("AnswerConsent failed: %v", err)
+	}
+
+	// Full mode budget (diff+content) splits one oversized file per page.
+	fullPages := 0
+	cursor := 0
+	for {
+		page, err := eng.ScopeWithOptions(st.LineageID, ScopeOptions{Cursor: cursor})
+		if err != nil {
+			t.Fatalf("full Scope(cursor=%d) failed: %v", cursor, err)
+		}
+		if len(page.Files) == 0 {
+			t.Fatalf("full page at cursor %d returned zero files", cursor)
+		}
+		fullPages++
+		cursor = page.NextCursor
+		if !page.HasMore {
+			break
+		}
+		if fullPages > 20 {
+			t.Fatal("full pagination did not terminate")
+		}
+	}
+	if fullPages != 3 {
+		t.Fatalf("full mode pages = %d, want 3 (one oversized file per page)", fullPages)
+	}
+
+	// Diff mode packs the same snapshot into a single page.
+	diffPage, err := eng.ScopeWithOptions(st.LineageID, ScopeOptions{Mode: ScopeModeDiff})
+	if err != nil {
+		t.Fatalf("diff Scope failed: %v", err)
+	}
+	if len(diffPage.Files) != 3 || diffPage.HasMore || diffPage.NextCursor != 0 {
+		t.Fatalf("diff page = %d files, hasMore=%v, nextCursor=%d; want all 3 in one terminal page", len(diffPage.Files), diffPage.HasMore, diffPage.NextCursor)
+	}
+	totalDiff := 0
+	for _, f := range diffPage.Files {
+		if f.Content != "" {
+			t.Fatalf("diff mode leaked Content for %s", f.Path)
+		}
+		if f.TotalLines != 2001 {
+			t.Fatalf("%s TotalLines = %d, want 2001", f.Path, f.TotalLines)
+		}
+		totalDiff += len(f.Diff)
+	}
+	if totalDiff > defaultScopeMaxBytes {
+		t.Fatalf("diff payload %d exceeded budget %d unexpectedly", totalDiff, defaultScopeMaxBytes)
+	}
+
+	// Diff budget also counts the cursor-0 request context.
+	dirCtx := initTempRepo(t)
+	engCtx := NewEngine(dirCtx)
+	frozenCtx := strings.Repeat("#", 126*1024)
+	writeFile(t, dirCtx, "docs/spec.md", frozenCtx, 0o644)
+	runGit(t, dirCtx, "add", "docs/spec.md")
+	runGit(t, dirCtx, "commit", "-m", "base")
+	for i := 0; i < 3; i++ {
+		writeFile(t, dirCtx, fmt.Sprintf("f%d.txt", i), writeLineFile(80, 100, "small"), 0o644)
+	}
+	stCtx, err := engCtx.Start(StartRequest{
+		Lenses:             []string{"risk"},
+		LensesReason:       "diff budget with request context",
+		RequestContextPath: "docs/spec.md",
+	})
+	if err != nil {
+		t.Fatalf("Start with context failed: %v", err)
+	}
+	if _, err := engCtx.AnswerConsent(stCtx.LineageID, "granted"); err != nil {
+		t.Fatalf("AnswerConsent failed: %v", err)
+	}
+
+	ctxPage, err := engCtx.ScopeWithOptions(stCtx.LineageID, ScopeOptions{Mode: ScopeModeDiff})
+	if err != nil {
+		t.Fatalf("diff Scope with context failed: %v", err)
+	}
+	if ctxPage.RequestContext != frozenCtx {
+		t.Fatalf("diff page RequestContext = %d bytes, want %d bytes", len(ctxPage.RequestContext), len(frozenCtx))
+	}
+	if len(ctxPage.Files) != 1 || !ctxPage.HasMore {
+		t.Fatalf("cursor-0 diff page = %d files/hasMore=%v, want the request context to consume the budget", len(ctxPage.Files), ctxPage.HasMore)
+	}
+	ctxPage2, err := engCtx.ScopeWithOptions(stCtx.LineageID, ScopeOptions{Cursor: ctxPage.NextCursor, Mode: ScopeModeDiff})
+	if err != nil {
+		t.Fatalf("diff Scope page 2 failed: %v", err)
+	}
+	if ctxPage2.RequestContext != "" {
+		t.Fatal("requestContext must only be delivered on cursor 0")
+	}
+	if len(ctxPage2.Files) != 2 || ctxPage2.HasMore {
+		t.Fatalf("cursor>0 diff page = %d files/hasMore=%v, want the remaining 2 files", len(ctxPage2.Files), ctxPage2.HasMore)
+	}
+}
+
+func TestScopeWithOptionsDiffModeRedactsSensitiveFiles(t *testing.T) {
+	dir := initTempRepo(t)
+	eng := NewEngine(dir)
+
+	writeFile(t, dir, "app.go", "package app\nfunc Run() int { return 1 }\n", 0o644)
+	writeFile(t, dir, ".env", "BASE=1\n", 0o644)
+	runGit(t, dir, "add", "app.go", ".env")
+	runGit(t, dir, "commit", "-m", "base")
+
+	writeFile(t, dir, "app.go", "package app\nfunc Run() int { return 2 }\n", 0o644)
+	writeFile(t, dir, ".env", "API_KEY=diff-mode-secret\nSECOND=line\n", 0o644)
+
+	st, err := eng.Start(StartRequest{Lenses: []string{"risk"}, LensesReason: "diff redaction"})
+	if err != nil {
+		t.Fatalf("Start failed: %v", err)
+	}
+	if _, err := eng.AnswerConsent(st.LineageID, "granted"); err != nil {
+		t.Fatalf("AnswerConsent failed: %v", err)
+	}
+
+	page, err := eng.ScopeWithOptions(st.LineageID, ScopeOptions{Mode: ScopeModeDiff, Limit: 10})
+	if err != nil {
+		t.Fatalf("ScopeWithOptions(diff) failed: %v", err)
+	}
+	if len(page.Files) != 2 {
+		t.Fatalf("diff page files = %d, want 2", len(page.Files))
+	}
+	for _, f := range page.Files {
+		if strings.Contains(f.Diff, "diff-mode-secret") {
+			t.Fatalf("diff mode leaked sensitive secret for %s", f.Path)
+		}
+		if f.Path != ".env" {
+			continue
+		}
+		if f.Diff != "[REDACTED SENSITIVE FILE CONTENT]" {
+			t.Fatalf(".env diff = %q, want redaction marker", f.Diff)
+		}
+		if f.Content != "" {
+			t.Fatalf(".env diff-mode content = %q, want empty", f.Content)
+		}
+		if f.TotalLines != 0 {
+			t.Fatalf(".env diff-mode TotalLines = %d, want 0", f.TotalLines)
+		}
+	}
+
+	// Full mode keeps the historical redaction contract for both Diff and Content.
+	fullPage, err := eng.Scope(st.LineageID, 0, 10)
+	if err != nil {
+		t.Fatalf("Scope failed: %v", err)
+	}
+	for _, f := range fullPage.Files {
+		if f.Path != ".env" {
+			continue
+		}
+		if f.Diff != "[REDACTED SENSITIVE FILE CONTENT]" || f.Content != "[REDACTED SENSITIVE FILE CONTENT]" {
+			t.Fatalf("full mode .env = %+v, want both redacted", f)
+		}
+		if f.TotalLines != 0 {
+			t.Fatalf("full mode .env TotalLines = %d, want 0", f.TotalLines)
+		}
+	}
+}
+
+func TestScopeWithOptionsPreservesScopeAuditTracking(t *testing.T) {
+	dir := initTempRepo(t)
+	eng := NewEngine(dir)
+
+	writeFile(t, dir, "README.md", "# Base\n", 0o644)
+	runGit(t, dir, "add", "README.md")
+	runGit(t, dir, "commit", "-m", "base")
+	for i := 0; i < 3; i++ {
+		writeFile(t, dir, fmt.Sprintf("f%d.txt", i), fmt.Sprintf("content-%d\n", i), 0o644)
+	}
+	st, err := eng.Start(StartRequest{Lenses: []string{"risk"}, LensesReason: "diff audit tracking"})
+	if err != nil {
+		t.Fatalf("Start failed: %v", err)
+	}
+	if _, err := eng.AnswerConsent(st.LineageID, "granted"); err != nil {
+		t.Fatalf("AnswerConsent failed: %v", err)
+	}
+
+	page1, err := eng.ScopeWithOptions(st.LineageID, ScopeOptions{Limit: 1, Mode: ScopeModeDiff})
+	if err != nil {
+		t.Fatalf("diff Scope page 1 failed: %v", err)
+	}
+	if !page1.HasMore || len(page1.Files) != 1 {
+		t.Fatalf("page1 = %d files/hasMore=%v, want 1 file with more", len(page1.Files), page1.HasMore)
+	}
+	mid, err := eng.Status(st.LineageID)
+	if err != nil {
+		t.Fatalf("Status failed: %v", err)
+	}
+	if mid.ScopeReadCount != 1 || mid.ScopeFullyRead {
+		t.Fatalf("mid audit = count %d fully %v, want 1/false", mid.ScopeReadCount, mid.ScopeFullyRead)
+	}
+
+	page2, err := eng.ScopeWithOptions(st.LineageID, ScopeOptions{Cursor: page1.NextCursor, Limit: 1, Mode: ScopeModeDiff})
+	if err != nil {
+		t.Fatalf("diff Scope page 2 failed: %v", err)
+	}
+	page3, err := eng.ScopeWithOptions(st.LineageID, ScopeOptions{Cursor: page2.NextCursor, Limit: 1, Mode: ScopeModeDiff})
+	if err != nil {
+		t.Fatalf("diff Scope page 3 failed: %v", err)
+	}
+	if page3.HasMore {
+		t.Fatalf("page3 must be terminal, got %+v", page3)
+	}
+	after, err := eng.Status(st.LineageID)
+	if err != nil {
+		t.Fatalf("Status failed: %v", err)
+	}
+	if after.ScopeReadCount != 3 || !after.ScopeFullyRead {
+		t.Fatalf("audit = count %d fully %v, want 3/true", after.ScopeReadCount, after.ScopeFullyRead)
+	}
+
+	// Invalid cursors are still rejected in diff mode.
+	if _, err := eng.ScopeWithOptions(st.LineageID, ScopeOptions{Cursor: -1, Mode: ScopeModeDiff}); err == nil {
+		t.Fatal("expected error for negative cursor in diff mode")
+	}
+}
+
+func TestReadFileRangeReturnsExactFrozenLines(t *testing.T) {
+	dir := initTempRepo(t)
+	eng := NewEngine(dir)
+
+	writeFile(t, dir, "data.txt", "one\ntwo\nthree\n", 0o644)
+	runGit(t, dir, "add", "data.txt")
+	runGit(t, dir, "commit", "-m", "base")
+	writeFile(t, dir, "data.txt", "one\ntwo\nthree\nfour\n", 0o644)
+
+	st, err := eng.Start(StartRequest{Lenses: []string{"risk"}, LensesReason: "frozen range reads"})
+	if err != nil {
+		t.Fatalf("Start failed: %v", err)
+	}
+	if _, err := eng.AnswerConsent(st.LineageID, "granted"); err != nil {
+		t.Fatalf("AnswerConsent failed: %v", err)
+	}
+	status, err := eng.Status(st.LineageID)
+	if err != nil {
+		t.Fatalf("Status failed: %v", err)
+	}
+
+	// A live worktree edit after the freeze must never leak into range reads.
+	writeFile(t, dir, "data.txt", "live-secret-line\n", 0o644)
+
+	all, err := eng.ReadFileRange(st.LineageID, "data.txt", 0, 0)
+	if err != nil {
+		t.Fatalf("ReadFileRange failed: %v", err)
+	}
+	if all.LineageID != st.LineageID || all.Revision != 1 || all.ManifestSHA256 != status.ManifestSHA256 {
+		t.Fatalf("range identity = %+v, want lineage/revision/manifest of the frozen snapshot", all)
+	}
+	if all.Path != "data.txt" || all.StartLine != 1 || all.EndLine != 4 || all.TotalLines != 4 || all.HasMore {
+		t.Fatalf("range metadata = %+v, want data.txt lines 1..4 of 4", all)
+	}
+	want := "1: one\n2: two\n3: three\n4: four\n"
+	if all.Content != want {
+		t.Fatalf("range content = %q, want %q", all.Content, want)
+	}
+	if strings.Contains(all.Content, "live-secret-line") {
+		t.Fatal("ReadFileRange leaked the live worktree file")
+	}
+
+	// Exact explicit 1-based window.
+	mid, err := eng.ReadFileRange(st.LineageID, "data.txt", 2, 3)
+	if err != nil {
+		t.Fatalf("ReadFileRange(2,3) failed: %v", err)
+	}
+	if mid.Content != "2: two\n3: three\n" || mid.StartLine != 2 || mid.EndLine != 3 || !mid.HasMore {
+		t.Fatalf("ReadFileRange(2,3) = %+v, want lines 2..3 of 4 with more", mid)
+	}
+
+	// Inclusive single-line window.
+	single, err := eng.ReadFileRange(st.LineageID, "data.txt", 4, 4)
+	if err != nil {
+		t.Fatalf("ReadFileRange(4,4) failed: %v", err)
+	}
+	if single.Content != "4: four\n" || single.EndLine != 4 || single.HasMore {
+		t.Fatalf("ReadFileRange(4,4) = %+v", single)
+	}
+
+	// endLine < startLine falls back to the default window.
+	fallback, err := eng.ReadFileRange(st.LineageID, "data.txt", 3, 1)
+	if err != nil {
+		t.Fatalf("ReadFileRange(3,1) failed: %v", err)
+	}
+	if fallback.StartLine != 3 || fallback.EndLine != 4 || fallback.Content != "3: three\n4: four\n" {
+		t.Fatalf("ReadFileRange(3,1) = %+v", fallback)
+	}
+
+	// Normalized path lookups (leading "./" and/or whitespace) still resolve.
+	norm, err := eng.ReadFileRange(st.LineageID, "  ./data.txt  ", 1, 1)
+	if err != nil {
+		t.Fatalf("ReadFileRange(normalized) failed: %v", err)
+	}
+	if norm.Content != "1: one\n" {
+		t.Fatalf("ReadFileRange(normalized) = %+v", norm)
+	}
+
+	// The frozen snapshot keeps serving the pre-edit content afterwards.
+	again, err := eng.ReadFileRange(st.LineageID, "data.txt", 4, 4)
+	if err != nil {
+		t.Fatalf("ReadFileRange repeat failed: %v", err)
+	}
+	if again.Content != "4: four\n" {
+		t.Fatalf("repeat range content = %q, want the frozen line", again.Content)
+	}
+}
+
+func TestReadFileRangeCapsAndHasMore(t *testing.T) {
+	dir := initTempRepo(t)
+	eng := NewEngine(dir)
+
+	writeFile(t, dir, "README.md", "# Base\n", 0o644)
+	runGit(t, dir, "add", "README.md")
+	runGit(t, dir, "commit", "-m", "base")
+	writeFile(t, dir, "wide.txt", writeLineFile(1000, 20, "line"), 0o644)
+	writeFile(t, dir, "padded.txt", writeLineFile(400, 300, "pad"), 0o644)
+	st, err := eng.Start(StartRequest{Lenses: []string{"risk"}, LensesReason: "range caps"})
+	if err != nil {
+		t.Fatalf("Start failed: %v", err)
+	}
+	if _, err := eng.AnswerConsent(st.LineageID, "granted"); err != nil {
+		t.Fatalf("AnswerConsent failed: %v", err)
+	}
+
+	// Default window: defaultFileRangeLines lines.
+	defaulted, err := eng.ReadFileRange(st.LineageID, "wide.txt", 0, 0)
+	if err != nil {
+		t.Fatalf("ReadFileRange(default) failed: %v", err)
+	}
+	if defaulted.StartLine != 1 || defaulted.EndLine != defaultFileRangeLines || defaulted.TotalLines != 1000 || !defaulted.HasMore {
+		t.Fatalf("default window = %+v, want lines 1..%d of 1000 with more", defaulted, defaultFileRangeLines)
+	}
+	if got := strings.Count(defaulted.Content, "\n"); got != defaultFileRangeLines {
+		t.Fatalf("default window emitted %d lines, want %d", got, defaultFileRangeLines)
+	}
+	if !strings.HasPrefix(defaulted.Content, "1: line-0001 ") {
+		t.Fatalf("default window must use the 1-based numbered prefix, got %q", defaulted.Content[:min(40, len(defaulted.Content))])
+	}
+
+	// An explicit huge window is clamped to maxFileRangeLines.
+	capped, err := eng.ReadFileRange(st.LineageID, "wide.txt", 1, 1000)
+	if err != nil {
+		t.Fatalf("ReadFileRange(capped) failed: %v", err)
+	}
+	if capped.StartLine != 1 || capped.EndLine != maxFileRangeLines || !capped.HasMore {
+		t.Fatalf("capped window = %+v, want lines 1..%d with more", capped, maxFileRangeLines)
+	}
+	if got := strings.Count(capped.Content, "\n"); got != maxFileRangeLines {
+		t.Fatalf("capped window emitted %d lines, want %d", got, maxFileRangeLines)
+	}
+
+	// The byte cap clamps a maxFileRangeLines request further down.
+	byteCapped, err := eng.ReadFileRange(st.LineageID, "padded.txt", 1, 400)
+	if err != nil {
+		t.Fatalf("ReadFileRange(byte cap) failed: %v", err)
+	}
+	if byteCapped.TotalLines != 400 {
+		t.Fatalf("padded TotalLines = %d, want 400", byteCapped.TotalLines)
+	}
+	if byteCapped.EndLine >= 400 || byteCapped.EndLine < 1 {
+		t.Fatalf("byte-capped EndLine = %d, want 1 <= end < 400", byteCapped.EndLine)
+	}
+	if !byteCapped.HasMore {
+		t.Fatal("byte-capped window must report HasMore=true")
+	}
+	if len(byteCapped.Content) > defaultFileRangeMaxBytes {
+		t.Fatalf("byte-capped content = %d bytes, want <= %d", len(byteCapped.Content), defaultFileRangeMaxBytes)
+	}
+	if got := strings.Count(byteCapped.Content, "\n"); got != byteCapped.EndLine {
+		t.Fatalf("byte-capped window emitted %d lines, want %d", got, byteCapped.EndLine)
+	}
+
+	// The tail window terminates without HasMore.
+	tail, err := eng.ReadFileRange(st.LineageID, "wide.txt", 990, 0)
+	if err != nil {
+		t.Fatalf("ReadFileRange(tail) failed: %v", err)
+	}
+	if tail.StartLine != 990 || tail.EndLine != 1000 || tail.HasMore || tail.TotalLines != 1000 {
+		t.Fatalf("tail window = %+v, want 990..1000 without more", tail)
+	}
+	if got := strings.Count(tail.Content, "\n"); got != 11 {
+		t.Fatalf("tail window emitted %d lines, want 11", got)
+	}
+}
+
+// TestReadFileRangeExactByteBoundaryWithNewline pins the 1-byte newline accounting:
+// a multi-line slice whose entries plus their terminating "\n" bytes land exactly on
+// defaultFileRangeMaxBytes must be emitted in full, while a slice that exceeds the cap by
+// a single byte must stop BEFORE writing the offending line.
+func TestReadFileRangeExactByteBoundaryWithNewline(t *testing.T) {
+	dir := initTempRepo(t)
+	eng := NewEngine(dir)
+
+	writeFile(t, dir, "README.md", "# Base\n", 0o644)
+	runGit(t, dir, "add", "README.md")
+	runGit(t, dir, "commit", "-m", "base")
+
+	// entry(1) = "1: " + 1000 bytes = 1003; + "\n" = 1004.
+	// entry(2) = "2: " + 64528 bytes = 64531; + "\n" = 64532.
+	// 1004 + 64532 == 65536 == defaultFileRangeMaxBytes (exact boundary).
+	const line1Len = 1000
+	exactLine2Len := defaultFileRangeMaxBytes - (len("1: ") + line1Len + 1) - len("2: ") - 1
+	exactContent := strings.Repeat("a", line1Len) + "\n" + strings.Repeat("b", exactLine2Len) + "\nccc\n"
+	writeFile(t, dir, "exact.txt", exactContent, 0o644)
+
+	// One byte more than the budget: line 2 must be dropped entirely, leaving only line 1.
+	overContent := strings.Repeat("a", line1Len) + "\n" + strings.Repeat("b", exactLine2Len+1) + "\nccc\n"
+	writeFile(t, dir, "over.txt", overContent, 0o644)
+
+	st, err := eng.Start(StartRequest{Lenses: []string{"risk"}, LensesReason: "byte boundary"})
+	if err != nil {
+		t.Fatalf("Start failed: %v", err)
+	}
+	if _, err := eng.AnswerConsent(st.LineageID, "granted"); err != nil {
+		t.Fatalf("AnswerConsent failed: %v", err)
+	}
+
+	exact, err := eng.ReadFileRange(st.LineageID, "exact.txt", 0, 0)
+	if err != nil {
+		t.Fatalf("ReadFileRange(exact) failed: %v", err)
+	}
+	if len(exact.Content) > defaultFileRangeMaxBytes {
+		t.Fatalf("exact boundary content = %d bytes, want <= %d", len(exact.Content), defaultFileRangeMaxBytes)
+	}
+	if len(exact.Content) != defaultFileRangeMaxBytes {
+		t.Fatalf("exact boundary content = %d bytes, want exactly %d", len(exact.Content), defaultFileRangeMaxBytes)
+	}
+	if exact.StartLine != 1 || exact.EndLine != 2 || exact.TotalLines != 3 || !exact.HasMore {
+		t.Fatalf("exact boundary range = %+v, want lines 1..2 of 3 with more", exact)
+	}
+	if got := strings.Count(exact.Content, "\n"); got != 2 {
+		t.Fatalf("exact boundary emitted %d newline-terminated lines, want 2", got)
+	}
+	if !strings.HasSuffix(exact.Content, "\n") {
+		t.Fatal("exact boundary content must end with a complete newline-terminated line")
+	}
+	if strings.Contains(exact.Content, "3: ccc") {
+		t.Fatal("exact boundary content leaked the first over-budget line")
+	}
+
+	// The page continues cleanly from the next line.
+	next, err := eng.ReadFileRange(st.LineageID, "exact.txt", 3, 0)
+	if err != nil {
+		t.Fatalf("ReadFileRange(exact tail) failed: %v", err)
+	}
+	if next.Content != "3: ccc\n" || next.EndLine != 3 || next.HasMore {
+		t.Fatalf("exact tail range = %+v, want line 3 without more", next)
+	}
+
+	over, err := eng.ReadFileRange(st.LineageID, "over.txt", 0, 0)
+	if err != nil {
+		t.Fatalf("ReadFileRange(over) failed: %v", err)
+	}
+	if len(over.Content) > defaultFileRangeMaxBytes {
+		t.Fatalf("over-budget content = %d bytes, want <= %d", len(over.Content), defaultFileRangeMaxBytes)
+	}
+	if len(over.Content) != len("1: ")+line1Len+1 {
+		t.Fatalf("over-budget content = %d bytes, want only line 1 (%d bytes)", len(over.Content),
+			len("1: ")+line1Len+1)
+	}
+	if over.StartLine != 1 || over.EndLine != 1 || over.TotalLines != 3 || !over.HasMore {
+		t.Fatalf("over-budget range = %+v, want lines 1..1 of 3 with more", over)
+	}
+	if !strings.HasPrefix(over.Content, "1: aaa") || !strings.HasSuffix(over.Content, "\n") {
+		t.Fatalf("over-budget content = %q..., want the complete first line only", over.Content[:min(20, len(over.Content))])
+	}
+}
+
+// TestReadFileRangeTruncatesOversizedSingleLine verifies a single minified line larger
+// than defaultFileRangeMaxBytes can never bypass the byte cap: it is truncated on a UTF-8
+// rune boundary, ends with the truncation marker, and reports EndLine == start.
+func TestReadFileRangeTruncatesOversizedSingleLine(t *testing.T) {
+	dir := initTempRepo(t)
+	eng := NewEngine(dir)
+
+	writeFile(t, dir, "README.md", "# Base\n", 0o644)
+	runGit(t, dir, "add", "README.md")
+	runGit(t, dir, "commit", "-m", "base")
+
+	// 3-byte runes guarantee the truncation offset lands mid-rune for a "1: " prefix.
+	const snowman = "\u2603"
+	giant := strings.Repeat(snowman, 30000) // 90_000 bytes on ONE line
+	if len(giant) <= defaultFileRangeMaxBytes {
+		t.Fatalf("test fixture giant line = %d bytes, want > %d", len(giant), defaultFileRangeMaxBytes)
+	}
+	writeFile(t, dir, "min.js", giant+"\n", 0o644)
+
+	// A giant line that is not the first requested line: pagination must stop before it,
+	// and re-reading from that line must serve the truncated form.
+	writeFile(t, dir, "mixed.txt", "head\n"+giant+"\ntail\n", 0o644)
+
+	st, err := eng.Start(StartRequest{Lenses: []string{"risk"}, LensesReason: "oversized line cap"})
+	if err != nil {
+		t.Fatalf("Start failed: %v", err)
+	}
+	if _, err := eng.AnswerConsent(st.LineageID, "granted"); err != nil {
+		t.Fatalf("AnswerConsent failed: %v", err)
+	}
+
+	res, err := eng.ReadFileRange(st.LineageID, "min.js", 0, 0)
+	if err != nil {
+		t.Fatalf("ReadFileRange(min.js) failed: %v", err)
+	}
+	if len(res.Content) > defaultFileRangeMaxBytes {
+		t.Fatalf("truncated content = %d bytes, want <= %d", len(res.Content), defaultFileRangeMaxBytes)
+	}
+	if !utf8.ValidString(res.Content) {
+		t.Fatal("truncated content must stay valid UTF-8 (never split a multi-byte rune)")
+	}
+	if !strings.HasSuffix(res.Content, fileRangeTruncationMarker) {
+		t.Fatalf("truncated content must end with %q, got tail %q", fileRangeTruncationMarker,
+			res.Content[max(0, len(res.Content)-32):])
+	}
+	if res.StartLine != 1 || res.EndLine != 1 || res.TotalLines != 1 {
+		t.Fatalf("truncated range = %+v, want line 1..1 of 1", res)
+	}
+	if res.HasMore {
+		t.Fatal("a single-line file must not report HasMore after truncation")
+	}
+	kept := strings.TrimSuffix(res.Content, fileRangeTruncationMarker)
+	if !strings.HasPrefix(kept, "1: "+snowman) {
+		t.Fatalf("truncated content must keep the 1-based numbered prefix, got %q", kept[:min(16, len(kept))])
+	}
+	entry := "1: " + giant
+	if !strings.HasPrefix(entry, kept) {
+		t.Fatal("truncated content must be a rune-aligned prefix of the numbered line")
+	}
+	if utf8.RuneCountInString(kept) == 0 || strings.ContainsRune(kept, utf8.RuneError) {
+		t.Fatalf("truncated content corrupted a rune: %q", kept[max(0, len(kept)-16):])
+	}
+
+	// Pagination before a giant line stops cleanly...
+	first, err := eng.ReadFileRange(st.LineageID, "mixed.txt", 0, 0)
+	if err != nil {
+		t.Fatalf("ReadFileRange(mixed) failed: %v", err)
+	}
+	if first.Content != "1: head\n" || first.EndLine != 1 || first.TotalLines != 3 || !first.HasMore {
+		t.Fatalf("mixed first page = %+v, want line 1 only with more", first)
+	}
+	if len(first.Content) > defaultFileRangeMaxBytes {
+		t.Fatalf("mixed first page = %d bytes, want <= %d", len(first.Content), defaultFileRangeMaxBytes)
+	}
+
+	// ...and starting at the giant line truncates it instead of overflowing.
+	atGiant, err := eng.ReadFileRange(st.LineageID, "mixed.txt", 2, 3)
+	if err != nil {
+		t.Fatalf("ReadFileRange(mixed, 2, 3) failed: %v", err)
+	}
+	if len(atGiant.Content) > defaultFileRangeMaxBytes {
+		t.Fatalf("mixed giant content = %d bytes, want <= %d", len(atGiant.Content), defaultFileRangeMaxBytes)
+	}
+	if !utf8.ValidString(atGiant.Content) {
+		t.Fatal("mixed giant content must stay valid UTF-8")
+	}
+	if !strings.HasSuffix(atGiant.Content, fileRangeTruncationMarker) {
+		t.Fatalf("mixed giant content must end with %q", fileRangeTruncationMarker)
+	}
+	if atGiant.StartLine != 2 || atGiant.EndLine != 2 {
+		t.Fatalf("mixed giant range = %+v, want EndLine == start == 2", atGiant)
+	}
+	if !atGiant.HasMore {
+		t.Fatal("mixed giant range must report HasMore=true")
+	}
+	if strings.Contains(atGiant.Content, "3: tail") {
+		t.Fatal("mixed giant range must not emit the following line")
+	}
+}
+
+func TestReadFileRangeEmptyMissingAndInvalidPaths(t *testing.T) {
+	dir := initTempRepo(t)
+	eng := NewEngine(dir)
+
+	writeFile(t, dir, "keep.txt", "original\n", 0o644)
+	runGit(t, dir, "add", "keep.txt")
+	runGit(t, dir, "commit", "-m", "base")
+	writeFile(t, dir, "keep.txt", "changed\n", 0o644)
+	writeFile(t, dir, "empty.txt", "", 0o644)
+	writeFile(t, dir, ".env", "EMPTY_RANGE_SECRET=range-secret-val\n", 0o644)
+
+	st, err := eng.Start(StartRequest{Lenses: []string{"risk"}, LensesReason: "range edge cases"})
+	if err != nil {
+		t.Fatalf("Start failed: %v", err)
+	}
+	if _, err := eng.AnswerConsent(st.LineageID, "granted"); err != nil {
+		t.Fatalf("AnswerConsent failed: %v", err)
+	}
+
+	empty, err := eng.ReadFileRange(st.LineageID, "empty.txt", 0, 0)
+	if err != nil {
+		t.Fatalf("ReadFileRange(empty) failed: %v", err)
+	}
+	if empty.StartLine != 0 || empty.EndLine != 0 || empty.TotalLines != 0 || empty.HasMore || empty.Content != "" {
+		t.Fatalf("empty file range = %+v, want a zero-valued empty range", empty)
+	}
+	if empty.Path != "empty.txt" || empty.LineageID != st.LineageID {
+		t.Fatalf("empty file range identity = %+v", empty)
+	}
+
+	// startLine beyond the frozen line count is an error.
+	if _, err := eng.ReadFileRange(st.LineageID, "keep.txt", 2, 3); err == nil {
+		t.Fatal("expected error for startLine beyond total lines")
+	}
+
+	// Missing snapshot entry.
+	if _, err := eng.ReadFileRange(st.LineageID, "nope.txt", 0, 0); err == nil {
+		t.Fatal("expected error for a path outside the frozen snapshot")
+	}
+
+	// Traversal and empty paths are rejected before any snapshot access.
+	for _, bad := range []string{"", "   ", ".", "..", "../outside.txt", "docs/../../outside.txt"} {
+		if _, err := eng.ReadFileRange(st.LineageID, bad, 0, 0); err == nil {
+			t.Fatalf("expected error for invalid path %q", bad)
+		}
+	}
+
+	// Sensitive paths are redacted regardless of the requested range.
+	redacted, err := eng.ReadFileRange(st.LineageID, ".env", 1, 1)
+	if err != nil {
+		t.Fatalf("ReadFileRange(.env) failed: %v", err)
+	}
+	if redacted.Content != "[REDACTED SENSITIVE FILE CONTENT]" {
+		t.Fatalf(".env range content = %q, want the redaction marker", redacted.Content)
+	}
+	if strings.Contains(redacted.Content, "range-secret-val") {
+		t.Fatal("ReadFileRange leaked a sensitive secret")
+	}
+	if redacted.Path != ".env" || redacted.LineageID != st.LineageID {
+		t.Fatalf(".env range identity = %+v", redacted)
+	}
+}
+
+func TestTerminalLineageScopeReadsAreReadOnly(t *testing.T) {
+	dir := initTempRepo(t)
+	eng := NewEngine(dir)
+
+	writeFile(t, dir, "a.txt", "alpha\n", 0o644)
+	writeFile(t, dir, "b.txt", "beta\n", 0o644)
+
+	// Declined lineage is terminal.
+	declined, err := eng.Start(StartRequest{Lenses: []string{"risk"}, LensesReason: "declined read-only"})
+	if err != nil {
+		t.Fatalf("Start failed: %v", err)
+	}
+	if _, err := eng.AnswerConsent(declined.LineageID, "declined"); err != nil {
+		t.Fatalf("AnswerConsent failed: %v", err)
+	}
+	beforeDeclined, err := eng.Status(declined.LineageID)
+	if err != nil {
+		t.Fatalf("Status failed: %v", err)
+	}
+	if _, err := eng.Scope(declined.LineageID, 0, 10); err != nil {
+		t.Fatalf("Scope on declined lineage must still serve the frozen page: %v", err)
+	}
+	if _, err := eng.ScopeWithOptions(declined.LineageID, ScopeOptions{Mode: ScopeModeDiff}); err != nil {
+		t.Fatalf("ScopeWithOptions on declined lineage failed: %v", err)
+	}
+	if _, err := eng.ReadFileRange(declined.LineageID, "a.txt", 0, 0); err != nil {
+		t.Fatalf("ReadFileRange on declined lineage failed: %v", err)
+	}
+	afterDeclined, err := eng.Status(declined.LineageID)
+	if err != nil {
+		t.Fatalf("Status failed: %v", err)
+	}
+	if afterDeclined.ScopeReadCount != beforeDeclined.ScopeReadCount || afterDeclined.ScopeFullyRead != beforeDeclined.ScopeFullyRead || afterDeclined.UpdatedAt != beforeDeclined.UpdatedAt {
+		t.Fatalf("declined lineage mutated by scope reads: before=%+v after=%+v", beforeDeclined, afterDeclined)
+	}
+
+	// Abandoned lineage is terminal.
+	abandoned, err := eng.Start(StartRequest{Lenses: []string{"risk"}, LensesReason: "abandoned read-only"})
+	if err != nil {
+		t.Fatalf("Start failed: %v", err)
+	}
+	if _, err := eng.Abandon(abandoned.LineageID, "read-only guard"); err != nil {
+		t.Fatalf("Abandon failed: %v", err)
+	}
+	beforeAbandoned, err := eng.Status(abandoned.LineageID)
+	if err != nil {
+		t.Fatalf("Status failed: %v", err)
+	}
+	if _, err := eng.Scope(abandoned.LineageID, 0, 10); err != nil {
+		t.Fatalf("Scope on abandoned lineage failed: %v", err)
+	}
+	afterAbandoned, err := eng.Status(abandoned.LineageID)
+	if err != nil {
+		t.Fatalf("Status failed: %v", err)
+	}
+	if afterAbandoned.ScopeReadCount != 0 || afterAbandoned.ScopeFullyRead || afterAbandoned.UpdatedAt != beforeAbandoned.UpdatedAt {
+		t.Fatalf("abandoned lineage mutated by scope reads: before=%+v after=%+v", beforeAbandoned, afterAbandoned)
+	}
+
+	// Closed lineage is terminal too.
+	closed, err := eng.Start(StartRequest{Lenses: []string{"risk"}, LensesReason: "closed read-only"})
+	if err != nil {
+		t.Fatalf("Start failed: %v", err)
+	}
+	if _, err := eng.AnswerConsent(closed.LineageID, "granted"); err != nil {
+		t.Fatalf("AnswerConsent failed: %v", err)
+	}
+	preSubmit, err := eng.Status(closed.LineageID)
+	if err != nil {
+		t.Fatalf("Status failed: %v", err)
+	}
+	if preSubmit.ScopeReadCount != 0 {
+		t.Fatalf("expected no scope reads before close, got %d", preSubmit.ScopeReadCount)
+	}
+	if _, err := eng.Submit(SubmitRequest{LineageID: closed.LineageID, Lens: "risk"}); err != nil {
+		t.Fatalf("Submit failed: %v", err)
+	}
+	if _, err := eng.Ack(closed.LineageID); err != nil {
+		t.Fatalf("Ack failed: %v", err)
+	}
+	beforeClosed, err := eng.Status(closed.LineageID)
+	if err != nil {
+		t.Fatalf("Status failed: %v", err)
+	}
+	if beforeClosed.Status != StatusClosed {
+		t.Fatalf("status = %q, want closed", beforeClosed.Status)
+	}
+	page, err := eng.Scope(closed.LineageID, 0, 10)
+	if err != nil {
+		t.Fatalf("Scope on closed lineage failed: %v", err)
+	}
+	if len(page.Files) != 2 {
+		t.Fatalf("closed lineage page files = %d, want 2", len(page.Files))
+	}
+	afterClosed, err := eng.Status(closed.LineageID)
+	if err != nil {
+		t.Fatalf("Status failed: %v", err)
+	}
+	if afterClosed.ScopeReadCount != beforeClosed.ScopeReadCount || afterClosed.ScopeFullyRead || afterClosed.UpdatedAt != beforeClosed.UpdatedAt {
+		t.Fatalf("closed lineage mutated by scope reads: before=%+v after=%+v", beforeClosed, afterClosed)
+	}
+
+	// Non-terminal lineages keep tracking audit state after the guard.
+	live, err := eng.Start(StartRequest{Lenses: []string{"risk"}, LensesReason: "live read tracking"})
+	if err != nil {
+		t.Fatalf("Start failed: %v", err)
+	}
+	if _, err := eng.AnswerConsent(live.LineageID, "granted"); err != nil {
+		t.Fatalf("AnswerConsent failed: %v", err)
+	}
+	if _, err := eng.ScopeWithOptions(live.LineageID, ScopeOptions{Mode: ScopeModeDiff}); err != nil {
+		t.Fatalf("diff Scope on live lineage failed: %v", err)
+	}
+	liveStatus, err := eng.Status(live.LineageID)
+	if err != nil {
+		t.Fatalf("Status failed: %v", err)
+	}
+	if liveStatus.ScopeReadCount != 1 || !liveStatus.ScopeFullyRead {
+		t.Fatalf("live audit = count %d fully %v, want 1/true", liveStatus.ScopeReadCount, liveStatus.ScopeFullyRead)
+	}
+}

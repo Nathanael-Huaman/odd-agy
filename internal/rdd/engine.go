@@ -14,6 +14,7 @@ import (
 	"strings"
 	"sync"
 	"time"
+	"unicode/utf8"
 
 	"github.com/Nathanael-Huaman/odd-agy/internal/config"
 )
@@ -21,7 +22,20 @@ import (
 const (
 	defaultCorrectionBudget = 1
 	defaultScopeLimit       = 20
-	maxEscalationReasonByte = 500
+	// defaultScopeMaxBytes bounds the cumulative diff+content payload of a single
+	// ScopePage so a reviewer never receives an unbounded context blow-up.
+	defaultScopeMaxBytes = 128 * 1024
+	// defaultFileRangeLines is the default number of lines ReadFileRange returns when
+	// the caller does not request an explicit range.
+	defaultFileRangeLines = 250
+	// maxFileRangeLines hard-caps a single ReadFileRange response.
+	maxFileRangeLines = 400
+	// defaultFileRangeMaxBytes hard-caps the byte size of a single ReadFileRange response.
+	defaultFileRangeMaxBytes = 64 * 1024
+	// fileRangeTruncationMarker terminates a single line entry that had to be truncated
+	// because that one line alone exceeded defaultFileRangeMaxBytes.
+	fileRangeTruncationMarker = "...[truncated]"
+	maxEscalationReasonByte   = 500
 )
 
 type persistedLineage struct {
@@ -32,6 +46,10 @@ type persistedLineage struct {
 	IntendedUntracked  []string `json:"intendedUntracked,omitempty"`
 	RequestContextHash string   `json:"requestContextHash,omitempty"`
 	ManifestFileSHA256 string   `json:"manifestFileSha256"`
+	// ScopeCoveredUpTo tracks the exact contiguous file index ([0, ScopeCoveredUpTo))
+	// that has been delivered through Scope, so ScopeFullyRead can never be earned by
+	// re-reading already-seen pages.
+	ScopeCoveredUpTo int `json:"scopeCoveredUpTo,omitempty"`
 }
 
 type consumedDigests struct {
@@ -335,7 +353,39 @@ func (e *Engine) answerConsent(lineageID, answer, consentBinding string, require
 
 // Scope returns a paginated, SHA-256-verified read-only view of the frozen snapshot.
 // It never reads the live working tree and fails closed on any tamper detection.
+//
+// Pagination is bounded both by the page limit (defaultScopeLimit) and by a cumulative
+// diff+content byte budget (defaultScopeMaxBytes). A page always contains at least one
+// file when files remain, so pagination always makes forward progress even when a single
+// file exceeds the byte budget on its own.
 func (e *Engine) Scope(lineageID string, cursor, limit int) (ScopePage, error) {
+	return e.ScopeWithOptions(lineageID, ScopeOptions{
+		Cursor: cursor,
+		Limit:  limit,
+		Mode:   ScopeModeFull,
+	})
+}
+
+// ScopeWithOptions returns a paginated, SHA-256-verified read-only view of the frozen
+// snapshot for the requested scope mode ("full" or "diff").
+// It never reads the live working tree and fails closed on any tamper detection.
+//
+// Pagination is bounded both by the page limit (defaultScopeLimit) and by a cumulative
+// byte budget (defaultScopeMaxBytes): full mode budgets diff+content bytes, diff mode
+// budgets diff bytes plus the cursor-0 request context. A page always contains at least
+// one file when files remain, so pagination always makes forward progress even when a
+// single file exceeds the byte budget on its own.
+func (e *Engine) ScopeWithOptions(lineageID string, opts ScopeOptions) (ScopePage, error) {
+	mode := strings.ToLower(strings.TrimSpace(opts.Mode))
+	if mode == "" {
+		mode = ScopeModeFull
+	}
+	if mode != ScopeModeFull && mode != ScopeModeDiff {
+		return ScopePage{}, fmt.Errorf("invalid scope mode %q: must be %q or %q", opts.Mode, ScopeModeFull, ScopeModeDiff)
+	}
+	cursor := opts.Cursor
+	limit := opts.Limit
+
 	e.mu.Lock()
 	defer e.mu.Unlock()
 
@@ -355,9 +405,16 @@ func (e *Engine) Scope(lineageID string, cursor, limit int) (ScopePage, error) {
 		return ScopePage{}, err
 	}
 
-	manifest, err := loadAndVerifyManifest(gitDir, st)
+	manifest, requestContext, err := loadAndVerifyManifestWithContext(gitDir, st)
 	if err != nil {
 		return ScopePage{}, err
+	}
+
+	// Frozen request context is delivered exactly once, on the first page, so later
+	// pages never re-send the (potentially large) spec body.
+	pageRequestContext := ""
+	if cursor == 0 && requestContext != "" {
+		pageRequestContext = requestContext
 	}
 
 	total := len(manifest.Files)
@@ -365,16 +422,40 @@ func (e *Engine) Scope(lineageID string, cursor, limit int) (ScopePage, error) {
 	if start > total {
 		start = total
 	}
-	end := start + limit
-	if end > total {
-		end = total
+
+	end := start
+	endCost := 0
+	if mode == ScopeModeDiff && cursor == 0 {
+		endCost = len(pageRequestContext)
+	}
+	for end < total && end-start < limit {
+		next := manifest.Files[end]
+		cost := len(next.Diff) + len(next.Content)
+		if mode == ScopeModeDiff {
+			cost = len(next.Diff)
+		}
+		if end > start && endCost+cost > defaultScopeMaxBytes {
+			break
+		}
+		endCost += cost
+		end++
 	}
 
 	files := append([]FrozenFile(nil), manifest.Files[start:end]...)
 	for i := range files {
 		if isSensitiveScopePath(files[i].Path) {
-			files[i].Content = "[REDACTED SENSITIVE FILE CONTENT]"
 			files[i].Diff = "[REDACTED SENSITIVE FILE CONTENT]"
+			files[i].TotalLines = 0
+			if mode == ScopeModeDiff {
+				files[i].Content = ""
+			} else {
+				files[i].Content = "[REDACTED SENSITIVE FILE CONTENT]"
+			}
+			continue
+		}
+		if mode == ScopeModeDiff {
+			files[i].TotalLines = countContentLines(files[i].Content)
+			files[i].Content = ""
 		}
 	}
 	hasMore := end < total
@@ -383,7 +464,26 @@ func (e *Engine) Scope(lineageID string, cursor, limit int) (ScopePage, error) {
 		nextCursor = end
 	}
 
-	return ScopePage{
+	// Terminal lineages are read-only: serve the frozen page without rewriting state.
+	if !isTerminalStatus(st.Status) {
+		// Scope audit tracking: ScopeReadCount counts every read, while ScopeFullyRead is
+		// only earned once exact contiguous coverage of [0, total) has been delivered.
+		st.ScopeReadCount++
+		if total == 0 {
+			st.ScopeCoveredUpTo = 0
+		} else if cursor <= st.ScopeCoveredUpTo && end > st.ScopeCoveredUpTo {
+			st.ScopeCoveredUpTo = end
+		}
+		if total == 0 || st.ScopeCoveredUpTo >= total {
+			st.ScopeFullyRead = true
+		}
+		st.UpdatedAt = nowUTC()
+		if err := saveLineage(gitDir, st); err != nil {
+			return ScopePage{}, err
+		}
+	}
+
+	page := ScopePage{
 		LineageID:      lineageID,
 		Revision:       manifest.Revision,
 		ManifestSHA256: manifest.ManifestSHA256,
@@ -393,7 +493,159 @@ func (e *Engine) Scope(lineageID string, cursor, limit int) (ScopePage, error) {
 		NextCursor:     nextCursor,
 		HasMore:        hasMore,
 		Files:          files,
-	}, nil
+		RequestContext: pageRequestContext,
+	}
+	if mode == ScopeModeDiff {
+		page.Mode = ScopeModeDiff
+	}
+	return page, nil
+}
+
+// ReadFileRange returns a SHA-256-verified, 1-based line-numbered slice of one frozen
+// snapshot file. It never reads the live working tree, so an already-edited worktree file
+// can never leak into a review. Sensitive paths are redacted.
+func (e *Engine) ReadFileRange(lineageID, relPath string, startLine, endLine int) (FrozenFileRange, error) {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+
+	normPath := filepath.ToSlash(filepath.Clean(strings.TrimSpace(relPath)))
+	if normPath == "" || normPath == "." || normPath == ".." || strings.HasPrefix(normPath, "../") {
+		return FrozenFileRange{}, fmt.Errorf("invalid path %q: must be a relative file path inside the frozen snapshot", relPath)
+	}
+
+	gitDir, err := resolveGitDir(e.repoRoot)
+	if err != nil {
+		return FrozenFileRange{}, err
+	}
+	st, err := loadLineage(gitDir, lineageID)
+	if err != nil {
+		return FrozenFileRange{}, err
+	}
+	manifest, _, err := loadAndVerifyManifestWithContext(gitDir, st)
+	if err != nil {
+		return FrozenFileRange{}, err
+	}
+
+	var file *FrozenFile
+	for i := range manifest.Files {
+		if filepath.ToSlash(manifest.Files[i].Path) == normPath {
+			file = &manifest.Files[i]
+			break
+		}
+	}
+	if file == nil {
+		return FrozenFileRange{}, fmt.Errorf("path %q is not part of frozen snapshot %s", relPath, lineageID)
+	}
+
+	base := FrozenFileRange{
+		LineageID:      lineageID,
+		Revision:       manifest.Revision,
+		ManifestSHA256: manifest.ManifestSHA256,
+		Path:           file.Path,
+	}
+
+	if isSensitiveScopePath(file.Path) {
+		base.Content = "[REDACTED SENSITIVE FILE CONTENT]"
+		return base, nil
+	}
+
+	lines := splitContentLines(file.Content)
+	totalLines := len(lines)
+	base.TotalLines = totalLines
+	if totalLines == 0 {
+		return base, nil
+	}
+
+	start := startLine
+	if start <= 0 {
+		start = 1
+	}
+	if start > totalLines {
+		return FrozenFileRange{}, fmt.Errorf("startLine %d exceeds frozen file %q total lines %d", startLine, file.Path, totalLines)
+	}
+	end := endLine
+	if end <= 0 || end < start {
+		end = start + defaultFileRangeLines - 1
+	}
+	end = min(end, start+maxFileRangeLines-1, totalLines)
+
+	var sb strings.Builder
+	actualEnd := start - 1
+	for n := start; n <= end; n++ {
+		entry := fmt.Sprintf("%d: %s", n, lines[n-1])
+		// addLen is the exact number of bytes this line adds to Content: the numbered
+		// entry plus one byte for the "\n" that terminates it (and, for n > start, also
+		// separates it from the previous line). Accounting for that byte is what keeps
+		// len(Content) <= defaultFileRangeMaxBytes instead of overshooting by one byte
+		// per emitted line.
+		addLen := len(entry) + 1
+		if n == start && addLen > defaultFileRangeMaxBytes {
+			// A single line larger than the entire budget (e.g. a minified bundle) must
+			// not bypass the cap: truncate it on a UTF-8 rune boundary and mark it so the
+			// reviewer knows the line was cut. Content then ends exactly with the marker
+			// and still fits within defaultFileRangeMaxBytes.
+			room := defaultFileRangeMaxBytes - len(fileRangeTruncationMarker)
+			sb.WriteString(truncateUTF8Prefix(entry, room))
+			sb.WriteString(fileRangeTruncationMarker)
+			actualEnd = n
+			break
+		}
+		if sb.Len()+addLen > defaultFileRangeMaxBytes {
+			// Budget exhausted: break BEFORE writing either the "\n" or the entry so the
+			// byte cap is never exceeded by a partially written line.
+			break
+		}
+		sb.WriteString(entry)
+		sb.WriteString("\n")
+		actualEnd = n
+	}
+
+	base.StartLine = start
+	base.EndLine = actualEnd
+	base.HasMore = actualEnd < totalLines
+	base.Content = sb.String()
+	return base, nil
+}
+
+// truncateUTF8Prefix returns the longest prefix of s that is at most maxBytes long and
+// does not split a multi-byte UTF-8 rune.
+func truncateUTF8Prefix(s string, maxBytes int) string {
+	if maxBytes <= 0 {
+		return ""
+	}
+	if len(s) <= maxBytes {
+		return s
+	}
+	cut := maxBytes
+	for cut > 0 && !utf8.RuneStart(s[cut]) {
+		cut--
+	}
+	return s[:cut]
+}
+
+// splitContentLines splits frozen file content into logical lines without a trailing
+// empty element caused by a single terminating newline.
+func splitContentLines(content string) []string {
+	if content == "" {
+		return nil
+	}
+	return strings.Split(strings.TrimSuffix(content, "\n"), "\n")
+}
+
+// countContentLines reports the frozen line count of content using the same rules as
+// splitContentLines, so TotalLines always matches ReadFileRange.
+func countContentLines(content string) int {
+	return len(splitContentLines(content))
+}
+
+// isTerminalStatus reports whether a lineage status is immutable for scope bookkeeping.
+func isTerminalStatus(status string) bool {
+	switch status {
+	case StatusClosed, StatusAbandoned, StatusRecovered, StatusDeclined:
+		return true
+	default:
+		return false
+	}
 }
 
 // Submit admits structured findings for one pending 4R lens or verdicts for the refuter pass.
@@ -534,16 +786,30 @@ func (e *Engine) ApplyCorrection(lineageID string) (LineageStatus, error) {
 		return LineageStatus{}, err
 	}
 
+	// Archive the prior revision snapshot before its live state is reset, so rev-1
+	// advisories/blockers/verdicts stay auditable and never leak into rev-2.
+	st.RevisionHistory = append(cloneRevisionHistory(st.RevisionHistory), RevisionRecord{
+		Revision:        st.Revision,
+		CandidateDigest: st.CandidateDigest,
+		Advisories:      append([]Finding(nil), st.Advisories...),
+		Blockers:        append([]Finding(nil), st.Blockers...),
+		RefuterVerdicts: append([]RefuterVerdict(nil), st.RefuterVerdicts...),
+	})
+
 	st.Revision = nextRev
 	st.CorrectionsUsed++
 	st.ManifestSHA256 = manifest.ManifestSHA256
 	st.ManifestFileSHA256 = manifestFileHash
 	st.CandidateDigest = snap.CandidateDigest
 	st.Status = StatusCollectingLenses
-	st.PendingLenses = append([]string(nil), st.Lenses...)
-	st.CompletedLenses = []string{}
+	st.Advisories = []Finding{}
 	st.Blockers = []Finding{}
 	st.RefuterVerdicts = nil
+	st.ScopeReadCount = 0
+	st.ScopeFullyRead = false
+	st.ScopeCoveredUpTo = 0
+	st.PendingLenses = append([]string(nil), st.Lenses...)
+	st.CompletedLenses = []string{}
 	st.NextAction = "submit_lenses"
 	st.UpdatedAt = nowUTC()
 
@@ -1121,6 +1387,15 @@ func freezeSnapshot(
 	return manifest, manifestFileHash, nil
 }
 
+func hasGitPathSegment(slashPath string) bool {
+	for _, seg := range strings.Split(filepath.ToSlash(slashPath), "/") {
+		if strings.EqualFold(seg, ".git") {
+			return true
+		}
+	}
+	return false
+}
+
 func resolveRequestContextPath(repoRoot, raw string) (string, error) {
 	trimmed := strings.TrimSpace(raw)
 	if filepath.IsAbs(trimmed) {
@@ -1138,6 +1413,12 @@ func resolveRequestContextPath(repoRoot, raw string) (string, error) {
 	if err != nil || rel == "." || rel == ".." || strings.HasPrefix(rel, ".."+string(filepath.Separator)) {
 		return "", fmt.Errorf("requestContextPath %q escapes repository root", raw)
 	}
+	rawSlash := filepath.ToSlash(trimmed)
+	relSlash := filepath.ToSlash(rel)
+	if hasGitSegment(realTarget, realRoot) || hasGitPathSegment(rawSlash) || hasGitPathSegment(relSlash) ||
+		isSensitiveScopePath(rawSlash) || isSensitiveScopePath(relSlash) {
+		return "", fmt.Errorf("requestContextPath %q targets a sensitive or .git path", raw)
+	}
 	info, err := os.Stat(realTarget)
 	if err != nil {
 		return "", fmt.Errorf("stat requestContextPath %q: %w", raw, err)
@@ -1149,44 +1430,55 @@ func resolveRequestContextPath(repoRoot, raw string) (string, error) {
 }
 
 func loadAndVerifyManifest(gitDir string, st persistedLineage) (Manifest, error) {
+	manifest, _, err := loadAndVerifyManifestWithContext(gitDir, st)
+	return manifest, err
+}
+
+// loadAndVerifyManifestWithContext verifies the frozen snapshot exactly like
+// loadAndVerifyManifest and additionally returns the already-SHA256-verified
+// request-context.txt bytes when the manifest froze a request context.
+// Unverified bytes are never returned: any tamper or missing file fails closed.
+func loadAndVerifyManifestWithContext(gitDir string, st persistedLineage) (Manifest, string, error) {
 	candDir := candidateDir(gitDir, st.LineageID)
 	manifestPath := filepath.Join(candDir, "manifest.json")
 	rawBytes, err := os.ReadFile(manifestPath)
 	if err != nil {
-		return Manifest{}, fmt.Errorf("read frozen manifest %s: %w", manifestPath, err)
+		return Manifest{}, "", fmt.Errorf("read frozen manifest %s: %w", manifestPath, err)
 	}
 
 	if actualFileHash := sha256Hex(rawBytes); actualFileHash != st.ManifestFileSHA256 {
-		return Manifest{}, fmt.Errorf("tamper detected: manifest.json sha256 mismatch (got %s, want %s)", actualFileHash, st.ManifestFileSHA256)
+		return Manifest{}, "", fmt.Errorf("tamper detected: manifest.json sha256 mismatch (got %s, want %s)", actualFileHash, st.ManifestFileSHA256)
 	}
 
 	var manifest Manifest
 	if err := json.Unmarshal(rawBytes, &manifest); err != nil {
-		return Manifest{}, fmt.Errorf("tamper detected: corrupt manifest.json: %w", err)
+		return Manifest{}, "", fmt.Errorf("tamper detected: corrupt manifest.json: %w", err)
 	}
 
 	storedHash := manifest.ManifestSHA256
 	manifest.ManifestSHA256 = ""
 	canonicalBytes, err := json.Marshal(manifest)
 	if err != nil {
-		return Manifest{}, fmt.Errorf("marshal manifest for verification: %w", err)
+		return Manifest{}, "", fmt.Errorf("marshal manifest for verification: %w", err)
 	}
 	recomputed := sha256Hex(canonicalBytes)
 	if recomputed != storedHash || recomputed != st.ManifestSHA256 {
-		return Manifest{}, fmt.Errorf("tamper detected: canonical manifest sha256 mismatch (got %s, want %s)", recomputed, st.ManifestSHA256)
+		return Manifest{}, "", fmt.Errorf("tamper detected: canonical manifest sha256 mismatch (got %s, want %s)", recomputed, st.ManifestSHA256)
 	}
 	manifest.ManifestSHA256 = storedHash
 
 	revDir := filepath.Join(candDir, fmt.Sprintf("rev-%d", manifest.Revision))
+	requestContext := ""
 	if manifest.RequestContextHash != "" {
 		ctxPath := filepath.Join(revDir, "request-context.txt")
 		ctxBytes, err := os.ReadFile(ctxPath)
 		if err != nil {
-			return Manifest{}, fmt.Errorf("tamper detected: missing frozen request-context.txt: %w", err)
+			return Manifest{}, "", fmt.Errorf("tamper detected: missing frozen request-context.txt: %w", err)
 		}
 		if sha256Hex(ctxBytes) != manifest.RequestContextHash {
-			return Manifest{}, fmt.Errorf("tamper detected: frozen request-context.txt sha256 mismatch")
+			return Manifest{}, "", fmt.Errorf("tamper detected: frozen request-context.txt sha256 mismatch")
 		}
+		requestContext = string(ctxBytes)
 	}
 
 	filesDir := filepath.Join(revDir, "files")
@@ -1197,14 +1489,14 @@ func loadAndVerifyManifest(gitDir string, st persistedLineage) (Manifest, error)
 		frozenPath := filepath.Join(filesDir, filepath.FromSlash(f.Path))
 		contentBytes, err := os.ReadFile(frozenPath)
 		if err != nil {
-			return Manifest{}, fmt.Errorf("tamper detected: missing frozen file %s: %w", f.Path, err)
+			return Manifest{}, "", fmt.Errorf("tamper detected: missing frozen file %s: %w", f.Path, err)
 		}
 		if sha256Hex(contentBytes) != f.ContentSHA256 {
-			return Manifest{}, fmt.Errorf("tamper detected: frozen file %s sha256 mismatch", f.Path)
+			return Manifest{}, "", fmt.Errorf("tamper detected: frozen file %s sha256 mismatch", f.Path)
 		}
 	}
 
-	return manifest, nil
+	return manifest, requestContext, nil
 }
 
 func candidateDir(gitDir, lineageID string) string {
@@ -1363,6 +1655,27 @@ func cloneStatus(st LineageStatus) LineageStatus {
 			}
 		}
 		out.MaintenanceHistory = hist
+	}
+	out.RevisionHistory = cloneRevisionHistory(st.RevisionHistory)
+	return out
+}
+
+func cloneRevisionHistory(in []RevisionRecord) []RevisionRecord {
+	if in == nil {
+		return nil
+	}
+	out := make([]RevisionRecord, len(in))
+	for i, rec := range in {
+		out[i] = rec
+		if rec.Advisories != nil {
+			out[i].Advisories = append([]Finding(nil), rec.Advisories...)
+		}
+		if rec.Blockers != nil {
+			out[i].Blockers = append([]Finding(nil), rec.Blockers...)
+		}
+		if rec.RefuterVerdicts != nil {
+			out[i].RefuterVerdicts = append([]RefuterVerdict(nil), rec.RefuterVerdicts...)
+		}
 	}
 	return out
 }

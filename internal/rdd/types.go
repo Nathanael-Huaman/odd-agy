@@ -25,6 +25,12 @@ const (
 	UntrackedScopeExclude = "exclude"
 	UntrackedScopeSelect  = "select"
 
+	// ScopeModeFull returns every frozen file with its full frozen Content.
+	ScopeModeFull = "full"
+	// ScopeModeDiff returns every frozen file with its Diff only, omitting Content and
+	// reporting TotalLines so a reviewer can fetch exact ranges on demand.
+	ScopeModeDiff = "diff"
+
 	SeveritySEVERE     = "SEVERE"
 	SeverityWARNING    = "WARNING"
 	SeveritySUGGESTION = "SUGGESTION"
@@ -124,6 +130,18 @@ type FrozenFile struct {
 	Content       string `json:"content,omitempty"`
 	ContentSHA256 string `json:"contentSha256,omitempty"`
 	ChangedLines  int    `json:"changedLines"`
+	// TotalLines reports the frozen Content line count. It is NEVER persisted inside
+	// freezeSnapshot/manifest.json (so manifest SHA-256 hashes stay stable) and is only
+	// populated on ScopePage.Files copies returned in diff scope mode.
+	TotalLines int `json:"totalLines,omitempty"`
+}
+
+// ScopeOptions selects a bounded page of the frozen snapshot.
+type ScopeOptions struct {
+	Cursor int
+	Limit  int
+	// Mode is "full" (default) or "diff". Empty means "full".
+	Mode string
 }
 
 // Manifest is the canonical immutable candidate snapshot saved at manifest.json.
@@ -153,6 +171,36 @@ type ScopePage struct {
 	NextCursor     int          `json:"nextCursor"`
 	HasMore        bool         `json:"hasMore"`
 	Files          []FrozenFile `json:"files"`
+	// Mode echoes the requested scope mode. It stays empty for the default "full"
+	// mode to preserve wire compatibility and is set to "diff" only for diff scope.
+	Mode string `json:"mode,omitempty"`
+	// RequestContext carries the SHA-256-verified frozen request-context.txt body.
+	// It is populated only on the first page (cursor == 0) and only when the
+	// manifest froze a request context, so later pages never repeat the payload.
+	RequestContext string `json:"requestContext,omitempty"`
+}
+
+// FrozenFileRange is one SHA-256-verified, 1-based line-numbered slice of a frozen file.
+type FrozenFileRange struct {
+	LineageID      string `json:"lineageId"`
+	Revision       int    `json:"revision"`
+	ManifestSHA256 string `json:"manifestSha256"`
+	Path           string `json:"path"`
+	StartLine      int    `json:"startLine"`
+	EndLine        int    `json:"endLine"`
+	TotalLines     int    `json:"totalLines"`
+	HasMore        bool   `json:"hasMore"`
+	Content        string `json:"content"`
+}
+
+// RevisionRecord archives one reviewed revision snapshot before a correction resets
+// the live lineage state, keeping prior findings auditable.
+type RevisionRecord struct {
+	Revision        int              `json:"revision"`
+	CandidateDigest string           `json:"candidateDigest"`
+	Advisories      []Finding        `json:"advisories,omitempty"`
+	Blockers        []Finding        `json:"blockers,omitempty"`
+	RefuterVerdicts []RefuterVerdict `json:"refuterVerdicts,omitempty"`
 }
 
 // Finding is a structured review finding emitted by a 4R lens.
@@ -209,6 +257,9 @@ type LineageStatus struct {
 	ConsentBinding     string             `json:"consentBinding,omitempty"`
 	Forecast           *ReviewForecast    `json:"forecast,omitempty"`
 	MaintenanceHistory []MaintenanceEvent `json:"maintenanceHistory,omitempty"`
+	RevisionHistory    []RevisionRecord   `json:"revisionHistory,omitempty"`
+	ScopeReadCount     int                `json:"scopeReadCount,omitempty"`
+	ScopeFullyRead     bool               `json:"scopeFullyRead,omitempty"`
 	NextAction         string             `json:"nextAction"`
 	DeliveryPolicy     string             `json:"deliveryPolicy,omitempty"`
 	CreatedAt          string             `json:"createdAt"`
