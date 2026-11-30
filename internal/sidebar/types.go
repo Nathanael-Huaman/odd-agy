@@ -92,12 +92,12 @@ type TasksSection struct {
 	Blocked       int         `json:"blocked"`
 	Items         []TaskEntry `json:"items,omitempty"`
 	ActiveTitle   string      `json:"activeTitle,omitempty"`
-	RDDStatus     string `json:"rddStatus,omitempty"`
-	RDDAuthority  string `json:"rddAuthority,omitempty"`
-	RDDRevision   int    `json:"rddRevision,omitempty"`
-	RDDBlockers   int    `json:"rddBlockers,omitempty"`
-	RDDAdvisories int    `json:"rddAdvisories,omitempty"`
-	RDDLabel      string `json:"rddLabel,omitempty"`
+	RDDStatus     string      `json:"rddStatus,omitempty"`
+	RDDAuthority  string      `json:"rddAuthority,omitempty"`
+	RDDRevision   int         `json:"rddRevision,omitempty"`
+	RDDBlockers   int         `json:"rddBlockers,omitempty"`
+	RDDAdvisories int         `json:"rddAdvisories,omitempty"`
+	RDDLabel      string      `json:"rddLabel,omitempty"`
 }
 
 // StatsSection summarizes session tokens, context usage, tool calls, and per-model costs.

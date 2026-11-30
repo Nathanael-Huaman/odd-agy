@@ -1013,64 +1013,39 @@ func TestSidebarMouseClickOutsideWidthIgnored(t *testing.T) {
 	}
 }
 
-// TestSidebarTasksChecklistAndToggleAll verifies the live TASKS & RDD checklist
-// rendering: markdown-style status icons (✓ done, ● in_progress, ! blocked,
-// ○ pending), the maxVisibleTasks active-first cap, and the 't' toggle that
-// expands/folds the full non-dropped task list.
+// TestSidebarTasksChecklistAndToggleAll verifies the auto-collapsing TASKS & RDD
+// checklist rendering: markdown-style status icons (✓ done, ● in_progress,
+// ! blocked, ○ pending), the "N done · press t" fold line when open work exists,
+// the "only latest done" fold when every task is done, the prioritized
+// maxVisibleTasks cap with a "+N more · press t" hint, and the 't' toggle that
+// expands/folds the full task list.
 func TestSidebarTasksChecklistAndToggleAll(t *testing.T) {
 	const width = 42
 
-	items := []TaskEntry{
-		{ID: 0, Title: "T0 scaffold", Status: "done"},
-		{ID: 1, Title: "T1 collector", Status: "done"},
-		{ID: 2, Title: "T2 tui", Status: "done"},
-		{ID: 3, Title: "T3 cli", Status: "done"},
-		{ID: 4, Title: "T4 checklist", Status: "in_progress"},
-		{ID: 5, Title: "T5 rdd gate", Status: "blocked"},
-		{ID: 6, Title: "T6 verify", Status: "pending"},
-		{ID: 7, Title: "T7 docs", Status: "pending"},
+	type taskRow struct {
+		marker string
+		icon   string
 	}
 
-	m := Model{
-		opts:  TUIOptions{NoColor: true},
-		width: width,
-		snap: Snapshot{
-			ProjectName: "proj",
-			Branch:      "main",
-			RDDEnabled:  true,
-			Tasks: TasksSection{
-				Done:     4,
-				Total:    8,
-				Blocked:  1,
-				Items:    items,
-				RDDLabel: "RDD on",
-			},
-		},
-	}
-
-	if m.showAllTasks {
-		t.Fatal("expected showAllTasks=false by default")
-	}
-
-	// checklistRows returns the rendered lines of the TASKS & RDD section only,
-	// plus the lines containing task titles in render order.
-	checklistLines := func(view string) []string {
+	// renderModel renders the model and validates every line: it must fit the
+	// sidebar width and, in NoColor mode, must not leak ANSI escapes.
+	renderModel := func(t *testing.T, m Model) ([]string, string) {
 		t.Helper()
-		var out []string
-		for _, line := range strings.Split(strings.TrimSuffix(view, "\n"), "\n") {
+		raw := m.View()
+		lines := strings.Split(strings.TrimSuffix(raw, "\n"), "\n")
+		for _, line := range lines {
 			if lw := lipgloss.Width(line); lw > width {
 				t.Fatalf("line exceeds width %d (%d): %q", width, lw, line)
 			}
 			if strings.Contains(line, "\x1b[") {
 				t.Fatalf("NoColor View() leaked an ANSI escape: %q", line)
 			}
-			out = append(out, line)
 		}
-		return out
+		return lines, strings.Join(lines, "\n")
 	}
 
-	// orderedTaskLines returns the lines mentioning each task title, in view order.
-	taskIndex := func(lines []string, marker string) int {
+	// lineIndex returns the index of the first line containing marker, or -1.
+	lineIndex := func(lines []string, marker string) int {
 		t.Helper()
 		for i, line := range lines {
 			if strings.Contains(line, marker) {
@@ -1080,119 +1055,253 @@ func TestSidebarTasksChecklistAndToggleAll(t *testing.T) {
 		return -1
 	}
 
-	// ---- Default (collapsed-to-5) view -------------------------------------
-	lines := checklistLines(m.View())
-	view := strings.Join(lines, "\n")
-
-	// The 5 visible rows: newest done + in_progress + blocked + both pending.
-	wantRows := []struct {
-		marker string
-		icon   string
-	}{
-		{"T3 cli", "✓"},
-		{"T4 checklist", "●"},
-		{"T5 rdd gate", "!"},
-		{"T6 verify", "○"},
-		{"T7 docs", "○"},
-	}
-	prev := -1
-	for _, want := range wantRows {
-		idx := taskIndex(lines, want.marker)
-		if idx < 0 {
-			t.Fatalf("expected task row %q in default view:\n%s", want.marker, view)
+	// assertRows checks each marker renders with its icon, in the given
+	// (chronological) order.
+	assertRows := func(t *testing.T, lines []string, view string, rows []taskRow) {
+		t.Helper()
+		prev := -1
+		for _, want := range rows {
+			idx := lineIndex(lines, want.marker)
+			if idx < 0 {
+				t.Fatalf("expected task row %q in view:\n%s", want.marker, view)
+			}
+			if !strings.Contains(lines[idx], want.icon+" "+want.marker) {
+				t.Fatalf("expected icon %q before %q, got line %q", want.icon, want.marker, lines[idx])
+			}
+			if idx <= prev {
+				t.Fatalf("task rows out of chronological order: %q at line %d after %d", want.marker, idx, prev)
+			}
+			prev = idx
 		}
-		if !strings.Contains(lines[idx], want.icon+" "+want.marker) {
-			t.Fatalf("expected icon %q before %q, got line %q", want.icon, want.marker, lines[idx])
-		}
-		if idx <= prev {
-			t.Fatalf("task rows out of chronological order: %q at line %d after %d", want.marker, idx, prev)
-		}
-		prev = idx
-	}
-	for _, hidden := range []string{"T0 scaffold", "T1 collector", "T2 tui"} {
-		if strings.Contains(view, hidden) {
-			t.Fatalf("expected %q hidden in capped view:\n%s", hidden, view)
-		}
-	}
-	for _, want := range []string{"+3 tasks · press t", "rdd      on", "4/8"} {
-		if !strings.Contains(view, want) {
-			t.Fatalf("expected %q in default view:\n%s", want, view)
-		}
-	}
-	if strings.Contains(view, "showing all") {
-		t.Fatalf("did not expect 'showing all' before pressing t:\n%s", view)
 	}
 
-	// ---- 't' expands every non-dropped task --------------------------------
-	m, _ = sendSidebarKey(t, m, sidebarKeyRune('t'))
-	if !m.showAllTasks {
-		t.Fatal("expected showAllTasks=true after pressing t")
-	}
-	lines = checklistLines(m.View())
-	view = strings.Join(lines, "\n")
-
-	allRows := []struct {
-		marker string
-		icon   string
-	}{
-		{"T0 scaffold", "✓"},
-		{"T1 collector", "✓"},
-		{"T2 tui", "✓"},
-		{"T3 cli", "✓"},
-		{"T4 checklist", "●"},
-		{"T5 rdd gate", "!"},
-		{"T6 verify", "○"},
-		{"T7 docs", "○"},
-	}
-	prev = -1
-	for _, want := range allRows {
-		idx := taskIndex(lines, want.marker)
-		if idx < 0 {
-			t.Fatalf("expected expanded task row %q in view:\n%s", want.marker, view)
+	// assertBefore checks that first is rendered above second.
+	assertBefore := func(t *testing.T, lines []string, view, first, second string) {
+		t.Helper()
+		fi := lineIndex(lines, first)
+		if fi < 0 {
+			t.Fatalf("expected %q in view:\n%s", first, view)
 		}
-		if !strings.Contains(lines[idx], want.icon+" "+want.marker) {
-			t.Fatalf("expected icon %q before %q, got line %q", want.icon, want.marker, lines[idx])
+		si := lineIndex(lines, second)
+		if si < 0 {
+			t.Fatalf("expected %q in view:\n%s", second, view)
 		}
-		if idx <= prev {
-			t.Fatalf("expanded task rows out of order: %q at line %d after %d", want.marker, idx, prev)
+		if fi >= si {
+			t.Fatalf("expected %q (line %d) above %q (line %d):\n%s", first, fi, second, si, view)
 		}
-		prev = idx
-	}
-	if !strings.Contains(view, "showing all · press t to fold") {
-		t.Fatalf("expected 'showing all · press t to fold' hint after expanding:\n%s", view)
-	}
-	if strings.Contains(view, "+3 tasks · press t") {
-		t.Fatalf("did not expect the capping hint while expanded:\n%s", view)
-	}
-	if got := countOccurrences(view, "○"); got != 2 {
-		t.Fatalf("pending rows = %d, want 2:\n%s", got, view)
-	}
-	if got := countOccurrences(view, "✓"); got != 4 {
-		t.Fatalf("done rows = %d, want 4:\n%s", got, view)
 	}
 
-	// ---- 't' again folds back to the capped view ---------------------------
-	m, _ = sendSidebarKey(t, m, sidebarKeyRune('t'))
-	if m.showAllTasks {
-		t.Fatal("expected showAllTasks=false after second t")
-	}
-	lines = checklistLines(m.View())
-	view = strings.Join(lines, "\n")
-
-	for _, hidden := range []string{"T0 scaffold", "T1 collector", "T2 tui"} {
-		if strings.Contains(view, hidden) {
-			t.Fatalf("expected %q hidden again after folding:\n%s", hidden, view)
+	// assertHidden checks that none of the given titles are rendered.
+	assertHidden := func(t *testing.T, view string, titles ...string) {
+		t.Helper()
+		for _, title := range titles {
+			if strings.Contains(view, title) {
+				t.Fatalf("expected %q hidden:\n%s", title, view)
+			}
 		}
 	}
-	if !strings.Contains(view, "+3 tasks · press t") {
-		t.Fatalf("expected the capping hint to return after folding:\n%s", view)
-	}
-	if strings.Contains(view, "showing all") {
-		t.Fatalf("did not expect 'showing all' after folding back:\n%s", view)
-	}
-	if got := countOccurrences(view, "○"); got != 2 {
-		t.Fatalf("folded pending rows = %d, want 2:\n%s", got, view)
-	}
+
+	t.Run("mixed_done_and_open", func(t *testing.T) {
+		m := Model{
+			opts:  TUIOptions{NoColor: true},
+			width: width,
+			snap: Snapshot{
+				ProjectName: "proj",
+				Branch:      "main",
+				RDDEnabled:  true,
+				Tasks: TasksSection{
+					Done:    4,
+					Total:   8,
+					Blocked: 1,
+					Items: []TaskEntry{
+						{ID: 0, Title: "T0 scaffold", Status: "done"},
+						{ID: 1, Title: "T1 collector", Status: "done"},
+						{ID: 2, Title: "T2 tui", Status: "done"},
+						{ID: 3, Title: "T3 cli", Status: "done"},
+						{ID: 4, Title: "T4 checklist", Status: "in_progress"},
+						{ID: 5, Title: "T5 rdd gate", Status: "blocked"},
+						{ID: 6, Title: "T6 verify", Status: "pending"},
+						{ID: 7, Title: "T7 docs", Status: "pending"},
+					},
+					RDDLabel: "RDD on",
+				},
+			},
+		}
+
+		if m.showAllTasks {
+			t.Fatal("expected showAllTasks=false by default")
+		}
+
+		// ---- Default: done work is folded, open work stays visible ---------
+		lines, view := renderModel(t, m)
+		assertBefore(t, lines, view, "✓ 4 done · press t", "● T4 checklist")
+		assertRows(t, lines, view, []taskRow{
+			{"T4 checklist", "●"},
+			{"T5 rdd gate", "!"},
+			{"T6 verify", "○"},
+			{"T7 docs", "○"},
+		})
+		assertHidden(t, view, "T0 scaffold", "T1 collector", "T2 tui", "T3 cli")
+		for _, want := range []string{"rdd      on", "4/8"} {
+			if !strings.Contains(view, want) {
+				t.Fatalf("expected %q in default view:\n%s", want, view)
+			}
+		}
+		if strings.Contains(view, "showing all") {
+			t.Fatalf("did not expect 'showing all' before pressing t:\n%s", view)
+		}
+		if got := countOccurrences(view, "✓"); got != 1 {
+			t.Fatalf("done icon rows = %d, want 1 (only the fold line):\n%s", got, view)
+		}
+		if got := countOccurrences(view, "○"); got != 2 {
+			t.Fatalf("pending rows = %d, want 2:\n%s", got, view)
+		}
+
+		// ---- 't' expands every task ---------------------------------------
+		m, _ = sendSidebarKey(t, m, sidebarKeyRune('t'))
+		if !m.showAllTasks {
+			t.Fatal("expected showAllTasks=true after pressing t")
+		}
+		lines, view = renderModel(t, m)
+		assertRows(t, lines, view, []taskRow{
+			{"T0 scaffold", "✓"},
+			{"T1 collector", "✓"},
+			{"T2 tui", "✓"},
+			{"T3 cli", "✓"},
+			{"T4 checklist", "●"},
+			{"T5 rdd gate", "!"},
+			{"T6 verify", "○"},
+			{"T7 docs", "○"},
+		})
+		if !strings.Contains(view, "showing all · press t to fold") {
+			t.Fatalf("expected 'showing all · press t to fold' hint after expanding:\n%s", view)
+		}
+		if strings.Contains(view, "4 done · press t") {
+			t.Fatalf("did not expect the folded-done hint while expanded:\n%s", view)
+		}
+
+		// ---- 't' again folds back to the open-only view --------------------
+		m, _ = sendSidebarKey(t, m, sidebarKeyRune('t'))
+		if m.showAllTasks {
+			t.Fatal("expected showAllTasks=false after second t")
+		}
+		lines, view = renderModel(t, m)
+		assertBefore(t, lines, view, "✓ 4 done · press t", "● T4 checklist")
+		assertRows(t, lines, view, []taskRow{
+			{"T4 checklist", "●"},
+			{"T5 rdd gate", "!"},
+			{"T6 verify", "○"},
+			{"T7 docs", "○"},
+		})
+		assertHidden(t, view, "T0 scaffold", "T1 collector", "T2 tui", "T3 cli")
+		if strings.Contains(view, "showing all") {
+			t.Fatalf("did not expect 'showing all' after folding back:\n%s", view)
+		}
+	})
+
+	t.Run("all_done_keeps_only_latest", func(t *testing.T) {
+		m := Model{
+			opts:  TUIOptions{NoColor: true},
+			width: width,
+			snap: Snapshot{
+				ProjectName: "proj",
+				Branch:      "main",
+				RDDEnabled:  true,
+				Tasks: TasksSection{
+					Done:  7,
+					Total: 7,
+					Items: []TaskEntry{
+						{ID: 0, Title: "T0 scaffold", Status: "done"},
+						{ID: 1, Title: "T1 collector", Status: "done"},
+						{ID: 2, Title: "T2 tui", Status: "done"},
+						{ID: 3, Title: "T3 cli", Status: "done"},
+						{ID: 4, Title: "T4 verify", Status: "done"},
+						{ID: 5, Title: "T5 docs", Status: "done"},
+						{ID: 6, Title: "T6 latest", Status: "done"},
+					},
+					RDDLabel: "RDD ✓ burned",
+				},
+			},
+		}
+
+		// ---- Default: only the most recent done task survives --------------
+		lines, view := renderModel(t, m)
+		assertBefore(t, lines, view, "✓ 6 earlier done · press t", "✓ T6 latest")
+		assertRows(t, lines, view, []taskRow{{"T6 latest", "✓"}})
+		assertHidden(t, view, "T0 scaffold", "T1 collector", "T2 tui", "T3 cli", "T4 verify", "T5 docs")
+		if strings.Contains(view, "showing all") {
+			t.Fatalf("did not expect 'showing all' before pressing t:\n%s", view)
+		}
+
+		// ---- 't' expands the whole done list ------------------------------
+		m, _ = sendSidebarKey(t, m, sidebarKeyRune('t'))
+		if !m.showAllTasks {
+			t.Fatal("expected showAllTasks=true after pressing t")
+		}
+		lines, view = renderModel(t, m)
+		assertRows(t, lines, view, []taskRow{
+			{"T0 scaffold", "✓"},
+			{"T1 collector", "✓"},
+			{"T2 tui", "✓"},
+			{"T3 cli", "✓"},
+			{"T4 verify", "✓"},
+			{"T5 docs", "✓"},
+			{"T6 latest", "✓"},
+		})
+		if !strings.Contains(view, "showing all · press t to fold") {
+			t.Fatalf("expected 'showing all · press t to fold' hint after expanding:\n%s", view)
+		}
+		if strings.Contains(view, "earlier done") {
+			t.Fatalf("did not expect the earlier-done fold hint while expanded:\n%s", view)
+		}
+	})
+
+	t.Run("more_than_five_open_tasks", func(t *testing.T) {
+		m := Model{
+			opts:  TUIOptions{NoColor: true},
+			width: width,
+			snap: Snapshot{
+				ProjectName: "proj",
+				Branch:      "main",
+				RDDEnabled:  true,
+				Tasks: TasksSection{
+					Done:    2,
+					Total:   8,
+					Blocked: 1,
+					Items: []TaskEntry{
+						{ID: 0, Title: "T0 scaffold", Status: "done"},
+						{ID: 1, Title: "T1 collector", Status: "done"},
+						{ID: 2, Title: "T2 checklist", Status: "in_progress"},
+						{ID: 3, Title: "T3 rdd gate", Status: "blocked"},
+						{ID: 4, Title: "T4 verify", Status: "pending"},
+						{ID: 5, Title: "T5 docs", Status: "pending"},
+						{ID: 6, Title: "T6 polish", Status: "pending"},
+						{ID: 7, Title: "T7 release", Status: "pending"},
+					},
+					RDDLabel: "RDD on",
+				},
+			},
+		}
+
+		// ---- Default: 5 prioritized open rows, done and overflow folded ----
+		lines, view := renderModel(t, m)
+		assertBefore(t, lines, view, "✓ 2 done · press t", "● T2 checklist")
+		assertRows(t, lines, view, []taskRow{
+			{"T2 checklist", "●"},
+			{"T3 rdd gate", "!"},
+			{"T4 verify", "○"},
+			{"T5 docs", "○"},
+			{"T6 polish", "○"},
+		})
+		assertBefore(t, lines, view, "○ T6 polish", "+1 more · press t")
+		assertHidden(t, view, "T0 scaffold", "T1 collector", "T7 release")
+		if strings.Contains(view, "showing all") {
+			t.Fatalf("did not expect 'showing all' before pressing t:\n%s", view)
+		}
+		if got := countOccurrences(view, "✓"); got != 1 {
+			t.Fatalf("done icon rows = %d, want 1 (only the fold line):\n%s", got, view)
+		}
+	})
 }
 
 // TestSidebarViewHeightTwoTrailingNewline guards rel-5: every View() branch ends

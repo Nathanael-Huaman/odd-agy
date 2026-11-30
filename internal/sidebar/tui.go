@@ -828,50 +828,79 @@ func (m Model) renderChangesSection(w, innerW int) string {
 	return m.renderSectionBlock(secChanges, badge, badgeStyle, rows, w, innerW)
 }
 
-// selectVisibleTasks returns up to limit items for checklist rendering,
-// prioritizing active work while preserving original chronological order.
-func selectVisibleTasks(items []TaskEntry, limit int, showAll bool) []TaskEntry {
-	if showAll || len(items) <= limit || limit <= 0 {
-		return items
+// visibleTasksView is the result of auto-collapsing completed/older tasks: the
+// rows to render plus how many done/open tasks were folded away.
+type visibleTasksView struct {
+	items      []TaskEntry
+	hiddenDone int
+	hiddenOpen int
+}
+
+// selectVisibleTasks auto-collapses completed/older tasks for checklist
+// rendering. Completed tasks are folded away whenever open work exists, and up
+// to limit open items are selected prioritizing active work while preserving
+// the original chronological order.
+func selectVisibleTasks(items []TaskEntry, limit int, showAll bool) visibleTasksView {
+	if showAll || limit <= 0 {
+		return visibleTasksView{items: items}
 	}
 
-	selected := make([]bool, len(items))
-	count := 0
+	openCount := 0
+	doneCount := 0
+	for _, it := range items {
+		if it.Status == "done" {
+			doneCount++
+		} else {
+			openCount++
+		}
+	}
 
-	mark := func(pred func(string) bool) {
+	if openCount > 0 {
+		selected := make([]bool, len(items))
+		count := 0
+
+		mark := func(pred func(string) bool) {
+			for i, it := range items {
+				if count >= limit {
+					return
+				}
+				if selected[i] {
+					continue
+				}
+				if pred(it.Status) {
+					selected[i] = true
+					count++
+				}
+			}
+		}
+
+		mark(func(s string) bool { return s == "in_progress" })
+		mark(func(s string) bool { return s == "blocked" })
+		mark(func(s string) bool { return s != "done" && s != "in_progress" && s != "blocked" })
+
+		out := make([]TaskEntry, 0, limit)
 		for i, it := range items {
-			if count >= limit {
-				return
-			}
 			if selected[i] {
-				continue
+				out = append(out, it)
 			}
-			if pred(it.Status) {
-				selected[i] = true
-				count++
-			}
+		}
+		return visibleTasksView{
+			items:      out,
+			hiddenDone: doneCount,
+			hiddenOpen: openCount - len(out),
 		}
 	}
 
-	mark(func(s string) bool { return s == "in_progress" })
-	mark(func(s string) bool { return s == "blocked" })
-	mark(func(s string) bool { return s != "done" && s != "in_progress" && s != "blocked" })
-	// Fill remaining slots with the most recent done items.
-	for i := len(items) - 1; i >= 0 && count < limit; i-- {
-		if selected[i] || items[i].Status != "done" {
-			continue
+	if doneCount > 0 {
+		// All tasks are done: keep only the most recent one visible and fold
+		// every earlier completed task.
+		return visibleTasksView{
+			items:      items[len(items)-1:],
+			hiddenDone: doneCount - 1,
 		}
-		selected[i] = true
-		count++
 	}
 
-	out := make([]TaskEntry, 0, limit)
-	for i, it := range items {
-		if selected[i] {
-			out = append(out, it)
-		}
-	}
-	return out
+	return visibleTasksView{}
 }
 
 func (m Model) renderTasksSection(w, innerW int) string {
@@ -913,9 +942,20 @@ func (m Model) renderTasksSection(w, innerW int) string {
 	// Row 1: tasks (live checklist when items are present, else a summary).
 	var rows []string
 	if len(tk.Items) > 0 {
-		visible := selectVisibleTasks(tk.Items, maxVisibleTasks, m.showAllTasks)
+		view := selectVisibleTasks(tk.Items, maxVisibleTasks, m.showAllTasks)
 		availTitle := innerW - 2
-		for _, it := range visible {
+
+		// Top folded line: completed tasks collapsed away.
+		if !m.showAllTasks && view.hiddenDone > 0 {
+			label := fmt.Sprintf("%d done · press t", view.hiddenDone)
+			if len(view.items) == 1 && view.items[0].Status == "done" {
+				label = fmt.Sprintf("%d earlier done · press t", view.hiddenDone)
+			}
+			rows = append(rows, m.style(gentlePalette.green, "✓")+" "+
+				m.style(gentlePalette.muted, truncatePlainCells(label, innerW-2)))
+		}
+
+		for _, it := range view.items {
 			title := truncatePlainCells(statusline.SanitizeText(it.Title), availTitle)
 			var icon string
 			var iconStyle, textStyle lipgloss.Style
@@ -931,12 +971,16 @@ func (m Model) renderTasksSection(w, innerW int) string {
 			}
 			rows = append(rows, m.style(iconStyle, icon)+" "+m.style(textStyle, title))
 		}
-		if !m.showAllTasks && len(tk.Items) > len(visible) {
-			hint := fmt.Sprintf("+%d tasks · press t", len(tk.Items)-len(visible))
+
+		if !m.showAllTasks && view.hiddenOpen > 0 {
+			hint := fmt.Sprintf("+%d more · press t", view.hiddenOpen)
 			rows = append(rows, m.style(gentlePalette.muted, truncatePlainCells(hint, innerW)))
-		} else if m.showAllTasks && len(tk.Items) > maxVisibleTasks {
-			hint := "showing all · press t to fold"
-			rows = append(rows, m.style(gentlePalette.muted, truncatePlainCells(hint, innerW)))
+		} else if m.showAllTasks {
+			collapsed := selectVisibleTasks(tk.Items, maxVisibleTasks, false)
+			if collapsed.hiddenDone > 0 || collapsed.hiddenOpen > 0 {
+				hint := "showing all · press t to fold"
+				rows = append(rows, m.style(gentlePalette.muted, truncatePlainCells(hint, innerW)))
+			}
 		}
 	} else if title := statusline.SanitizeText(tk.ActiveTitle); title != "" {
 		trunc := truncatePlainCells(title, innerW-2)
