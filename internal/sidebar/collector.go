@@ -57,6 +57,7 @@ type rawODDConfig struct {
 
 type rawTodoFile struct {
 	Tasks []struct {
+		ID     int    `json:"id"`
 		Title  string `json:"title"`
 		Status string `json:"status"`
 	} `json:"tasks"`
@@ -498,6 +499,11 @@ func collectTasksSection(gitDir, oddRoot string, rddEnabled bool) TasksSection {
 					continue
 				}
 				sec.Total++
+				sec.Items = append(sec.Items, TaskEntry{
+					ID:     t.ID,
+					Title:  statusline.SanitizeText(t.Title),
+					Status: statusline.SanitizeText(t.Status),
+				})
 				switch t.Status {
 				case "done":
 					sec.Done++

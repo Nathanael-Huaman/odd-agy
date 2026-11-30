@@ -78,12 +78,20 @@ type FileChange struct {
 	Deleted int    `json:"deleted"`
 }
 
+// TaskEntry describes a single non-dropped todo item for checklist rendering.
+type TaskEntry struct {
+	ID     int    `json:"id,omitempty"`
+	Title  string `json:"title"`
+	Status string `json:"status"`
+}
+
 // TasksSection summarizes todo progress and the latest RDD review lineage.
 type TasksSection struct {
-	Done          int    `json:"done"`
-	Total         int    `json:"total"`
-	Blocked       int    `json:"blocked"`
-	ActiveTitle   string `json:"activeTitle,omitempty"`
+	Done          int         `json:"done"`
+	Total         int         `json:"total"`
+	Blocked       int         `json:"blocked"`
+	Items         []TaskEntry `json:"items,omitempty"`
+	ActiveTitle   string      `json:"activeTitle,omitempty"`
 	RDDStatus     string `json:"rddStatus,omitempty"`
 	RDDAuthority  string `json:"rddAuthority,omitempty"`
 	RDDRevision   int    `json:"rddRevision,omitempty"`

@@ -22,6 +22,7 @@ const (
 	minSidebarInterval     = 250 * time.Millisecond
 	maxVisibleChanges      = 8
 	maxVisibleModels       = 6
+	maxVisibleTasks        = 5
 
 	// maxRecentFinishedAgents bounds how many finished agents are shown
 	// before the "+N completed · press a" hint appears.
@@ -30,7 +31,7 @@ const (
 	// cause huge allocations or unusable layouts.
 	maxSidebarWidth = 200
 
-	footerHintPlain = "↑↓ · ⏎ fold · 1-5 · a · r · q"
+	footerHintPlain = "↑↓ · ⏎ fold · 1-5 · a/t · r · q"
 )
 
 const (
@@ -86,6 +87,7 @@ type Model struct {
 	tickCount     int
 	collecting    bool
 	showAllAgents bool
+	showAllTasks  bool
 	scrollOffset  int
 }
 
@@ -266,6 +268,9 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			m.ensureCursorVisible()
 		case "a":
 			m.showAllAgents = !m.showAllAgents
+			m.clampScrollOffset()
+		case "t":
+			m.showAllTasks = !m.showAllTasks
 			m.clampScrollOffset()
 		case "r":
 			if !m.collecting {
@@ -823,6 +828,52 @@ func (m Model) renderChangesSection(w, innerW int) string {
 	return m.renderSectionBlock(secChanges, badge, badgeStyle, rows, w, innerW)
 }
 
+// selectVisibleTasks returns up to limit items for checklist rendering,
+// prioritizing active work while preserving original chronological order.
+func selectVisibleTasks(items []TaskEntry, limit int, showAll bool) []TaskEntry {
+	if showAll || len(items) <= limit || limit <= 0 {
+		return items
+	}
+
+	selected := make([]bool, len(items))
+	count := 0
+
+	mark := func(pred func(string) bool) {
+		for i, it := range items {
+			if count >= limit {
+				return
+			}
+			if selected[i] {
+				continue
+			}
+			if pred(it.Status) {
+				selected[i] = true
+				count++
+			}
+		}
+	}
+
+	mark(func(s string) bool { return s == "in_progress" })
+	mark(func(s string) bool { return s == "blocked" })
+	mark(func(s string) bool { return s != "done" && s != "in_progress" && s != "blocked" })
+	// Fill remaining slots with the most recent done items.
+	for i := len(items) - 1; i >= 0 && count < limit; i-- {
+		if selected[i] || items[i].Status != "done" {
+			continue
+		}
+		selected[i] = true
+		count++
+	}
+
+	out := make([]TaskEntry, 0, limit)
+	for i, it := range items {
+		if selected[i] {
+			out = append(out, it)
+		}
+	}
+	return out
+}
+
 func (m Model) renderTasksSection(w, innerW int) string {
 	tk := m.snap.Tasks
 	rddLabel := statusline.SanitizeText(tk.RDDLabel)
@@ -859,9 +910,35 @@ func (m Model) renderTasksSection(w, innerW int) string {
 		}
 	}
 
-	// Row 1: tasks.
+	// Row 1: tasks (live checklist when items are present, else a summary).
 	var rows []string
-	if title := statusline.SanitizeText(tk.ActiveTitle); title != "" {
+	if len(tk.Items) > 0 {
+		visible := selectVisibleTasks(tk.Items, maxVisibleTasks, m.showAllTasks)
+		availTitle := innerW - 2
+		for _, it := range visible {
+			title := truncatePlainCells(statusline.SanitizeText(it.Title), availTitle)
+			var icon string
+			var iconStyle, textStyle lipgloss.Style
+			switch it.Status {
+			case "in_progress":
+				icon, iconStyle, textStyle = "●", gentlePalette.cyan, gentlePalette.text
+			case "blocked":
+				icon, iconStyle, textStyle = "!", gentlePalette.red, gentlePalette.red
+			case "done":
+				icon, iconStyle, textStyle = "✓", gentlePalette.green, gentlePalette.muted
+			default:
+				icon, iconStyle, textStyle = "○", gentlePalette.yellow, gentlePalette.text
+			}
+			rows = append(rows, m.style(iconStyle, icon)+" "+m.style(textStyle, title))
+		}
+		if !m.showAllTasks && len(tk.Items) > len(visible) {
+			hint := fmt.Sprintf("+%d tasks · press t", len(tk.Items)-len(visible))
+			rows = append(rows, m.style(gentlePalette.muted, truncatePlainCells(hint, innerW)))
+		} else if m.showAllTasks && len(tk.Items) > maxVisibleTasks {
+			hint := "showing all · press t to fold"
+			rows = append(rows, m.style(gentlePalette.muted, truncatePlainCells(hint, innerW)))
+		}
+	} else if title := statusline.SanitizeText(tk.ActiveTitle); title != "" {
 		trunc := truncatePlainCells(title, innerW-2)
 		rows = append(rows, m.style(gentlePalette.cyan, "●")+" "+m.style(gentlePalette.text, trunc))
 	} else if tk.Total > 0 && tk.Done == tk.Total {

@@ -451,6 +451,27 @@ func TestCollectFullODDGitWorkspace(t *testing.T) {
 	if snap.Tasks.Done != 1 || snap.Tasks.Total != 3 || snap.Tasks.Blocked != 1 || snap.Tasks.ActiveTitle != "Build sidebar" {
 		t.Fatalf("Tasks = %+v", snap.Tasks)
 	}
+	wantItems := []TaskEntry{
+		{ID: 1, Title: "Spike", Status: "done"},
+		{ID: 2, Title: "Build sidebar", Status: "in_progress"},
+		{ID: 3, Title: "Blocked item", Status: "blocked"},
+	}
+	if len(snap.Tasks.Items) != len(wantItems) {
+		t.Fatalf("len(Tasks.Items) = %d, want %d: %+v", len(snap.Tasks.Items), len(wantItems), snap.Tasks.Items)
+	}
+	for i, want := range wantItems {
+		if snap.Tasks.Items[i] != want {
+			t.Fatalf("Tasks.Items[%d] = %+v, want %+v", i, snap.Tasks.Items[i], want)
+		}
+	}
+	for _, it := range snap.Tasks.Items {
+		if it.Status == "dropped" {
+			t.Fatalf("Tasks.Items must exclude dropped tasks: %+v", it)
+		}
+		if strings.ContainsRune(it.Title, '\x1b') {
+			t.Fatalf("Tasks.Items leaked unsanitized title: %q", it.Title)
+		}
+	}
 	if snap.Tasks.RDDStatus != "approved_pending_ack" || snap.Tasks.RDDAuthority != "approved" ||
 		snap.Tasks.RDDRevision != 2 || snap.Tasks.RDDAdvisories != 2 || snap.Tasks.RDDLabel != "RDD ! ack" {
 		t.Fatalf("RDD fields = %+v", snap.Tasks)

@@ -1013,6 +1013,188 @@ func TestSidebarMouseClickOutsideWidthIgnored(t *testing.T) {
 	}
 }
 
+// TestSidebarTasksChecklistAndToggleAll verifies the live TASKS & RDD checklist
+// rendering: markdown-style status icons (✓ done, ● in_progress, ! blocked,
+// ○ pending), the maxVisibleTasks active-first cap, and the 't' toggle that
+// expands/folds the full non-dropped task list.
+func TestSidebarTasksChecklistAndToggleAll(t *testing.T) {
+	const width = 42
+
+	items := []TaskEntry{
+		{ID: 0, Title: "T0 scaffold", Status: "done"},
+		{ID: 1, Title: "T1 collector", Status: "done"},
+		{ID: 2, Title: "T2 tui", Status: "done"},
+		{ID: 3, Title: "T3 cli", Status: "done"},
+		{ID: 4, Title: "T4 checklist", Status: "in_progress"},
+		{ID: 5, Title: "T5 rdd gate", Status: "blocked"},
+		{ID: 6, Title: "T6 verify", Status: "pending"},
+		{ID: 7, Title: "T7 docs", Status: "pending"},
+	}
+
+	m := Model{
+		opts:  TUIOptions{NoColor: true},
+		width: width,
+		snap: Snapshot{
+			ProjectName: "proj",
+			Branch:      "main",
+			RDDEnabled:  true,
+			Tasks: TasksSection{
+				Done:     4,
+				Total:    8,
+				Blocked:  1,
+				Items:    items,
+				RDDLabel: "RDD on",
+			},
+		},
+	}
+
+	if m.showAllTasks {
+		t.Fatal("expected showAllTasks=false by default")
+	}
+
+	// checklistRows returns the rendered lines of the TASKS & RDD section only,
+	// plus the lines containing task titles in render order.
+	checklistLines := func(view string) []string {
+		t.Helper()
+		var out []string
+		for _, line := range strings.Split(strings.TrimSuffix(view, "\n"), "\n") {
+			if lw := lipgloss.Width(line); lw > width {
+				t.Fatalf("line exceeds width %d (%d): %q", width, lw, line)
+			}
+			if strings.Contains(line, "\x1b[") {
+				t.Fatalf("NoColor View() leaked an ANSI escape: %q", line)
+			}
+			out = append(out, line)
+		}
+		return out
+	}
+
+	// orderedTaskLines returns the lines mentioning each task title, in view order.
+	taskIndex := func(lines []string, marker string) int {
+		t.Helper()
+		for i, line := range lines {
+			if strings.Contains(line, marker) {
+				return i
+			}
+		}
+		return -1
+	}
+
+	// ---- Default (collapsed-to-5) view -------------------------------------
+	lines := checklistLines(m.View())
+	view := strings.Join(lines, "\n")
+
+	// The 5 visible rows: newest done + in_progress + blocked + both pending.
+	wantRows := []struct {
+		marker string
+		icon   string
+	}{
+		{"T3 cli", "✓"},
+		{"T4 checklist", "●"},
+		{"T5 rdd gate", "!"},
+		{"T6 verify", "○"},
+		{"T7 docs", "○"},
+	}
+	prev := -1
+	for _, want := range wantRows {
+		idx := taskIndex(lines, want.marker)
+		if idx < 0 {
+			t.Fatalf("expected task row %q in default view:\n%s", want.marker, view)
+		}
+		if !strings.Contains(lines[idx], want.icon+" "+want.marker) {
+			t.Fatalf("expected icon %q before %q, got line %q", want.icon, want.marker, lines[idx])
+		}
+		if idx <= prev {
+			t.Fatalf("task rows out of chronological order: %q at line %d after %d", want.marker, idx, prev)
+		}
+		prev = idx
+	}
+	for _, hidden := range []string{"T0 scaffold", "T1 collector", "T2 tui"} {
+		if strings.Contains(view, hidden) {
+			t.Fatalf("expected %q hidden in capped view:\n%s", hidden, view)
+		}
+	}
+	for _, want := range []string{"+3 tasks · press t", "rdd      on", "4/8"} {
+		if !strings.Contains(view, want) {
+			t.Fatalf("expected %q in default view:\n%s", want, view)
+		}
+	}
+	if strings.Contains(view, "showing all") {
+		t.Fatalf("did not expect 'showing all' before pressing t:\n%s", view)
+	}
+
+	// ---- 't' expands every non-dropped task --------------------------------
+	m, _ = sendSidebarKey(t, m, sidebarKeyRune('t'))
+	if !m.showAllTasks {
+		t.Fatal("expected showAllTasks=true after pressing t")
+	}
+	lines = checklistLines(m.View())
+	view = strings.Join(lines, "\n")
+
+	allRows := []struct {
+		marker string
+		icon   string
+	}{
+		{"T0 scaffold", "✓"},
+		{"T1 collector", "✓"},
+		{"T2 tui", "✓"},
+		{"T3 cli", "✓"},
+		{"T4 checklist", "●"},
+		{"T5 rdd gate", "!"},
+		{"T6 verify", "○"},
+		{"T7 docs", "○"},
+	}
+	prev = -1
+	for _, want := range allRows {
+		idx := taskIndex(lines, want.marker)
+		if idx < 0 {
+			t.Fatalf("expected expanded task row %q in view:\n%s", want.marker, view)
+		}
+		if !strings.Contains(lines[idx], want.icon+" "+want.marker) {
+			t.Fatalf("expected icon %q before %q, got line %q", want.icon, want.marker, lines[idx])
+		}
+		if idx <= prev {
+			t.Fatalf("expanded task rows out of order: %q at line %d after %d", want.marker, idx, prev)
+		}
+		prev = idx
+	}
+	if !strings.Contains(view, "showing all · press t to fold") {
+		t.Fatalf("expected 'showing all · press t to fold' hint after expanding:\n%s", view)
+	}
+	if strings.Contains(view, "+3 tasks · press t") {
+		t.Fatalf("did not expect the capping hint while expanded:\n%s", view)
+	}
+	if got := countOccurrences(view, "○"); got != 2 {
+		t.Fatalf("pending rows = %d, want 2:\n%s", got, view)
+	}
+	if got := countOccurrences(view, "✓"); got != 4 {
+		t.Fatalf("done rows = %d, want 4:\n%s", got, view)
+	}
+
+	// ---- 't' again folds back to the capped view ---------------------------
+	m, _ = sendSidebarKey(t, m, sidebarKeyRune('t'))
+	if m.showAllTasks {
+		t.Fatal("expected showAllTasks=false after second t")
+	}
+	lines = checklistLines(m.View())
+	view = strings.Join(lines, "\n")
+
+	for _, hidden := range []string{"T0 scaffold", "T1 collector", "T2 tui"} {
+		if strings.Contains(view, hidden) {
+			t.Fatalf("expected %q hidden again after folding:\n%s", hidden, view)
+		}
+	}
+	if !strings.Contains(view, "+3 tasks · press t") {
+		t.Fatalf("expected the capping hint to return after folding:\n%s", view)
+	}
+	if strings.Contains(view, "showing all") {
+		t.Fatalf("did not expect 'showing all' after folding back:\n%s", view)
+	}
+	if got := countOccurrences(view, "○"); got != 2 {
+		t.Fatalf("folded pending rows = %d, want 2:\n%s", got, view)
+	}
+}
+
 // TestSidebarViewHeightTwoTrailingNewline guards rel-5: every View() branch ends
 // with exactly one trailing newline.
 func TestSidebarViewHeightTwo(t *testing.T) {
