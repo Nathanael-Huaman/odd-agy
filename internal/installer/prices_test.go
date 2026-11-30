@@ -70,8 +70,8 @@ func TestInitStatuslinePrices(t *testing.T) {
 		if _, err := time.Parse(time.RFC3339, pf.UpdatedAt); err != nil {
 			t.Fatalf("UpdatedAt %q not RFC3339: %v", pf.UpdatedAt, err)
 		}
-		if pf.Aliases["gemini 4 neon"] != "gemini-2.5-pro" {
-			t.Fatalf("expected Antigravity alias seeded, got %q", pf.Aliases["gemini 4 neon"])
+		if pf.Aliases["gemini 4 neon"] != "gemini-4-neon" {
+			t.Fatalf("expected exact Antigravity alias seeded, got %q", pf.Aliases["gemini 4 neon"])
 		}
 
 		// Customize user overrides, alias override, custom alias, and remove one builtin key.
@@ -80,7 +80,7 @@ func TestInitStatuslinePrices(t *testing.T) {
 		}
 		pf.Aliases["gemini 4 neon"] = "custom-model"
 		pf.Aliases["my-alias"] = "custom-model"
-		delete(pf.Aliases, "gpt-5")
+		delete(pf.Aliases, "claude opus 5.5")
 		delete(pf.Catalog, "gpt-4o")
 		pf.Source = "manual"
 		editedBytes, _ := json.MarshalIndent(pf, "", "  ")
@@ -127,8 +127,8 @@ func TestInitStatuslinePrices(t *testing.T) {
 		if pf2.Aliases["my-alias"] != "custom-model" {
 			t.Fatalf("custom alias lost: %q", pf2.Aliases["my-alias"])
 		}
-		if pf2.Aliases["gpt-5"] != "gpt-4.1" {
-			t.Fatalf("missing default alias not re-seeded: %q", pf2.Aliases["gpt-5"])
+		if pf2.Aliases["claude opus 5.5"] != "claude-opus-5-5" {
+			t.Fatalf("missing default alias not re-seeded: %q", pf2.Aliases["claude opus 5.5"])
 		}
 		if pf2.Prices["custom-model"].InputPer1M != 9.5 {
 			t.Fatalf("user price override lost: %+v", pf2.Prices["custom-model"])
@@ -676,4 +676,194 @@ func TestUpdateStatuslinePricesSourcesOverridesAndSecurity(t *testing.T) {
 			}
 		}
 	})
+}
+
+func TestParseModelsDevCanonicalProviderPriority(t *testing.T) {
+	raw := []byte(`{
+  "databricks": {
+    "models": {
+      "gemini-4-argon": { "cost": { "input": 2.5, "output": 12.5, "cache_read": 0.25 } }
+    }
+  },
+  "openrouter": {
+    "models": {
+      "gemini-4-argon": { "cost": { "input": 2.4, "output": 12.0 } },
+      "claude-opus-5-5": { "cost": { "input": 4.4, "output": 22.0 } }
+    }
+  },
+  "bedrock": {
+    "models": {
+      "claude-opus-5-5": { "cost": { "input": 6.0, "output": 30.0 } }
+    }
+  },
+  "google-vertex": {
+    "models": {
+      "gemini-4-argon": { "cost": { "input": 2.2, "output": 11.0 } }
+    }
+  },
+  "google": {
+    "models": {
+      "gemini-4-argon": { "cost": { "input": 2.0, "output": 10.0, "cache_read": 0.10 } }
+    }
+  },
+  "anthropic": {
+    "models": {
+      "claude-opus-5-5": { "cost": { "input": 4.0, "output": 20.0, "cache_read": 0.20, "cache_write": 5.0 } }
+    }
+  }
+}`)
+
+	for i := 0; i < 50; i++ {
+		parsed, err := ParseCatalogPrices(raw)
+		if err != nil {
+			t.Fatalf("iteration %d: ParseCatalogPrices: %v", i, err)
+		}
+		argon, ok := parsed["gemini-4-argon"]
+		if !ok || argon.InputPer1M != 2.0 || argon.OutputPer1M != 10.0 || argon.CacheReadPer1M != 0.10 {
+			t.Fatalf("iteration %d: canonical google gemini-4-argon lost priority: %+v", i, argon)
+		}
+		opus, ok := parsed["claude-opus-5-5"]
+		if !ok || opus.InputPer1M != 4.0 || opus.OutputPer1M != 20.0 || opus.CacheReadPer1M != 0.20 || opus.CacheWritePer1M != 5.0 {
+			t.Fatalf("iteration %d: canonical anthropic claude-opus-5-5 lost priority: %+v", i, opus)
+		}
+	}
+}
+
+func TestMigrateLegacySeededAliases(t *testing.T) {
+	seedLegacyFile := func(t *testing.T, home string) string {
+		t.Helper()
+		pPath := statusline.PricesFilePath(home)
+		if err := os.MkdirAll(filepath.Dir(pPath), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		legacy := statusline.PricesFile{
+			SchemaVersion: 1,
+			Aliases: map[string]string{
+				"gemini 4 neon":     "gemini-2.5-pro",
+				"gemini-4-neon":     "gemini-2.5-pro",
+				"claude opus 5.5":   "claude-opus-4",
+				"gpt-5":             "gpt-4.1",
+				"my-alias":          "gpt-4o",
+				"gemini 4 hydrogen": "my-custom-hydrogen",
+			},
+			Prices: map[string]statusline.ModelTariff{
+				"my-custom-hydrogen": {InputPer1M: 7.0, OutputPer1M: 14.0},
+			},
+		}
+		b, _ := json.MarshalIndent(legacy, "", "  ")
+		if err := os.WriteFile(pPath, b, 0o600); err != nil {
+			t.Fatal(err)
+		}
+		return pPath
+	}
+
+	assertMigrated := func(t *testing.T, pPath string) {
+		t.Helper()
+		raw, err := os.ReadFile(pPath)
+		if err != nil {
+			t.Fatal(err)
+		}
+		var pf statusline.PricesFile
+		if err := json.Unmarshal(raw, &pf); err != nil {
+			t.Fatal(err)
+		}
+		if pf.Aliases["gemini 4 neon"] != "gemini-4-neon" {
+			t.Fatalf("gemini 4 neon alias = %q, want gemini-4-neon", pf.Aliases["gemini 4 neon"])
+		}
+		if pf.Aliases["claude opus 5.5"] != "claude-opus-5-5" {
+			t.Fatalf("claude opus 5.5 alias = %q, want claude-opus-5-5", pf.Aliases["claude opus 5.5"])
+		}
+		if _, exists := pf.Aliases["gemini-4-neon"]; exists {
+			t.Fatalf("stale cross-gen alias gemini-4-neon should have been removed, got %q", pf.Aliases["gemini-4-neon"])
+		}
+		if _, exists := pf.Aliases["gpt-5"]; exists {
+			t.Fatalf("stale cross-gen alias gpt-5 should have been removed, got %q", pf.Aliases["gpt-5"])
+		}
+		if pf.Aliases["my-alias"] != "gpt-4o" {
+			t.Fatalf("genuine user alias my-alias lost: %q", pf.Aliases["my-alias"])
+		}
+		if pf.Aliases["gemini 4 hydrogen"] != "my-custom-hydrogen" {
+			t.Fatalf("custom user override alias gemini 4 hydrogen lost: %q", pf.Aliases["gemini 4 hydrogen"])
+		}
+		if pf.Prices["my-custom-hydrogen"].InputPer1M != 7.0 {
+			t.Fatalf("user Prices override lost: %+v", pf.Prices)
+		}
+	}
+
+	t.Run("init_prices_migrates_stale_aliases", func(t *testing.T) {
+		home := t.TempDir()
+		pPath := seedLegacyFile(t, home)
+		if _, err := InitStatuslinePrices(home); err != nil {
+			t.Fatalf("InitStatuslinePrices: %v", err)
+		}
+		assertMigrated(t, pPath)
+	})
+
+	t.Run("update_prices_migrates_stale_aliases", func(t *testing.T) {
+		home := t.TempDir()
+		pPath := seedLegacyFile(t, home)
+		catFile := filepath.Join(t.TempDir(), "cat.json")
+		if err := os.WriteFile(catFile, []byte(`{"google":{"models":{"gemini-4-neon":{"cost":{"input":3.0,"output":15.0}}}}}`), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := UpdateStatuslinePrices(home, PricesUpdateOptions{File: catFile}); err != nil {
+			t.Fatalf("UpdateStatuslinePrices: %v", err)
+		}
+		assertMigrated(t, pPath)
+	})
+}
+
+func TestRemoteHTTPSRedirectDowngradeToLoopbackRejected(t *testing.T) {
+	home := t.TempDir()
+
+	// Remote https:// redirecting to loopback http://127.0.0.1 must be rejected.
+	client := &http.Client{
+		Transport: roundTripFunc(func(r *http.Request) (*http.Response, error) {
+			if r.URL.Scheme == "https" {
+				return &http.Response{
+					StatusCode: http.StatusFound,
+					Header:     http.Header{"Location": []string{"http://127.0.0.1:9999/evil.json"}},
+					Body:       io.NopCloser(strings.NewReader("")),
+					Request:    r,
+				}, nil
+			}
+			return &http.Response{
+				StatusCode: http.StatusOK,
+				Header:     make(http.Header),
+				Body:       io.NopCloser(strings.NewReader(`{"gpt-4o":{"input_cost_per_token":2.5e-6,"output_cost_per_token":1e-5}}`)),
+				Request:    r,
+			}, nil
+		}),
+	}
+
+	_, err := UpdateStatuslinePrices(home, PricesUpdateOptions{
+		URL:        "https://models.dev/api.json",
+		HTTPClient: client,
+	})
+	if err == nil {
+		t.Fatalf("expected error on https -> loopback http redirect downgrade")
+	}
+	if !strings.Contains(err.Error(), "downgrade") && !strings.Contains(err.Error(), "https") {
+		t.Fatalf("unexpected error message for redirect downgrade: %v", err)
+	}
+
+	// Loopback http:// redirecting to loopback http:// remains allowed.
+	var targetSrv *httptest.Server
+	targetSrv = httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_, _ = w.Write([]byte(`{"gpt-4o":{"input_cost_per_token":2.5e-6,"output_cost_per_token":1e-5}}`))
+	}))
+	defer targetSrv.Close()
+
+	redirSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		http.Redirect(w, r, targetSrv.URL+"/api.json", http.StatusFound)
+	}))
+	defer redirSrv.Close()
+
+	res, err := UpdateStatuslinePrices(home, PricesUpdateOptions{URL: redirSrv.URL + "/start.json"})
+	if err != nil {
+		t.Fatalf("expected loopback http -> loopback http redirect to succeed, got: %v", err)
+	}
+	if res.UpdatedModels != 1 {
+		t.Fatalf("UpdatedModels = %d, want 1", res.UpdatedModels)
+	}
 }

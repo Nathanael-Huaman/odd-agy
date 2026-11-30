@@ -717,7 +717,7 @@ func TestContextWindowPercentageAndColors(t *testing.T) {
 			},
 		})
 		outNonODD := Render([]byte(stdinNonODD), Options{NoColor: true, PricingHomeDir: t.TempDir()})
-		wantNonODD := "⎇ feat/x · Gemini 4 Neon (High) · ctx 55% · ~$0.23"
+		wantNonODD := "⎇ feat/x · Gemini 4 Neon (High) · ctx 55% · ~$0.45"
 		if outNonODD != wantNonODD {
 			t.Fatalf("non-ODD order = %q, want %q", outNonODD, wantNonODD)
 		}
@@ -740,7 +740,7 @@ func TestCostAuthoritativeEstimatedAndTokenFallback(t *testing.T) {
 		t.Fatalf("estimated cost = %q, want suffix ~$0.42", got)
 	}
 
-	// Sub-cent estimated cost -> ~$0.0045
+	// Sub-cent estimated cost -> ~$0.0090
 	stdinSubCent := mustJSON(t, map[string]any{
 		"cwd": root,
 		"model": map[string]any{
@@ -754,9 +754,9 @@ func TestCostAuthoritativeEstimatedAndTokenFallback(t *testing.T) {
 			"used_percentage":     1,
 		},
 	})
-	// 2000 * 1.25 / 1M + 200 * 10.00 / 1M = 0.0025 + 0.0020 = 0.0045
-	if got := Render([]byte(stdinSubCent), Options{NoColor: true, PricingHomeDir: home}); !strings.HasSuffix(got, "· ctx 1% · ~$0.0045") {
-		t.Fatalf("ODD Ultra sub-cent estimated cost = %q, want suffix '· ctx 1%% · ~$0.0045'", got)
+	// 2000 * 3.00 / 1M + 200 * 15.00 / 1M = 0.0060 + 0.0030 = 0.0090
+	if got := Render([]byte(stdinSubCent), Options{NoColor: true, PricingHomeDir: home}); !strings.HasSuffix(got, "· ctx 1% · ~$0.0090") {
+		t.Fatalf("ODD Ultra sub-cent estimated cost = %q, want suffix '· ctx 1%% · ~$0.0090'", got)
 	}
 
 	// Negative cost is ignored and does not emit negative USD.
@@ -878,7 +878,7 @@ func TestPricesFileOverridesAliasesCyclesSymlinksAndCorrupt(t *testing.T) {
 			},
 			Prices: map[string]ModelTariff{
 				"custom-model":  {InputPer1M: 10.0, OutputPer1M: 20.0},
-				"gemini-2.5-pro": {InputPer1M: 99.0, OutputPer1M: 99.0},
+				"gemini-4-neon": {InputPer1M: 99.0, OutputPer1M: 99.0},
 				"bad-neg":       {InputPer1M: -5.0, OutputPer1M: 1.0},
 			},
 			Catalog: map[string]ModelTariff{
@@ -1031,6 +1031,174 @@ func TestCostEstimationPerformanceUnder50ms(t *testing.T) {
 	if avg >= 50*time.Millisecond {
 		t.Fatalf("average render with cost estimation took %v, expected < 50ms", avg)
 	}
+}
+
+func TestResolveModelPriceExactAndPrecedence(t *testing.T) {
+	home := t.TempDir()
+
+	t.Run("exact_first_party_models_and_effort_suffixes", func(t *testing.T) {
+		cases := []struct {
+			name        string
+			model       ModelInfo
+			wantKey     string
+			wantIn      float64
+			wantOut     float64
+			wantCacheRd float64
+		}{
+			{
+				name:        "gemini_4_neon_display",
+				model:       ModelInfo{DisplayName: "Gemini 4 Neon (High)"},
+				wantKey:     "gemini-4-neon",
+				wantIn:      3.00,
+				wantOut:     15.00,
+				wantCacheRd: 0.15,
+			},
+			{
+				name:        "gemini_4_neon_id_with_effort",
+				model:       ModelInfo{ID: "gemini-4-neon-high"},
+				wantKey:     "gemini-4-neon",
+				wantIn:      3.00,
+				wantOut:     15.00,
+				wantCacheRd: 0.15,
+			},
+			{
+				name:        "gemini_4_hydrogen_display",
+				model:       ModelInfo{DisplayName: "Gemini 4 Hydrogen (High)"},
+				wantKey:     "gemini-4-hydrogen",
+				wantIn:      1.50,
+				wantOut:     7.50,
+				wantCacheRd: 0.075,
+			},
+			{
+				name:        "gemini_4_argon_display",
+				model:       ModelInfo{DisplayName: "Gemini 4 Argon (Medium)"},
+				wantKey:     "gemini-4-argon",
+				wantIn:      2.00,
+				wantOut:     10.00,
+				wantCacheRd: 0.10,
+			},
+			{
+				name:        "claude_opus_5_5_display",
+				model:       ModelInfo{DisplayName: "Claude Opus 5.5 (High)"},
+				wantKey:     "claude-opus-5-5",
+				wantIn:      4.00,
+				wantOut:     20.00,
+				wantCacheRd: 0.20,
+			},
+			{
+				name:        "claude_opus_5_5_id_with_effort",
+				model:       ModelInfo{ID: "claude-opus-5-5-medium"},
+				wantKey:     "claude-opus-5-5",
+				wantIn:      4.00,
+				wantOut:     20.00,
+				wantCacheRd: 0.20,
+			},
+			{
+				name:        "deepseek_v4_pro",
+				model:       ModelInfo{DisplayName: "DeepSeek V4 Pro"},
+				wantKey:     "deepseek-v4-pro",
+				wantIn:      0.66,
+				wantOut:     1.98,
+				wantCacheRd: 0.022,
+			},
+			{
+				name:        "provider_prefix_and_effort",
+				model:       ModelInfo{ID: "ag/gemini-4-neon-xhigh"},
+				wantKey:     "gemini-4-neon",
+				wantIn:      3.00,
+				wantOut:     15.00,
+				wantCacheRd: 0.15,
+			},
+			{
+				name:        "hyphen_to_dot_gpt_5_6",
+				model:       ModelInfo{ID: "gpt-5-6"},
+				wantKey:     "gpt-5.6",
+				wantIn:      4.00,
+				wantOut:     20.00,
+				wantCacheRd: 0.40,
+			},
+			{
+				name:        "gemini_3_8_flash_low",
+				model:       ModelInfo{ID: "gemini-3.8-flash-low"},
+				wantKey:     "gemini-3.8-flash",
+				wantIn:      0.75,
+				wantOut:     3.75,
+				wantCacheRd: 0.075,
+			},
+		}
+
+		for _, tc := range cases {
+			t.Run(tc.name, func(t *testing.T) {
+				rp, ok := ResolveModelPrice(&tc.model, home)
+				if !ok {
+					t.Fatalf("ResolveModelPrice(%+v) returned ok=false, want true", tc.model)
+				}
+				if rp.ModelKey != tc.wantKey || rp.Source != "builtin" {
+					t.Fatalf("ResolveModelPrice(%+v) = (key=%q, source=%q), want (%q, builtin)", tc.model, rp.ModelKey, rp.Source, tc.wantKey)
+				}
+				if rp.Tariff.InputPer1M != tc.wantIn || rp.Tariff.OutputPer1M != tc.wantOut || rp.Tariff.CacheReadPer1M != tc.wantCacheRd {
+					t.Fatalf("ResolveModelPrice(%+v) tariff = %+v, want (%v, %v, %v)", tc.model, rp.Tariff, tc.wantIn, tc.wantOut, tc.wantCacheRd)
+				}
+			})
+		}
+	})
+
+	t.Run("unknown_models_never_fall_back_to_older_generation", func(t *testing.T) {
+		for _, raw := range []string{"gemini-9-ultra", "gemini-4-neon-ultra", "claude-opus-9", "gpt-99"} {
+			if rp, ok := ResolveModelPrice(&ModelInfo{ID: raw, DisplayName: raw}, home); ok {
+				t.Fatalf("unknown model %q unexpectedly matched %+v", raw, rp)
+			}
+		}
+	})
+
+	t.Run("override_beats_catalog_and_builtin", func(t *testing.T) {
+		customHome := t.TempDir()
+		pPath := PricesFilePath(customHome)
+		if err := os.MkdirAll(filepath.Dir(pPath), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		pf := PricesFile{
+			SchemaVersion: 1,
+			Aliases: map[string]string{
+				"my-neon": "gemini-4-neon",
+			},
+			Prices: map[string]ModelTariff{
+				"gemini-4-neon": {InputPer1M: 9.0, OutputPer1M: 45.0},
+			},
+			Catalog: map[string]ModelTariff{
+				"gemini-4-neon":  {InputPer1M: 3.5, OutputPer1M: 17.5},
+				"gemini-4-argon": {InputPer1M: 2.1, OutputPer1M: 10.5},
+			},
+		}
+		b, _ := json.Marshal(pf)
+		if err := os.WriteFile(pPath, b, 0o600); err != nil {
+			t.Fatal(err)
+		}
+
+		// Direct Prices override wins over Catalog and builtin
+		rp, ok := ResolveModelPrice(&ModelInfo{ID: "gemini-4-neon-high"}, customHome)
+		if !ok || rp.Source != "override" || rp.ModelKey != "gemini-4-neon" || rp.Tariff.InputPer1M != 9.0 {
+			t.Fatalf("override lookup = (%+v, %v), want source=override input=9.0", rp, ok)
+		}
+
+		// User alias pointing to Prices override resolves with source=override
+		rpAlias, ok := ResolveModelPrice(&ModelInfo{ID: "my-neon"}, customHome)
+		if !ok || rpAlias.Source != "override" || rpAlias.ModelKey != "gemini-4-neon" || rpAlias.Tariff.InputPer1M != 9.0 {
+			t.Fatalf("alias->override lookup = (%+v, %v), want source=override input=9.0", rpAlias, ok)
+		}
+
+		// Catalog entry wins over builtin when not in Prices
+		rpCat, ok := ResolveModelPrice(&ModelInfo{DisplayName: "Gemini 4 Argon (Medium)"}, customHome)
+		if !ok || rpCat.Source != "catalog" || rpCat.ModelKey != "gemini-4-argon" || rpCat.Tariff.InputPer1M != 2.1 {
+			t.Fatalf("catalog lookup = (%+v, %v), want source=catalog input=2.1", rpCat, ok)
+		}
+
+		// Builtin used when not in Prices or Catalog
+		rpBuilt, ok := ResolveModelPrice(&ModelInfo{DisplayName: "Gemini 4 Hydrogen (High)"}, customHome)
+		if !ok || rpBuilt.Source != "builtin" || rpBuilt.ModelKey != "gemini-4-hydrogen" || rpBuilt.Tariff.InputPer1M != 1.50 {
+			t.Fatalf("builtin lookup = (%+v, %v), want source=builtin input=1.50", rpBuilt, ok)
+		}
+	})
 }
 
 func mustJSON(t *testing.T, v any) string {

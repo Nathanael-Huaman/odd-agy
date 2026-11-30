@@ -5,10 +5,12 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"math"
 	"os"
 	"os/exec"
 	"path/filepath"
 	"sort"
+	"strconv"
 	"strings"
 
 	"github.com/Nathanael-Huaman/odd-agy/internal/config"
@@ -1175,6 +1177,30 @@ func runStatusline(args []string, stdin io.Reader, stdout, stderr io.Writer, cwd
 			fmt.Fprintln(stdout, ")")
 			return exitOK
 
+		case "check-price":
+			if len(rest) != 1 || strings.TrimSpace(rest[0]) == "" {
+				fmt.Fprintf(stderr, "odd-agy statusline check-price: expected exactly 1 <model> argument\n")
+				return exitUsage
+			}
+			modelArg := rest[0]
+			safeModel := installer.SanitizeDisplay(modelArg)
+			rp, ok := statusline.ResolveModelPrice(&statusline.ModelInfo{ID: modelArg, DisplayName: modelArg}, "")
+			if !ok {
+				fmt.Fprintf(stderr, "odd-agy statusline check-price: no pricing tariff found for %q\n", safeModel)
+				return exitError
+			}
+			line := fmt.Sprintf("model=%s matched=%s source=%s input=$%s/1M output=$%s/1M",
+				safeModel,
+				installer.SanitizeDisplay(rp.ModelKey),
+				installer.SanitizeDisplay(rp.Source),
+				formatUSDPer1M(rp.Tariff.InputPer1M),
+				formatUSDPer1M(rp.Tariff.OutputPer1M))
+			if rp.Tariff.CacheReadPer1M > 0 {
+				line += fmt.Sprintf(" cacheRead=$%s/1M", formatUSDPer1M(rp.Tariff.CacheReadPer1M))
+			}
+			fmt.Fprintln(stdout, line)
+			return exitOK
+
 		default:
 			fmt.Fprintf(stderr, "odd-agy statusline: unknown or unexpected argument %q\n", sub)
 			return exitUsage
@@ -1227,6 +1253,13 @@ func runStatusline(args []string, stdin io.Reader, stdout, stderr io.Writer, cwd
 	return exitOK
 }
 
+func formatUSDPer1M(v float64) string {
+	if math.Abs(v*100-math.Round(v*100)) < 1e-9 {
+		return fmt.Sprintf("%.2f", v)
+	}
+	return strconv.FormatFloat(v, 'f', -1, 64)
+}
+
 func sanitizeProviderErr(p config.ProviderConfig, err error) string {
 	if p.BaseURLEnv != "" {
 		if val, ok := os.LookupEnv(p.BaseURLEnv); ok && strings.TrimSpace(val) != "" {
@@ -1266,6 +1299,7 @@ Commands:
   statusline init-prices                    Initialize editable ~/.gemini/antigravity-cli/odd-agy-prices.json
   statusline update-prices [--url <url> | --file <path>]
                                             Sync model pricing catalog into odd-agy-prices.json (preserves user overrides)
+  statusline check-price <model>            Inspect exact pricing tariff resolution for a model name or ID
   statusline [--title] [--no-color]         Render compact statusline (or plain-text window title) from agy stdin JSON
   upstream check [--lock=...] [--source-dir=...] [--ref=...]
                                             Check tracked Gentle Shell/AI upstream drift

@@ -268,7 +268,49 @@ func ParseCatalogPrices(raw []byte) (map[string]statusline.ModelTariff, error) {
 	slices.Sort(topKeys)
 
 	// 2. models.dev/api.json schema
-	for _, provKey := range topKeys {
+	if modelsDev := parseModelsDevCatalog(top, topKeys); len(modelsDev) > 0 {
+		return modelsDev, nil
+	}
+
+	// 3. LiteLLM schema
+	for _, mk := range topKeys {
+		var entry litellmModelEntry
+		if err := json.Unmarshal(top[mk], &entry); err != nil {
+			continue
+		}
+		t := statusline.ModelTariff{
+			InputPer1M:      entry.InputCostPerToken * 1_000_000.0,
+			OutputPer1M:     entry.OutputCostPerToken * 1_000_000.0,
+			CacheReadPer1M:  entry.CacheReadInputTokenCost * 1_000_000.0,
+			CacheWritePer1M: entry.CacheCreationInputTokenCost * 1_000_000.0,
+		}
+		addValidatedTariff(out, mk, t)
+	}
+	if len(out) == 0 {
+		return nil, errors.New("no valid model prices found in catalog")
+	}
+	return out, nil
+}
+
+func parseModelsDevCatalog(top map[string]json.RawMessage, topKeys []string) map[string]statusline.ModelTariff {
+	// Sort providers lowest-priority first -> highest-priority last so canonical
+	// first-party providers deterministically win on model key collisions.
+	sortedProviders := append([]string(nil), topKeys...)
+	slices.SortStableFunc(sortedProviders, func(a, b string) int {
+		ta := modelsDevProviderTier(a)
+		tb := modelsDevProviderTier(b)
+		if ta != tb {
+			// Higher tier number (Tier 2) comes first; Tier 0 comes last (wins).
+			if ta > tb {
+				return -1
+			}
+			return 1
+		}
+		return strings.Compare(a, b)
+	})
+
+	out := make(map[string]statusline.ModelTariff)
+	for _, provKey := range sortedProviders {
 		var prov modelsDevProvider
 		if err := json.Unmarshal(top[provKey], &prov); err != nil || len(prov.Models) == 0 {
 			continue
@@ -292,28 +334,18 @@ func ParseCatalogPrices(raw []byte) (map[string]statusline.ModelTariff, error) {
 			addValidatedTariff(out, mk, t)
 		}
 	}
-	if len(out) > 0 {
-		return out, nil
-	}
+	return out
+}
 
-	// 3. LiteLLM schema
-	for _, mk := range topKeys {
-		var entry litellmModelEntry
-		if err := json.Unmarshal(top[mk], &entry); err != nil {
-			continue
-		}
-		t := statusline.ModelTariff{
-			InputPer1M:      entry.InputCostPerToken * 1_000_000.0,
-			OutputPer1M:     entry.OutputCostPerToken * 1_000_000.0,
-			CacheReadPer1M:  entry.CacheReadInputTokenCost * 1_000_000.0,
-			CacheWritePer1M: entry.CacheCreationInputTokenCost * 1_000_000.0,
-		}
-		addValidatedTariff(out, mk, t)
+func modelsDevProviderTier(providerKey string) int {
+	switch strings.ToLower(strings.TrimSpace(providerKey)) {
+	case "google", "anthropic", "openai", "deepseek", "xai", "mistral", "cohere":
+		return 0
+	case "google-vertex", "google-ai-studio", "vertex-anthropic":
+		return 1
+	default:
+		return 2
 	}
-	if len(out) == 0 {
-		return nil, errors.New("no valid model prices found in catalog")
-	}
-	return out, nil
 }
 
 type modelsDevProvider struct {
@@ -441,6 +473,18 @@ func seedPricesDefaults(pf *statusline.PricesFile) {
 	if pf.Aliases == nil {
 		pf.Aliases = make(map[string]string, len(defaults.Aliases))
 	}
+	legacyAliases := statusline.LegacyDefaultAliases()
+	for k, v := range pf.Aliases {
+		nk := statusline.NormalizeModelKey(k)
+		legacyTarget, isLegacy := legacyAliases[k]
+		if !isLegacy && nk != "" {
+			legacyTarget, isLegacy = legacyAliases[nk]
+		}
+		if isLegacy && statusline.NormalizeModelKey(v) == statusline.NormalizeModelKey(legacyTarget) {
+			delete(pf.Aliases, k)
+		}
+	}
+
 	existingAliases := make(map[string]struct{}, len(pf.Aliases))
 	for k := range pf.Aliases {
 		if nk := statusline.NormalizeModelKey(k); nk != "" {
@@ -724,6 +768,13 @@ func buildCatalogHTTPClient(base *http.Client) *http.Client {
 	client.CheckRedirect = func(req *http.Request, via []*http.Request) error {
 		if err := validateCatalogURL(req.URL.String()); err != nil {
 			return err
+		}
+		if len(via) > 0 && via[0] != nil && via[0].URL != nil {
+			initScheme := strings.ToLower(via[0].URL.Scheme)
+			targetScheme := strings.ToLower(req.URL.Scheme)
+			if initScheme == "https" && targetScheme != "https" {
+				return fmt.Errorf("disallowed redirect downgrade from https:// to %s:// (%s)", targetScheme, redactCatalogURL(req.URL.String()))
+			}
 		}
 		if origCheckRedirect != nil {
 			return origCheckRedirect(req, via)

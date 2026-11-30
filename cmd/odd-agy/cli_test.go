@@ -2254,3 +2254,77 @@ func TestStatuslinePricesCommands(t *testing.T) {
 	}
 }
 
+func TestStatuslineCheckPriceCommand(t *testing.T) {
+	dir := t.TempDir()
+	fakeHome := t.TempDir()
+	t.Setenv("HOME", fakeHome)
+
+	// 1. --help documents statusline check-price <model>
+	code, helpOut, _ := runCLI(t, dir, "--help")
+	if code != 0 || !strings.Contains(helpOut, "statusline check-price <model>") {
+		t.Fatalf("help output missing statusline check-price:\n%s", helpOut)
+	}
+
+	// 2. Exact built-in match with cacheRead > 0
+	code, out, errOut := runCLI(t, dir, "statusline", "check-price", "Gemini 4 Neon (High)")
+	if code != 0 || errOut != "" {
+		t.Fatalf("statusline check-price Gemini 4 Neon (High) => code=%d out=%q err=%q", code, out, errOut)
+	}
+	wantNeon := "model=Gemini 4 Neon (High) matched=gemini-4-neon source=builtin input=$3.00/1M output=$15.00/1M cacheRead=$0.15/1M\n"
+	if out != wantNeon {
+		t.Fatalf("check-price output = %q, want %q", out, wantNeon)
+	}
+
+	// 3. Sub-cent cacheRead formatting
+	code, out, errOut = runCLI(t, dir, "statusline", "check-price", "deepseek-v4-flash")
+	if code != 0 || errOut != "" {
+		t.Fatalf("statusline check-price deepseek-v4-flash => code=%d out=%q err=%q", code, out, errOut)
+	}
+	if !strings.Contains(out, "matched=deepseek-v4-flash") || !strings.Contains(out, "input=$0.15/1M") || !strings.Contains(out, "output=$0.60/1M") || !strings.Contains(out, "cacheRead=$0.003/1M") {
+		t.Fatalf("unexpected deepseek-v4-flash output: %q", out)
+	}
+
+	// 4. Custom override with cacheRead == 0 omits cacheRead=
+	pPath := filepath.Join(fakeHome, ".gemini", "antigravity-cli", "odd-agy-prices.json")
+	if err := os.MkdirAll(filepath.Dir(pPath), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(pPath, []byte(`{"schemaVersion":1,"prices":{"custom-zero-cache":{"inputPer1M":4.5,"outputPer1M":18.0}}}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	code, out, errOut = runCLI(t, dir, "statusline", "check-price", "custom-zero-cache")
+	if code != 0 || errOut != "" {
+		t.Fatalf("statusline check-price custom-zero-cache => code=%d out=%q err=%q", code, out, errOut)
+	}
+	wantCustom := "model=custom-zero-cache matched=custom-zero-cache source=override input=$4.50/1M output=$18.00/1M\n"
+	if out != wantCustom {
+		t.Fatalf("check-price custom output = %q, want %q", out, wantCustom)
+	}
+
+	// 5. Unknown model exits 1 and sanitizes ANSI/control chars
+	code, out, errOut = runCLI(t, dir, "statusline", "check-price", "gemini-9\x1b[31m-ultra\x07")
+	if code != exitError || out != "" || errOut == "" {
+		t.Fatalf("check-price unknown => code=%d out=%q err=%q, want exitError=%d", code, out, errOut, exitError)
+	}
+	if !strings.Contains(errOut, "gemini-9-ultra") {
+		t.Fatalf("expected sanitized model name in stderr, got %q", errOut)
+	}
+	for _, forbidden := range []string{"\x1b", "\x07"} {
+		if strings.Contains(errOut, forbidden) {
+			t.Fatalf("check-price stderr leaked %q: %q", forbidden, errOut)
+		}
+	}
+
+	// 6. Missing or extra arguments exit 2 (exitUsage)
+	for _, args := range [][]string{
+		{"statusline", "check-price"},
+		{"statusline", "check-price", "   "},
+		{"statusline", "check-price", "a", "b"},
+	} {
+		code, _, errOut = runCLI(t, dir, args...)
+		if code != exitUsage || errOut == "" {
+			t.Fatalf("args %v => code=%d err=%q, want exitUsage=%d", args, code, errOut, exitUsage)
+		}
+	}
+}
+
