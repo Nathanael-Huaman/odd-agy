@@ -2,6 +2,7 @@ package assets_test
 
 import (
 	"bytes"
+	"encoding/json"
 	"io/fs"
 	"slices"
 	"strings"
@@ -515,6 +516,212 @@ func TestAgentsContractAndToolAllowlist(t *testing.T) {
 	}
 }
 
+func TestReviewAgentsNarrowedToolAllowlist(t *testing.T) {
+	agents, err := assets.Agents()
+	if err != nil {
+		t.Fatalf("Agents() error: %v", err)
+	}
+
+	reviewPaths := []string{
+		"agents/review-risk.md",
+		"agents/review-resilience.md",
+		"agents/review-readability.md",
+		"agents/review-reliability.md",
+		"agents/review-refuter.md",
+	}
+	byPath := map[string]assets.AssetFile{}
+	for _, a := range agents {
+		byPath[a.RelPath] = a
+	}
+
+	forbiddenLiveTools := []string{"grep_search", "find_by_name", "list_dir", "run_command"}
+	for _, relPath := range reviewPaths {
+		af, ok := byPath[relPath]
+		if !ok {
+			t.Fatalf("missing review agent %s", relPath)
+		}
+		fm, _, err := assets.ParseFrontmatter(af.Content)
+		if err != nil {
+			t.Fatalf("%s frontmatter parse error: %v", relPath, err)
+		}
+		for _, tool := range forbiddenLiveTools {
+			if slices.Contains(fm.Tools, tool) {
+				t.Errorf("%s must omit live-worktree tool %q, got tools %v", relPath, tool, fm.Tools)
+			}
+		}
+		if !slices.Contains(fm.Tools, "view_file") {
+			t.Errorf("%s must still include view_file, got tools %v", relPath, fm.Tools)
+		}
+		if len(fm.Tools) != 1 {
+			t.Errorf("%s must declare exactly [view_file], got tools %v", relPath, fm.Tools)
+		}
+	}
+}
+
+func TestReviewAgentsScopePaginationAndRubricContract(t *testing.T) {
+	agents, err := assets.Agents()
+	if err != nil {
+		t.Fatalf("Agents() error: %v", err)
+	}
+	byPath := map[string]assets.AssetFile{}
+	for _, a := range agents {
+		byPath[a.RelPath] = a
+	}
+
+	reviewPaths := []string{
+		"agents/review-risk.md",
+		"agents/review-resilience.md",
+		"agents/review-readability.md",
+		"agents/review-reliability.md",
+		"agents/review-refuter.md",
+	}
+	for _, relPath := range reviewPaths {
+		af, ok := byPath[relPath]
+		if !ok {
+			t.Fatalf("missing review agent %s", relPath)
+		}
+		text := string(af.Content)
+		for _, needle := range []string{
+			"hasMore",
+			"requestContext",
+			"read_review_scope",
+			"odd_review_scope",
+			"read_review_file",
+			"odd_review_file",
+			"cursor: 0",
+			"view_file",
+			"SEVERE",
+			"BLOCKER",
+			"WARNING",
+			"SUGGESTION",
+			"causality",
+			"candidate",
+			"pre_existing",
+			"unknown",
+			"id",
+			"severity",
+			"location",
+			"claim",
+			"submit_review_findings",
+			"odd_review_submit",
+		} {
+			if !strings.Contains(text, needle) {
+				t.Errorf("%s must reference %q", relPath, needle)
+			}
+		}
+		if !strings.Contains(strings.ToLower(text), "live worktree") {
+			t.Errorf("%s must forbid inspecting live worktree files", relPath)
+		}
+		if strings.Contains(strings.ToLower(text), "origin") {
+			t.Errorf("%s must use causality instead of origin", relPath)
+		}
+		if strings.Contains(text, "severe") {
+			t.Errorf("%s must not contain lowercase severe schema instructions", relPath)
+		}
+		if strings.Contains(text, "pre-existing") {
+			t.Errorf("%s must not use hyphenated pre-existing", relPath)
+		}
+	}
+
+	// Every review lens must document the frozen line-range reader exposed by the
+	// diff-first sandbox: exact (path, startLine, endLine) reads against the frozen
+	// snapshot, never live worktree files.
+	for _, relPath := range reviewPaths {
+		text := string(byPath[relPath].Content)
+		for _, needle := range []string{
+			"read_review_file",
+			"odd_review_file",
+			"(path, startLine, endLine)",
+			"frozen snapshot",
+		} {
+			if !strings.Contains(text, needle) {
+				t.Errorf("%s must document frozen range reads via %q", relPath, needle)
+			}
+		}
+	}
+
+	// The 4R lenses consume diff-first scope pages, which report totalLines per
+	// file; the refuter verifies blockers instead, so it is exempt.
+	for _, relPath := range []string{
+		"agents/review-risk.md",
+		"agents/review-resilience.md",
+		"agents/review-readability.md",
+		"agents/review-reliability.md",
+	} {
+		text := string(byPath[relPath].Content)
+		if !strings.Contains(text, "totalLines") {
+			t.Errorf("%s must document diff-first scope pages carrying totalLines", relPath)
+		}
+	}
+
+	refuter := string(byPath["agents/review-refuter.md"].Content)
+	for _, needle := range []string{"read_review_blockers", "odd_review_status", "refuterVerdicts", "confirmed", "refuted", "unknown"} {
+		if !strings.Contains(refuter, needle) {
+			t.Errorf("agents/review-refuter.md must reference %q", needle)
+		}
+	}
+
+	// The refuter contract must document the exact RefuterVerdict schema for the
+	// submitted payload: only findingId, verdict, and rationale. The 4R finding
+	// fields (id/severity/causality/location/claim) belong to the evaluated input
+	// findings fetched via read_review_blockers / odd_review_status.
+	submissionIdx := strings.Index(refuter, "## 4. Structured Submission")
+	if submissionIdx < 0 {
+		t.Fatalf("agents/review-refuter.md missing ## 4. Structured Submission section")
+	}
+	submission := refuter[submissionIdx:]
+	for _, needle := range []string{
+		"read_review_blockers",
+		"odd_review_status",
+		"`refuterVerdicts`",
+		"`findingId`",
+		"`verdict`",
+		"`rationale`",
+		"RefuterVerdict",
+		"silently discarded on unmarshal",
+	} {
+		if !strings.Contains(submission, needle) {
+			t.Errorf("agents/review-refuter.md Structured Submission must reference %q", needle)
+		}
+	}
+
+	// The documented payload example must unmarshal into entries carrying exactly
+	// the RefuterVerdict keys, proving the contract never advertises extra fields.
+	const payloadMarker = "Accepted payload shape: `"
+	payloadIdx := strings.Index(submission, payloadMarker)
+	if payloadIdx < 0 {
+		t.Fatalf("agents/review-refuter.md missing documented refuterVerdicts payload shape")
+	}
+	payloadRest := submission[payloadIdx+len(payloadMarker):]
+	payloadEnd := strings.Index(payloadRest, "`")
+	if payloadEnd < 0 {
+		t.Fatalf("agents/review-refuter.md payload example is not backtick-delimited")
+	}
+	var payload struct {
+		RefuterVerdicts []map[string]any `json:"refuterVerdicts"`
+	}
+	if err := json.Unmarshal([]byte(payloadRest[:payloadEnd]), &payload); err != nil {
+		t.Fatalf("agents/review-refuter.md payload example is not valid JSON: %v", err)
+	}
+	if len(payload.RefuterVerdicts) == 0 {
+		t.Fatalf("agents/review-refuter.md payload example has no refuterVerdicts entries")
+	}
+	wantVerdictKeys := []string{"findingId", "rationale", "verdict"}
+	for i, verdict := range payload.RefuterVerdicts {
+		gotKeys := make([]string, 0, len(verdict))
+		for key := range verdict {
+			gotKeys = append(gotKeys, key)
+		}
+		slices.Sort(gotKeys)
+		if !slices.Equal(gotKeys, wantVerdictKeys) {
+			t.Errorf("agents/review-refuter.md refuterVerdicts[%d] keys = %v, want exactly %v (no severity/causality/location/claim)", i, gotKeys, wantVerdictKeys)
+		}
+	}
+	if !strings.Contains(submission, "Do NOT emit `severity` / `causality` / `location` / `claim`") {
+		t.Errorf("agents/review-refuter.md Structured Submission must forbid emitting 4R finding fields inside refuterVerdicts")
+	}
+}
+
 func TestZeroPiOnlyTokensAcrossAllAssets(t *testing.T) {
 	all, err := assets.All()
 	if err != nil {
@@ -775,6 +982,33 @@ func TestValidateFSNegativeCases(t *testing.T) {
 		m["agents/review-risk.md"] = &fstest.MapFile{Data: data}
 		if err := assets.ValidateFS(m); err == nil || !strings.Contains(err.Error(), "write_to_file") {
 			t.Fatalf("ValidateFS() err = %v, want read-only write_to_file error", err)
+		}
+	})
+
+	t.Run("rejects review agent with live-worktree search tool grep_search", func(t *testing.T) {
+		m := cloneMapFS(baseFS)
+		data := bytes.ReplaceAll(m["agents/review-risk.md"].Data, []byte("tools: [view_file]"), []byte("tools: [view_file, grep_search]"))
+		m["agents/review-risk.md"] = &fstest.MapFile{Data: data}
+		if err := assets.ValidateFS(m); err == nil || !strings.Contains(err.Error(), "grep_search") {
+			t.Fatalf("ValidateFS() err = %v, want error mentioning grep_search", err)
+		}
+	})
+
+	t.Run("rejects review agent with live-worktree search tool find_by_name", func(t *testing.T) {
+		m := cloneMapFS(baseFS)
+		data := bytes.ReplaceAll(m["agents/review-risk.md"].Data, []byte("tools: [view_file]"), []byte("tools: [view_file, find_by_name]"))
+		m["agents/review-risk.md"] = &fstest.MapFile{Data: data}
+		if err := assets.ValidateFS(m); err == nil || !strings.Contains(err.Error(), "find_by_name") {
+			t.Fatalf("ValidateFS() err = %v, want error mentioning find_by_name", err)
+		}
+	})
+
+	t.Run("rejects review agent with live-worktree list_dir and run_command", func(t *testing.T) {
+		m := cloneMapFS(baseFS)
+		data := bytes.ReplaceAll(m["agents/review-risk.md"].Data, []byte("tools: [view_file]"), []byte("tools: [view_file, list_dir, run_command]"))
+		m["agents/review-risk.md"] = &fstest.MapFile{Data: data}
+		if err := assets.ValidateFS(m); err == nil || !strings.Contains(err.Error(), "list_dir") {
+			t.Fatalf("ValidateFS() err = %v, want error mentioning list_dir", err)
 		}
 	})
 

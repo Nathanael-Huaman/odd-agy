@@ -369,6 +369,13 @@ func validateAgent(it AssetFile, fm Frontmatter) error {
 				return fmt.Errorf("read-only agent %s must omit write/edit tool %q", it.RelPath, writeTool)
 			}
 		}
+		if strings.HasPrefix(expectedName, "review-") {
+			for _, liveTool := range []string{"grep_search", "find_by_name", "list_dir", "run_command"} {
+				if slices.Contains(fm.Tools, liveTool) {
+					return fmt.Errorf("review agent %s must omit live-worktree search/shell tool %q (frozen candidate is readable only via MCP review scope tools)", it.RelPath, liveTool)
+				}
+			}
+		}
 	}
 	return nil
 }
