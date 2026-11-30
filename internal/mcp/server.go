@@ -55,6 +55,7 @@ type lensBatchEntry struct {
 
 type inFlightLensBatch struct {
 	revision     int
+	phase        string
 	targetLenses []string
 	trackedSet   map[string]bool
 	nativeSet    map[string]bool
@@ -129,6 +130,46 @@ type serverReviewHost struct {
 
 func (h *serverReviewHost) Scope(lineageID string, cursor int) (any, error) {
 	return h.rdd.Scope(lineageID, cursor, 0)
+}
+
+// ScopeWithMode implements llm.ReviewDiffScopeHost, exposing diff-first pagination to
+// external review lenses ("diff" omits Content and reports TotalLines; "full" is the
+// backward-compatible default).
+func (h *serverReviewHost) ScopeWithMode(lineageID string, cursor int, mode string) (any, error) {
+	return h.rdd.ScopeWithOptions(lineageID, rdd.ScopeOptions{
+		Cursor: cursor,
+		Mode:   mode,
+	})
+}
+
+// ReadFileRange implements llm.ReviewFileRangeHost, exposing bounded 1-based line-range
+// reads strictly from the SHA-256-verified frozen snapshot (never the live worktree).
+func (h *serverReviewHost) ReadFileRange(lineageID, path string, startLine, endLine int) (any, error) {
+	return h.rdd.ReadFileRange(lineageID, path, startLine, endLine)
+}
+
+// Compile-time assertions that serverReviewHost satisfies every optional review host
+// interface the external runner can detect.
+var (
+	_ llm.ReviewHost          = (*serverReviewHost)(nil)
+	_ llm.ReviewBlockerHost   = (*serverReviewHost)(nil)
+	_ llm.ReviewDiffScopeHost = (*serverReviewHost)(nil)
+	_ llm.ReviewFileRangeHost = (*serverReviewHost)(nil)
+)
+
+// Blockers implements llm.ReviewBlockerHost, exposing ONLY the pending severe blockers for
+// external review-refuter tasks (never advisories or unrelated lineage fields).
+func (h *serverReviewHost) Blockers(lineageID string) (any, error) {
+	st, err := h.rdd.Status(lineageID)
+	if err != nil {
+		return nil, err
+	}
+	return map[string]any{
+		"lineageId": st.LineageID,
+		"revision":  st.Revision,
+		"status":    st.Status,
+		"blockers":  st.Blockers,
+	}, nil
 }
 
 func (h *serverReviewHost) Submit(lineageID, role string, findings []rdd.Finding, verdicts []rdd.RefuterVerdict) (any, error) {
@@ -751,6 +792,7 @@ func isKnownTool(name string) bool {
 		"odd_review_start",
 		"odd_review_consent",
 		"odd_review_scope",
+		"odd_review_file",
 		"odd_review_submit",
 		"odd_review_run_lenses",
 		"odd_review_apply_correction",
@@ -801,6 +843,8 @@ func (s *Server) dispatchTool(ctx context.Context, name string, rawArgs json.Raw
 		return s.handleReviewConsent(ws, rawArgs)
 	case "odd_review_scope":
 		return s.handleReviewScope(ws, rawArgs)
+	case "odd_review_file":
+		return s.handleReviewFile(ws, rawArgs)
 	case "odd_review_submit":
 		return s.handleReviewSubmit(ws, rawArgs)
 	case "odd_review_run_lenses":
@@ -937,11 +981,34 @@ func (s *Server) handleReviewScope(ws *workspaceServices, rawArgs json.RawMessag
 		LineageID string `json:"lineageId"`
 		Cursor    int    `json:"cursor"`
 		Limit     int    `json:"limit"`
+		Mode      string `json:"mode"`
 	}
 	if err := json.Unmarshal(rawArgs, &args); err != nil {
 		return toolErr(fmt.Errorf("invalid arguments: %w", err)), nil
 	}
-	res, err := ws.rdd.Scope(args.LineageID, args.Cursor, args.Limit)
+	// An empty Mode still defaults to "full" inside ScopeWithOptions, so omitting it keeps
+	// 100% backward compatibility with existing callers.
+	res, err := ws.rdd.ScopeWithOptions(args.LineageID, rdd.ScopeOptions{
+		Cursor: args.Cursor,
+		Limit:  args.Limit,
+		Mode:   args.Mode,
+	})
+	return toolJSONOrErr(res, err), nil
+}
+
+// handleReviewFile serves a bounded 1-based line range strictly from the
+// SHA-256-verified frozen review snapshot (never the live worktree).
+func (s *Server) handleReviewFile(ws *workspaceServices, rawArgs json.RawMessage) (callToolResult, *rpcError) {
+	var args struct {
+		LineageID string `json:"lineageId"`
+		Path      string `json:"path"`
+		StartLine int    `json:"startLine"`
+		EndLine   int    `json:"endLine"`
+	}
+	if err := json.Unmarshal(rawArgs, &args); err != nil {
+		return toolErr(fmt.Errorf("invalid arguments: %w", err)), nil
+	}
+	res, err := ws.rdd.ReadFileRange(args.LineageID, args.Path, args.StartLine, args.EndLine)
 	return toolJSONOrErr(res, err), nil
 }
 
@@ -1212,9 +1279,9 @@ func parseRequestedLenses(rawLenses []string) ([]string, error) {
 	for _, raw := range rawLenses {
 		norm := strings.TrimPrefix(strings.ToLower(strings.TrimSpace(raw)), "review-")
 		switch norm {
-		case rdd.LensRisk, rdd.LensResilience, rdd.LensReadability, rdd.LensReliability:
+		case rdd.LensRisk, rdd.LensResilience, rdd.LensReadability, rdd.LensReliability, rdd.LensRefuter:
 		default:
-			return nil, fmt.Errorf("invalid lens %q: must be one of risk, resilience, readability, reliability", raw)
+			return nil, fmt.Errorf("invalid lens %q: must be one of risk, resilience, readability, reliability, refuter", raw)
 		}
 		if requestedSet[norm] {
 			return nil, fmt.Errorf("duplicate lens %q", norm)
@@ -1226,8 +1293,34 @@ func parseRequestedLenses(rawLenses []string) ([]string, error) {
 }
 
 func resolveTargetLenses(st rdd.LineageStatus, requestedLenses []string) ([]string, error) {
+	if st.Status == rdd.StatusCollectingRefuter {
+		if len(requestedLenses) == 0 {
+			return []string{rdd.LensRefuter}, nil
+		}
+		if len(requestedLenses) == 1 && requestedLenses[0] == rdd.LensRefuter {
+			return []string{rdd.LensRefuter}, nil
+		}
+		return nil, fmt.Errorf(
+			"lineage %s is in status %q and only the %q lens is pending",
+			st.LineageID, rdd.StatusCollectingRefuter, rdd.LensRefuter,
+		)
+	}
 	if st.Status != rdd.StatusCollectingLenses {
-		return nil, fmt.Errorf("lineage %s is in status %q, expected %q", st.LineageID, st.Status, rdd.StatusCollectingLenses)
+		return nil, fmt.Errorf(
+			"lineage %s is in status %q, expected %q or %q",
+			st.LineageID, st.Status, rdd.StatusCollectingLenses, rdd.StatusCollectingRefuter,
+		)
+	}
+
+	// The refuter pass only becomes pending once all 4R lenses have completed, so it can
+	// never be requested while the lineage is still collecting 4R lenses.
+	for _, rl := range requestedLenses {
+		if rl == rdd.LensRefuter {
+			return nil, fmt.Errorf(
+				"lens %q is not pending for lineage %s while status is %q",
+				rdd.LensRefuter, st.LineageID, rdd.StatusCollectingLenses,
+			)
+		}
 	}
 
 	pendingLenses := make([]string, 0, len(st.Lenses))
@@ -1312,7 +1405,36 @@ func (s *Server) attachOrStartLensBatch(
 
 	batch = ws.lensBatches[lineageID]
 	if batch != nil {
-		if st.Revision == batch.revision {
+		terminalStatus := st.Status == rdd.StatusAbandoned ||
+			st.Status == rdd.StatusRecovered ||
+			st.Status == rdd.StatusDeclined ||
+			st.Status == rdd.StatusClosed
+		canReuse := false
+		if st.Revision == batch.revision && !terminalStatus {
+			switch batch.phase {
+			case rdd.StatusCollectingRefuter:
+				canReuse = st.Status == rdd.StatusCollectingRefuter ||
+					st.Status == rdd.StatusApprovedPending ||
+					st.Status == rdd.StatusCorrectionReq ||
+					st.Status == rdd.StatusEscalated
+			case rdd.StatusCollectingLenses:
+				if st.Status == rdd.StatusCollectingLenses || st.Status == rdd.StatusApprovedPending {
+					canReuse = true
+				} else if st.Status == rdd.StatusCollectingRefuter && len(requestedLenses) > 0 {
+					allNonRefuter := true
+					for _, rl := range requestedLenses {
+						if rl == rdd.LensRefuter {
+							allNonRefuter = false
+							break
+						}
+					}
+					canReuse = allNonRefuter
+				}
+			default:
+				canReuse = st.Status == batch.phase || st.Status == rdd.StatusApprovedPending
+			}
+		}
+		if canReuse {
 			for _, rl := range requestedLenses {
 				if !batch.trackedSet[rl] {
 					return nil, rdd.LineageStatus{}, nil, fmt.Errorf(
@@ -1346,10 +1468,14 @@ func (s *Server) attachOrStartLensBatch(
 	bgCtx := s.backgroundCtx()
 	for _, lens := range externalLenses {
 		role := "review-" + lens
+		prompt := buildReviewLensPrompt(lineageID, lens, role)
+		if lens == rdd.LensRefuter {
+			prompt = buildReviewRefuterPrompt(lineageID)
+		}
 		rec, done, startErr := ws.runner.StartRun(bgCtx, llm.RunRequest{
 			Role:      role,
 			LineageID: lineageID,
-			Task:      buildReviewLensPrompt(lineageID, lens, role),
+			Task:      prompt,
 		})
 		if startErr != nil {
 			entries = append(entries, lensBatchEntry{
@@ -1374,6 +1500,7 @@ func (s *Server) attachOrStartLensBatch(
 	}
 	batch = &inFlightLensBatch{
 		revision:     st.Revision,
+		phase:        st.Status,
 		targetLenses: targetLenses,
 		trackedSet:   trackedSet,
 		nativeSet:    nativeSet,
@@ -1541,9 +1668,20 @@ func buildCompletedLensesResult(ws *workspaceServices, lineageID string, fallbac
 		postPendingSet[l] = true
 	}
 
+	// During collecting_refuter the engine reports an empty PendingLenses slice, so the
+	// refuter pass is pending exactly while the status is collecting_refuter. The 4R lenses
+	// are only pending while the lineage is still collecting_lenses: terminal, abandoned, or
+	// refuter-phase lineages must never instruct launching native 4R lenses.
+	isPending := func(lens string) bool {
+		if lens == rdd.LensRefuter {
+			return postStatus.Status == rdd.StatusCollectingRefuter
+		}
+		return postStatus.Status == rdd.StatusCollectingLenses && postPendingSet[lens]
+	}
+
 	fallbackSet := make(map[string]bool)
 	for _, ex := range executed {
-		if ex.FallbackToNative && !ex.SubmittedToLineage && postPendingSet[ex.Lens] {
+		if ex.FallbackToNative && !ex.SubmittedToLineage && isPending(ex.Lens) {
 			fallbackSet[ex.Lens] = true
 		}
 	}
@@ -1551,7 +1689,7 @@ func buildCompletedLensesResult(ws *workspaceServices, lineageID string, fallbac
 	nativePending := make([]string, 0, len(batch.targetLenses))
 	var fallbackRoles []string
 	for _, lens := range batch.targetLenses {
-		if !postPendingSet[lens] {
+		if !isPending(lens) {
 			continue
 		}
 		if batch.nativeSet[lens] || fallbackSet[lens] {
@@ -1634,10 +1772,19 @@ func (s *Server) handleReviewRunLenses(ctx context.Context, ws *workspaceService
 func buildReviewLensPrompt(lineageID, lens, role string) string {
 	return fmt.Sprintf(
 		"You are %s evaluating the %s lens for frozen RDD review lineage %s.\n"+
-			"1. Read the frozen candidate snapshot exclusively using read_review_scope (never inspect live worktree files).\n"+
-			"2. Submit your structured findings directly using submit_review_findings (with severity BLOCKER, SEVERE, WARNING, or SUGGESTION; causality candidate, pre_existing, or unknown; location file:line; and concise claim).\n"+
-			"3. After submitting, provide a brief summary.",
+			"1. Read the frozen candidate snapshot exclusively using read_review_scope (never inspect live worktree files), following hasMore/nextCursor until hasMore is false and reviewing requestContext when present.\n"+
+			"2. Submit your structured findings directly using submit_review_findings (with severity BLOCKER, SEVERE, WARNING, or SUGGESTION; causality candidate, pre_existing, or unknown; location file:line; and concise claim). The run stops immediately after a successful submission.",
 		role, lens, lineageID,
+	)
+}
+
+func buildReviewRefuterPrompt(lineageID string) string {
+	return fmt.Sprintf(
+		"You are review-refuter adjudicating the pending severe blockers for frozen RDD review lineage %s.\n"+
+			"1. Call read_review_blockers to inspect the exact pending severe blockers you must adjudicate.\n"+
+			"2. Read ALL pages of the frozen candidate snapshot exclusively via read_review_scope (follow hasMore/nextCursor until hasMore is false, and review requestContext when present; never inspect live worktree files).\n"+
+			"3. Submit structured refuterVerdicts (confirmed, refuted, or unknown) for every pending blocker with exact path:line rationale via submit_review_findings. The run stops immediately after a successful submission.",
+		lineageID,
 	)
 }
 
@@ -1909,8 +2056,8 @@ func (s *Server) toolDefinitions() []toolSpec {
 			InputSchema: map[string]any{
 				"type": "object",
 				"properties": map[string]any{
-					"lineageId":      map[string]any{"type": "string"},
-					"answer":         map[string]any{"type": "string", "enum": []string{"granted", "declined"}},
+					"lineageId": map[string]any{"type": "string"},
+					"answer":    map[string]any{"type": "string", "enum": []string{"granted", "declined"}},
 					"consentBinding": map[string]any{
 						"type":        "string",
 						"description": "Consent binding token returned by odd_review_start (sha256:...). Required whenever odd_review_start returned a consentBinding; optional only for legacy unbound lineages.",
@@ -1928,8 +2075,27 @@ func (s *Server) toolDefinitions() []toolSpec {
 					"lineageId": map[string]any{"type": "string"},
 					"cursor":    map[string]any{"type": "integer"},
 					"limit":     map[string]any{"type": "integer"},
+					"mode": map[string]any{
+						"type":        "string",
+						"enum":        []string{rdd.ScopeModeFull, rdd.ScopeModeDiff},
+						"description": `Optional scope mode: "full" (default, includes full file content) or "diff" (diff-first with totalLines metadata; pair with odd_review_file for surrounding frozen context).`,
+					},
 				},
 				"required": []string{"lineageId"},
+			},
+		},
+		{
+			Name:        "odd_review_file",
+			Description: "Read a bounded 1-based line range from a file inside a SHA-256-verified frozen RDD review snapshot.",
+			InputSchema: map[string]any{
+				"type": "object",
+				"properties": map[string]any{
+					"lineageId": map[string]any{"type": "string"},
+					"path":      map[string]any{"type": "string", "description": "Repo-relative path inside the frozen snapshot"},
+					"startLine": map[string]any{"type": "integer", "description": "Optional 1-based inclusive start line (default 1)"},
+					"endLine":   map[string]any{"type": "integer", "description": "Optional 1-based inclusive end line (capped at 400 lines / 64 KiB)"},
+				},
+				"required": []string{"lineageId", "path"},
 			},
 		},
 		{
@@ -1974,17 +2140,17 @@ func (s *Server) toolDefinitions() []toolSpec {
 		},
 		{
 			Name:        "odd_review_run_lenses",
-			Description: "Run all pending external-mcp 4R review lenses in parallel for an RDD lineage with bounded-wait chunked polling (returns status=\"running\" when still active so callers can re-call odd_review_run_lenses to attach without duplicating reviews) and report any agy-native lenses to launch together.",
+			Description: "Run all pending external-mcp review lenses (the 4R lenses while status is collecting_lenses, or review-refuter while status is collecting_refuter) in parallel for an RDD lineage with bounded-wait chunked polling (returns status=\"running\" when still active so callers can re-call odd_review_run_lenses to attach without duplicating reviews) and report any agy-native lenses (including review-refuter) to launch together.",
 			InputSchema: map[string]any{
 				"type": "object",
 				"properties": map[string]any{
 					"lineageId": map[string]any{
 						"type":        "string",
-						"description": "Active RDD review lineage ID (in collecting_lenses status, or re-polling an in-flight batch)",
+						"description": "Active RDD review lineage ID (in collecting_lenses or collecting_refuter status, or re-polling an in-flight batch)",
 					},
 					"lenses": map[string]any{
 						"type":        "array",
-						"description": "Optional subset of pending 4R lenses; defaults to all currently pending lenses for lineageId",
+						"description": "Optional subset of pending lenses (4R lenses, or \"refuter\" during collecting_refuter); defaults to all currently pending lenses for lineageId",
 						"items":       map[string]any{"type": "string"},
 					},
 					"waitSeconds": map[string]any{

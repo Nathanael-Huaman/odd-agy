@@ -20,6 +20,7 @@ import (
 	"time"
 
 	"github.com/Nathanael-Huaman/odd-agy/internal/config"
+	"github.com/Nathanael-Huaman/odd-agy/internal/llm"
 	"github.com/Nathanael-Huaman/odd-agy/internal/rdd"
 )
 
@@ -238,7 +239,7 @@ func TestStdioMCPEndToEnd(t *testing.T) {
 	for _, required := range []string{
 		"todo",
 		"odd_review_mode", "odd_review_assess", "odd_review_start", "odd_review_consent",
-		"odd_review_scope", "odd_review_submit", "odd_review_run_lenses", "odd_review_apply_correction", "odd_review_status", "odd_review_ack",
+		"odd_review_scope", "odd_review_file", "odd_review_submit", "odd_review_run_lenses", "odd_review_apply_correction", "odd_review_status", "odd_review_ack",
 		"odd_review_abandon", "odd_review_recover",
 		"odd_external_profiles", "odd_external_run", "odd_external_continue", "odd_external_status",
 	} {
@@ -980,11 +981,11 @@ func TestMCPExternalReviewRoleUsesFrozenScopeOnlyAndSubmitsDirectly(t *testing.T
 		t.Fatalf("unexpected review-risk runObj: %s", runOut)
 	}
 
-	if len(seenToolNames) != 2 {
-		t.Fatalf("expected 2 tools for review-risk, got %v", seenToolNames)
+	if len(seenToolNames) != 3 {
+		t.Fatalf("expected 3 tools for review-risk, got %v", seenToolNames)
 	}
 	for _, tn := range seenToolNames {
-		if tn != "read_review_scope" && tn != "submit_review_findings" {
+		if tn != "read_review_scope" && tn != "read_review_file" && tn != "submit_review_findings" {
 			t.Fatalf("unexpected tool exposed to review-risk: %q", tn)
 		}
 	}
@@ -1066,6 +1067,37 @@ func TestMCPToolsListSchemas(t *testing.T) {
 		if sevEnum[i] != w {
 			t.Fatalf("severity.enum[%d] = %v, want %v (full=%v)", i, sevEnum[i], w, sevEnum)
 		}
+	}
+
+	// Verify odd_review_scope exposes the optional diff-first mode and odd_review_file
+	// exposes bounded frozen range reads.
+	scopeSchema := byName["odd_review_scope"]["inputSchema"].(map[string]any)
+	scopeProps := scopeSchema["properties"].(map[string]any)
+	modeProp, ok := scopeProps["mode"].(map[string]any)
+	if !ok || modeProp["type"] != "string" {
+		t.Fatalf("odd_review_scope missing string mode property: %+v", scopeProps)
+	}
+	modeEnum := modeProp["enum"].([]any)
+	if len(modeEnum) != 2 || modeEnum[0] != rdd.ScopeModeFull || modeEnum[1] != rdd.ScopeModeDiff {
+		t.Fatalf("odd_review_scope.mode.enum = %v, want [full diff]", modeEnum)
+	}
+	if _, ok := scopeProps["workspaceRoot"]; !ok {
+		t.Fatalf("odd_review_scope missing injected workspaceRoot: %+v", scopeProps)
+	}
+	fileTool, hasFileTool := byName["odd_review_file"]
+	if !hasFileTool {
+		t.Fatal("tools/list missing odd_review_file")
+	}
+	fileSchema := fileTool["inputSchema"].(map[string]any)
+	fileProps := fileSchema["properties"].(map[string]any)
+	for _, want := range []string{"lineageId", "path", "startLine", "endLine", "workspaceRoot"} {
+		if _, ok := fileProps[want]; !ok {
+			t.Fatalf("odd_review_file missing %q property: %+v", want, fileProps)
+		}
+	}
+	fileRequired := fileSchema["required"].([]any)
+	if len(fileRequired) != 2 || fileRequired[0] != "lineageId" || fileRequired[1] != "path" {
+		t.Fatalf("odd_review_file required = %v, want [lineageId path]", fileRequired)
 	}
 
 	// Verify todo schema documents tasks.items.properties.id clearly.
@@ -1438,9 +1470,32 @@ func TestMCPReviewRunLensesMixedAndNativeOnlyAndFailureFallback(t *testing.T) {
 					"message": map[string]any{
 						"role":              "assistant",
 						"content":           "",
-						"reasoning_content": "submit directly",
+						"reasoning_content": "read scope first",
 						"tool_calls": []map[string]any{{
 							"id":   "c1",
+							"type": "function",
+							"function": map[string]any{
+								"name":      "read_review_scope",
+								"arguments": `{"cursor":0}`,
+							},
+						}},
+					},
+					"finish_reason": "tool_calls",
+				}},
+			})
+			return
+		}
+		if toolCount == 1 {
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"id": "m1b", "model": "deepseek-v4-pro",
+				"choices": []map[string]any{{
+					"index": 0,
+					"message": map[string]any{
+						"role":              "assistant",
+						"content":           "",
+						"reasoning_content": "submit directly",
+						"tool_calls": []map[string]any{{
+							"id":   "c2",
 							"type": "function",
 							"function": map[string]any{
 								"name":      "submit_review_findings",
@@ -1676,8 +1731,10 @@ func TestMCPReviewRunLensesMixedAndNativeOnlyAndFailureFallback(t *testing.T) {
 
 func TestReviewRunLensesPostSubmitSummaryErrorDoesNotMarkFallback(t *testing.T) {
 	var failBeforeSubmit atomic.Bool
+	var requestCount atomic.Int64
 
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		requestCount.Add(1)
 		var payload map[string]any
 		if err := json.NewDecoder(r.Body).Decode(&payload); err != nil {
 			http.Error(w, err.Error(), http.StatusBadRequest)
@@ -1805,11 +1862,15 @@ func TestReviewRunLensesPostSubmitSummaryErrorDoesNotMarkFallback(t *testing.T) 
 		t.Fatal("odd_review_consent failed")
 	}
 
+	requestsBefore := requestCount.Load()
 	runOut, isErr := cli.callTool("odd_review_run_lenses", map[string]any{
 		"lineageId": startRes.LineageID,
 	})
 	if isErr {
 		t.Fatalf("odd_review_run_lenses failed: %s", runOut)
+	}
+	if got := requestCount.Load() - requestsBefore; got != 2 {
+		t.Fatalf("expected exactly 2 LLM calls (scope + submit, zero post-submit summary turn), got %d", got)
 	}
 	var runRes struct {
 		ExecutedLenses []struct {
@@ -1832,6 +1893,9 @@ func TestReviewRunLensesPostSubmitSummaryErrorDoesNotMarkFallback(t *testing.T) 
 	ex := runRes.ExecutedLenses[0]
 	if ex.Lens != "risk" || !ex.SubmittedToLineage || ex.FallbackToNative {
 		t.Fatalf("post-submit error lens result = %+v, want SubmittedToLineage=true and FallbackToNative=false", ex)
+	}
+	if ex.Status != llm.TaskStatusCompleted {
+		t.Fatalf("post-submit error lens status = %q, want %q (zero post-submit summary request)", ex.Status, llm.TaskStatusCompleted)
 	}
 	if len(runRes.NativeLensesPending) != 0 {
 		t.Fatalf("expected empty nativeLensesPending after submit, got %v", runRes.NativeLensesPending)
@@ -2048,11 +2112,11 @@ func TestMCPDesktopAppRootCwdWorkspaceRootMultiProject(t *testing.T) {
 	}
 	cli.notify("notifications/initialized", map[string]any{})
 
-	// Verify all 17 tools expose workspaceRoot in inputSchema.properties.
+	// Verify all 18 tools expose workspaceRoot in inputSchema.properties.
 	listResp := cli.call("tools/list", map[string]any{})
 	toolsRaw := listResp["result"].(map[string]any)["tools"].([]any)
-	if len(toolsRaw) != 17 {
-		t.Fatalf("tools/list count = %d, want 17", len(toolsRaw))
+	if len(toolsRaw) != 18 {
+		t.Fatalf("tools/list count = %d, want 18", len(toolsRaw))
 	}
 	for _, raw := range toolsRaw {
 		obj := raw.(map[string]any)
@@ -4410,6 +4474,29 @@ func TestMCPReviewRunLensesCompactDefaultAndIncludeFullStatus(t *testing.T) {
 		}
 		w.Header().Set("Content-Type", "application/json")
 		if toolCount == 0 {
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"id": "m0", "model": "deepseek-v4-pro",
+				"choices": []map[string]any{{
+					"index": 0,
+					"message": map[string]any{
+						"role":              "assistant",
+						"content":           "",
+						"reasoning_content": "reading frozen scope",
+						"tool_calls": []map[string]any{{
+							"id":   "c0",
+							"type": "function",
+							"function": map[string]any{
+								"name":      "read_review_scope",
+								"arguments": `{"cursor":0}`,
+							},
+						}},
+					},
+					"finish_reason": "tool_calls",
+				}},
+			})
+			return
+		}
+		if toolCount == 1 {
 			findingsJSON := `{"findings":[{"id":"ADV-1","severity":"WARNING","causality":"candidate","location":"main.go:3","claim":"minor style note"}]}`
 			if includeBlocker.Load() {
 				findingsJSON = `{"findings":[{"id":"ADV-2","severity":"WARNING","causality":"candidate","location":"main.go:3","claim":"minor style note"},{"id":"BLK-1","severity":"SEVERE","causality":"candidate","location":"main.go:3","claim":"unhandled error path"}]}`
@@ -4724,5 +4811,1316 @@ func TestMCPTodoWriteIDValidation(t *testing.T) {
 	}
 }
 
+func TestMCPReviewRunLensesExternalRefuterReadsBlockersScopeAndSubmits(t *testing.T) {
+	const blockID = "BLK-1"
+	const advisoryID = "ADV-1"
 
+	var llmCalls atomic.Int32
+	var sawBlockersOnly atomic.Bool
+	var sawScopeRequestContext atomic.Bool
+	var submittedVerdicts atomic.Bool
 
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var payload map[string]any
+		if err := json.NewDecoder(r.Body).Decode(&payload); err != nil {
+			http.Error(w, err.Error(), http.StatusBadRequest)
+			return
+		}
+		msgs, _ := payload["messages"].([]any)
+		toolOutputs := make([]string, 0, len(msgs))
+		toolCount := 0
+		for _, rawM := range msgs {
+			m, _ := rawM.(map[string]any)
+			if m == nil || m["role"] != "tool" {
+				continue
+			}
+			toolCount++
+			content, _ := m["content"].(string)
+			toolOutputs = append(toolOutputs, content)
+		}
+		llmCalls.Add(1)
+
+		w.Header().Set("Content-Type", "application/json")
+		switch toolCount {
+		case 0:
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"id": "reflex1", "model": "deepseek-v4-pro",
+				"choices": []map[string]any{{
+					"index": 0,
+					"message": map[string]any{
+						"role":              "assistant",
+						"content":           "",
+						"reasoning_content": "reading pending severe blockers",
+						"tool_calls": []map[string]any{{
+							"id":   "call_blockers",
+							"type": "function",
+							"function": map[string]any{
+								"name":      "read_review_blockers",
+								"arguments": `{}`,
+							},
+						}},
+					},
+					"finish_reason": "tool_calls",
+				}},
+			})
+		case 1:
+			if len(toolOutputs) != 1 {
+				t.Errorf("expected exactly 1 tool output before scope read, got %d", len(toolOutputs))
+			} else {
+				blockersOut := toolOutputs[0]
+				if !strings.Contains(blockersOut, blockID) {
+					t.Errorf("read_review_blockers output missing %q: %s", blockID, blockersOut)
+				}
+				if strings.Contains(blockersOut, advisoryID) {
+					t.Errorf("read_review_blockers output leaked advisory %q: %s", advisoryID, blockersOut)
+				}
+				if !strings.Contains(blockersOut, "blockers") {
+					t.Errorf("read_review_blockers output missing blockers field: %s", blockersOut)
+				}
+				sawBlockersOnly.Store(true)
+			}
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"id": "reflex2", "model": "deepseek-v4-pro",
+				"choices": []map[string]any{{
+					"index": 0,
+					"message": map[string]any{
+						"role":              "assistant",
+						"content":           "",
+						"reasoning_content": "reading frozen scope",
+						"tool_calls": []map[string]any{{
+							"id":   "call_scope",
+							"type": "function",
+							"function": map[string]any{
+								"name": "read_review_scope",
+								// External lenses default to diff-first pages; request "full"
+								// explicitly to keep verifying 1-based numbered content.
+								"arguments": `{"cursor":0,"mode":"full"}`,
+							},
+						}},
+					},
+					"finish_reason": "tool_calls",
+				}},
+			})
+		case 2:
+			if len(toolOutputs) != 2 {
+				t.Errorf("expected 2 tool outputs before submit, got %d", len(toolOutputs))
+			} else {
+				scopeOut := toolOutputs[1]
+				if !strings.Contains(scopeOut, "requestContext") {
+					t.Errorf("read_review_scope output missing requestContext: %s", scopeOut)
+				}
+				if !strings.Contains(scopeOut, "1: ") {
+					t.Errorf("read_review_scope output missing numbered lines: %s", scopeOut)
+				}
+				sawScopeRequestContext.Store(true)
+			}
+			submittedVerdicts.Store(true)
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"id": "reflex3", "model": "deepseek-v4-pro",
+				"choices": []map[string]any{{
+					"index": 0,
+					"message": map[string]any{
+						"role":              "assistant",
+						"content":           "",
+						"reasoning_content": "submitting refuter verdicts",
+						"tool_calls": []map[string]any{{
+							"id":   "call_submit",
+							"type": "function",
+							"function": map[string]any{
+								"name":      "submit_review_findings",
+								"arguments": `{"refuterVerdicts":[{"findingId":"BLK-1","verdict":"refuted","rationale":"verified false positive in main.go:1"}]}`,
+							},
+						}},
+					},
+					"finish_reason": "tool_calls",
+				}},
+			})
+		default:
+			t.Errorf("unexpected post-submit LLM turn (toolCount=%d): the refuter run must terminate immediately after submit", toolCount)
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"id": "reflexN", "model": "deepseek-v4-pro",
+				"choices": []map[string]any{{
+					"index": 0,
+					"message": map[string]any{
+						"role":    "assistant",
+						"content": "unexpected extra turn",
+					},
+					"finish_reason": "stop",
+				}},
+			})
+		}
+	}))
+	defer srv.Close()
+
+	repo := initMCPRepo(t)
+	if err := os.WriteFile(filepath.Join(repo, "main.go"), []byte("package main\n\nfunc main() { println(11) }\n"), 0o644); err != nil {
+		t.Fatalf("write main.go: %v", err)
+	}
+	if err := os.MkdirAll(filepath.Join(repo, "odd"), 0o755); err != nil {
+		t.Fatalf("mkdir odd: %v", err)
+	}
+	if err := os.WriteFile(filepath.Join(repo, "odd", "spec.md"), []byte("# Spec\n\nRefuter must read the frozen blocker list.\n"), 0o644); err != nil {
+		t.Fatalf("write odd/spec.md: %v", err)
+	}
+
+	profiles := config.DefaultProfilesConfig()
+	profiles.ActiveProfile = "deepseek-hybrid"
+	for name, prov := range profiles.Providers {
+		if strings.Contains(strings.ToLower(name), "deepseek") {
+			prov.BaseURL = srv.URL + "/v1"
+			profiles.Providers[name] = prov
+		}
+	}
+	if err := config.SaveProfiles(repo, profiles); err != nil {
+		t.Fatalf("SaveProfiles: %v", err)
+	}
+	if refuter, ok := profiles.Profiles["deepseek-hybrid"].Roles["review-refuter"]; ok {
+		if refuter.Runtime != config.RuntimeExternalMCP {
+			t.Fatalf("deepseek-hybrid review-refuter runtime = %q, want %q", refuter.Runtime, config.RuntimeExternalMCP)
+		}
+	}
+
+	server := NewServer(ServerConfig{
+		Workspace: repo,
+		LookupEnv: func(k string) (string, bool) {
+			if k == "DEEPSEEK_API_KEY" {
+				return "ds-secret", true
+			}
+			return "", false
+		},
+	})
+
+	inR, inW := io.Pipe()
+	outR, outW := io.Pipe()
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	serveDone := make(chan error, 1)
+	go func() {
+		serveDone <- server.Serve(ctx, inR, outW)
+		_ = outW.Close()
+	}()
+
+	cli := &rpcClient{t: t, pw: inW, reader: bufio.NewReader(outR)}
+	_ = cli.call("initialize", map[string]any{"protocolVersion": "2024-11-05"})
+	cli.notify("notifications/initialized", map[string]any{})
+
+	startOut, isErr := cli.callTool("odd_review_start", map[string]any{
+		"lenses":             []string{"risk"},
+		"lensesReason":       "external refuter blockers/scope/submit coverage",
+		"requestContextPath": "odd/spec.md",
+	})
+	if isErr {
+		t.Fatalf("odd_review_start failed: %s", startOut)
+	}
+	var startRes rdd.StartResult
+	if err := json.Unmarshal([]byte(startOut), &startRes); err != nil {
+		t.Fatalf("unmarshal StartResult: %v\n%s", err, startOut)
+	}
+	if _, isErr := cli.callTool("odd_review_consent", map[string]any{
+		"lineageId":      startRes.LineageID,
+		"answer":         "granted",
+		"consentBinding": startRes.ConsentBinding,
+	}); isErr {
+		t.Fatal("odd_review_consent failed")
+	}
+
+	submitOut, isErr := cli.callTool("odd_review_submit", map[string]any{
+		"lineageId": startRes.LineageID,
+		"lens":      "risk",
+		"findings": []map[string]any{
+			{
+				"id":        blockID,
+				"severity":  "SEVERE",
+				"causality": "candidate",
+				"location":  "main.go:1",
+				"claim":     "candidate severe blocker for the refuter pass",
+			},
+			{
+				"id":        advisoryID,
+				"severity":  "WARNING",
+				"causality": "candidate",
+				"location":  "main.go:3",
+				"claim":     "advisory that must never reach the refuter",
+			},
+		},
+	})
+	if isErr {
+		t.Fatalf("odd_review_submit failed: %s", submitOut)
+	}
+
+	statusOut, isErr := cli.callTool("odd_review_status", map[string]any{"lineageId": startRes.LineageID})
+	if isErr {
+		t.Fatalf("odd_review_status failed: %s", statusOut)
+	}
+	if !strings.Contains(statusOut, rdd.StatusCollectingRefuter) {
+		t.Fatalf("expected lineage status %q after severe blocker submit, got: %s", rdd.StatusCollectingRefuter, statusOut)
+	}
+
+	runOut, isErr := cli.callTool("odd_review_run_lenses", map[string]any{
+		"lineageId": startRes.LineageID,
+	})
+	if isErr {
+		t.Fatalf("odd_review_run_lenses (refuter) failed: %s", runOut)
+	}
+
+	var runRes struct {
+		LineageID      string `json:"lineageId"`
+		Status         string `json:"status"`
+		ExecutedLenses []struct {
+			Lens               string `json:"lens"`
+			Role               string `json:"role"`
+			Status             string `json:"status"`
+			SubmittedToLineage bool   `json:"submittedToLineage"`
+			TaskID             string `json:"taskId"`
+			Error              string `json:"error"`
+		} `json:"executedLenses"`
+		NativeLensesPending []string          `json:"nativeLensesPending"`
+		NextAction          string            `json:"nextAction"`
+		ReviewStatus        rdd.LineageStatus `json:"reviewStatus"`
+	}
+	if err := json.Unmarshal([]byte(runOut), &runRes); err != nil {
+		t.Fatalf("unmarshal odd_review_run_lenses result: %v\n%s", err, runOut)
+	}
+	if runRes.LineageID != startRes.LineageID {
+		t.Fatalf("lineageId = %q, want %q", runRes.LineageID, startRes.LineageID)
+	}
+	if runRes.Status != "completed" {
+		t.Fatalf("run status = %q, want completed: %s", runRes.Status, runOut)
+	}
+	if len(runRes.ExecutedLenses) != 1 {
+		t.Fatalf("executedLenses len = %d, want 1 (only the refuter): %s", len(runRes.ExecutedLenses), runOut)
+	}
+	refuter := runRes.ExecutedLenses[0]
+	if refuter.Lens != "refuter" {
+		t.Fatalf("executedLenses[0].lens = %q, want %q", refuter.Lens, "refuter")
+	}
+	if !refuter.SubmittedToLineage {
+		t.Fatalf("executedLenses[0].submittedToLineage = false, want true: %s", runOut)
+	}
+	if refuter.Status != "completed" {
+		t.Fatalf("executedLenses[0].status = %q, want completed: %s", refuter.Status, runOut)
+	}
+	if len(runRes.NativeLensesPending) != 0 {
+		t.Fatalf("expected no nativeLensesPending, got %v", runRes.NativeLensesPending)
+	}
+	if runRes.ReviewStatus.Status != rdd.StatusApprovedPending {
+		t.Fatalf("reviewStatus.status = %q, want %q: %s", runRes.ReviewStatus.Status, rdd.StatusApprovedPending, runOut)
+	}
+
+	if n := llmCalls.Load(); n > 3 {
+		t.Fatalf("external refuter made %d LLM calls, want at most 3 (no post-submit summary turn)", n)
+	}
+	if !sawBlockersOnly.Load() {
+		t.Fatal("external refuter never observed the pending blocker list")
+	}
+	if !sawScopeRequestContext.Load() {
+		t.Fatal("external refuter never observed requestContext + numbered scope lines")
+	}
+	if !submittedVerdicts.Load() {
+		t.Fatal("external refuter never submitted refuter verdicts")
+	}
+
+	_ = inW.Close()
+	if err := <-serveDone; err != nil {
+		t.Fatalf("Serve error: %v", err)
+	}
+}
+
+func TestMCPReviewRunLensesEvictsStaleLensBatchOnPhaseChange(t *testing.T) {
+	repo := initMCPRepo(t)
+	if err := os.WriteFile(filepath.Join(repo, "main.go"), []byte("package main\n\nfunc main() { println(41) }\n"), 0o644); err != nil {
+		t.Fatalf("write main.go: %v", err)
+	}
+
+	server := NewServer(ServerConfig{Workspace: repo})
+
+	inR, inW := io.Pipe()
+	outR, outW := io.Pipe()
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	serveDone := make(chan error, 1)
+	go func() {
+		serveDone <- server.Serve(ctx, inR, outW)
+		_ = outW.Close()
+	}()
+
+	cli := &rpcClient{t: t, pw: inW, reader: bufio.NewReader(outR)}
+	_ = cli.call("initialize", map[string]any{"protocolVersion": "2024-11-05"})
+	cli.notify("notifications/initialized", map[string]any{})
+
+	ws, err := server.resolveWorkspace(repo)
+	if err != nil {
+		t.Fatalf("resolveWorkspace: %v", err)
+	}
+
+	// Start a lineage and seed a stale 4R batch keyed to the current revision.
+	startRes := startAndGrantLineage(t, cli, "stale lens batch eviction")
+	submitOut, isErr := cli.callTool("odd_review_submit", map[string]any{
+		"lineageId": startRes.LineageID,
+		"lens":      "risk",
+		"findings": []map[string]any{
+			{
+				"id":        "BLK-PHASE",
+				"severity":  "SEVERE",
+				"causality": "candidate",
+				"location":  "main.go:1",
+				"claim":     "candidate severe blocker to force the refuter phase",
+			},
+		},
+	})
+	if isErr {
+		t.Fatalf("odd_review_submit failed: %s", submitOut)
+	}
+	refuterStatus, err := ws.rdd.Status(startRes.LineageID)
+	if err != nil {
+		t.Fatalf("Status: %v", err)
+	}
+	if refuterStatus.Status != rdd.StatusCollectingRefuter {
+		t.Fatalf("status = %q, want %q", refuterStatus.Status, rdd.StatusCollectingRefuter)
+	}
+
+	stale := &inFlightLensBatch{
+		revision:     refuterStatus.Revision,
+		phase:        rdd.StatusCollectingLenses,
+		targetLenses: []string{"risk"},
+		trackedSet:   map[string]bool{"risk": true},
+		nativeSet:    map[string]bool{},
+		allDone:      make(chan struct{}),
+	}
+	close(stale.allDone)
+	ws.batchMu.Lock()
+	if ws.lensBatches == nil {
+		ws.lensBatches = make(map[string]*inFlightLensBatch)
+	}
+	ws.lensBatches[startRes.LineageID] = stale
+	ws.batchMu.Unlock()
+
+	runOut, isErr := cli.callTool("odd_review_run_lenses", map[string]any{
+		"lineageId": startRes.LineageID,
+	})
+	if isErr {
+		t.Fatalf("stale 4R batch blocked the refuter phase: %s", runOut)
+	}
+	var runRes struct {
+		Status              string            `json:"status"`
+		NativeLensesPending []string          `json:"nativeLensesPending"`
+		ReviewStatus        rdd.LineageStatus `json:"reviewStatus"`
+	}
+	if err := json.Unmarshal([]byte(runOut), &runRes); err != nil {
+		t.Fatalf("unmarshal run result: %v\n%s", err, runOut)
+	}
+	if runRes.Status != "completed" {
+		t.Fatalf("status = %q, want completed: %s", runRes.Status, runOut)
+	}
+	if len(runRes.NativeLensesPending) != 1 || runRes.NativeLensesPending[0] != "review-refuter" {
+		t.Fatalf("nativeLensesPending = %v, want [review-refuter]: %s", runRes.NativeLensesPending, runOut)
+	}
+	if runRes.ReviewStatus.Status != rdd.StatusCollectingRefuter {
+		t.Fatalf("reviewStatus.status = %q, want %q", runRes.ReviewStatus.Status, rdd.StatusCollectingRefuter)
+	}
+	ws.batchMu.Lock()
+	reused := ws.lensBatches[startRes.LineageID] == stale
+	ws.batchMu.Unlock()
+	if reused {
+		t.Fatal("stale collecting_lenses batch was reused during collecting_refuter")
+	}
+
+	// An abandoned lineage must be rejected rather than served from the stale batch.
+	abandonRes := startAndGrantLineage(t, cli, "abandoned lens batch eviction")
+	abandonedStatus, err := ws.rdd.Status(abandonRes.LineageID)
+	if err != nil {
+		t.Fatalf("Status (abandon target): %v", err)
+	}
+	if _, isErr := cli.callTool("odd_review_abandon", map[string]any{
+		"lineageId": abandonRes.LineageID,
+		"reason":    "phase eviction regression coverage",
+	}); isErr {
+		t.Fatal("odd_review_abandon failed")
+	}
+	abandonedStale := &inFlightLensBatch{
+		revision:     abandonedStatus.Revision,
+		phase:        rdd.StatusCollectingLenses,
+		targetLenses: []string{"risk"},
+		trackedSet:   map[string]bool{"risk": true},
+		nativeSet:    map[string]bool{},
+		allDone:      make(chan struct{}),
+	}
+	close(abandonedStale.allDone)
+	ws.batchMu.Lock()
+	ws.lensBatches[abandonRes.LineageID] = abandonedStale
+	ws.batchMu.Unlock()
+
+	if out, isErr := cli.callTool("odd_review_run_lenses", map[string]any{
+		"lineageId": abandonRes.LineageID,
+	}); !isErr {
+		t.Fatalf("expected odd_review_run_lenses to reject an abandoned lineage, got %s", out)
+	}
+
+	_ = inW.Close()
+	if err := <-serveDone; err != nil {
+		t.Fatalf("Serve error: %v", err)
+	}
+}
+
+// TestMCPReviewRunLensesRefuterFinishesBetweenPollsCorrectionRequiredAndEscalated covers
+// RESILIENCE-1 / REL-1: an external review-refuter batch that finishes BETWEEN polls must
+// still be re-attachable via odd_review_run_lenses(lineageId) so the model collects the
+// completed result instead of orphaning the batch (correction_required case) or losing the
+// escalation (unknown verdict case).
+func TestMCPReviewRunLensesRefuterFinishesBetweenPollsCorrectionRequiredAndEscalated(t *testing.T) {
+	cases := []struct {
+		name       string
+		verdict    string
+		wantStatus string
+	}{
+		{name: "confirmed verdict yields correction_required", verdict: rdd.VerdictConfirmed, wantStatus: rdd.StatusCorrectionReq},
+		{name: "unknown verdict yields escalated", verdict: rdd.VerdictUnknown, wantStatus: rdd.StatusEscalated},
+	}
+
+	for _, tc := range cases {
+		tc := tc
+		t.Run(tc.name, func(t *testing.T) {
+			gate := make(chan struct{})
+			var mu sync.Mutex
+			calls := 0
+
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				mu.Lock()
+				idx := calls
+				calls++
+				mu.Unlock()
+
+				// Hold the first LLM turn open so poll 1 observes status "running".
+				if idx == 0 {
+					select {
+					case <-gate:
+					case <-r.Context().Done():
+						return
+					}
+				}
+
+				w.Header().Set("Content-Type", "application/json")
+				var toolName, toolArgs string
+				switch idx {
+				case 0:
+					toolName = "read_review_blockers"
+					toolArgs = `{}`
+				case 1:
+					toolName = "read_review_scope"
+					toolArgs = `{"cursor":0}`
+				case 2:
+					toolName = "submit_review_findings"
+					toolArgs = `{"refuterVerdicts":[{"findingId":"BLK-REF","verdict":"` + tc.verdict +
+						`","rationale":"main.go:3 adjudicated against the frozen snapshot"}]}`
+				default:
+					_ = json.NewEncoder(w).Encode(map[string]any{
+						"id": "l3", "model": "deepseek-v4-pro",
+						"choices": []map[string]any{{
+							"index": 0,
+							"message": map[string]any{
+								"role":              "assistant",
+								"content":           "done",
+								"reasoning_content": "done",
+							},
+							"finish_reason": "stop",
+						}},
+					})
+					return
+				}
+				_ = json.NewEncoder(w).Encode(map[string]any{
+					"id": "l1", "model": "deepseek-v4-pro",
+					"choices": []map[string]any{{
+						"index": 0,
+						"message": map[string]any{
+							"role":              "assistant",
+							"content":           "",
+							"reasoning_content": "working",
+							"tool_calls": []map[string]any{{
+								"id":   "call_" + toolName,
+								"type": "function",
+								"function": map[string]any{
+									"name":      toolName,
+									"arguments": toolArgs,
+								},
+							}},
+						},
+						"finish_reason": "tool_calls",
+					}},
+				})
+			}))
+			defer srv.Close()
+
+			repo := initMCPRepo(t)
+			if err := os.WriteFile(filepath.Join(repo, "main.go"), []byte("package main\n\nfunc main() { println(21) }\n"), 0o644); err != nil {
+				t.Fatalf("write main.go: %v", err)
+			}
+			profiles := config.DefaultProfilesConfig()
+			profiles.ActiveProfile = "deepseek-hybrid"
+			ds := profiles.Providers["deepseek"]
+			ds.BaseURL = srv.URL + "/v1"
+			profiles.Providers["deepseek"] = ds
+			if err := config.SaveProfiles(repo, profiles); err != nil {
+				t.Fatalf("SaveProfiles: %v", err)
+			}
+
+			server := NewServer(ServerConfig{
+				Workspace: repo,
+				LookupEnv: func(k string) (string, bool) {
+					if k == "DEEPSEEK_API_KEY" {
+						return "ds-secret", true
+					}
+					return "", false
+				},
+			})
+
+			inR, inW := io.Pipe()
+			outR, outW := io.Pipe()
+			ctx, cancel := context.WithCancel(context.Background())
+			defer cancel()
+			serveDone := make(chan error, 1)
+			go func() {
+				serveDone <- server.Serve(ctx, inR, outW)
+				_ = outW.Close()
+			}()
+
+			cli := &rpcClient{t: t, pw: inW, reader: bufio.NewReader(outR)}
+			_ = cli.call("initialize", map[string]any{"protocolVersion": "2024-11-05"})
+			cli.notify("notifications/initialized", map[string]any{})
+
+			startRes := startAndGrantLineage(t, cli, "external refuter finish-between-polls coverage")
+
+			submitOut, isErr := cli.callTool("odd_review_submit", map[string]any{
+				"lineageId": startRes.LineageID,
+				"lens":      "risk",
+				"findings": []map[string]any{{
+					"id":        "BLK-REF",
+					"severity":  "SEVERE",
+					"causality": "candidate",
+					"location":  "main.go:3",
+					"claim":     "candidate severe blocker forcing the external refuter phase",
+				}},
+			})
+			if isErr {
+				t.Fatalf("odd_review_submit failed: %s", submitOut)
+			}
+
+			// Poll 1: refuter batch starts and is still running (first LLM turn gated).
+			poll1Out, isErr := cli.callTool("odd_review_run_lenses", map[string]any{
+				"lineageId":   startRes.LineageID,
+				"waitSeconds": 0,
+			})
+			if isErr {
+				t.Fatalf("poll 1 failed: %s", poll1Out)
+			}
+			var poll1 struct {
+				Status        string   `json:"status"`
+				RunningLenses []string `json:"runningLenses"`
+			}
+			if err := json.Unmarshal([]byte(poll1Out), &poll1); err != nil {
+				t.Fatalf("unmarshal poll 1: %v\n%s", err, poll1Out)
+			}
+			if poll1.Status != "running" {
+				t.Fatalf("poll 1 status = %q, want running: %s", poll1.Status, poll1Out)
+			}
+			if len(poll1.RunningLenses) != 1 || poll1.RunningLenses[0] != rdd.LensRefuter {
+				t.Fatalf("poll 1 runningLenses = %v, want [%s]: %s", poll1.RunningLenses, rdd.LensRefuter, poll1Out)
+			}
+
+			// Let the external refuter finish entirely between poll 1 and poll 2.
+			close(gate)
+
+			deadline := time.Now().Add(5 * time.Second)
+			var settledStatus string
+			for time.Now().Before(deadline) {
+				stOut, stErr := cli.callTool("odd_review_status", map[string]any{"lineageId": startRes.LineageID})
+				if !stErr {
+					var stRes struct {
+						Status string `json:"status"`
+					}
+					if err := json.Unmarshal([]byte(stOut), &stRes); err == nil {
+						settledStatus = stRes.Status
+						if settledStatus == tc.wantStatus {
+							break
+						}
+					}
+				}
+				time.Sleep(5 * time.Millisecond)
+			}
+			if settledStatus != tc.wantStatus {
+				t.Fatalf("lineage status before poll 2 = %q, want %q", settledStatus, tc.wantStatus)
+			}
+
+			// Poll 2: re-attach by lineageId only (no lenses) must return the finished batch.
+			poll2Out, isErr := cli.callTool("odd_review_run_lenses", map[string]any{
+				"lineageId": startRes.LineageID,
+			})
+			if isErr {
+				t.Fatalf("re-attach after the refuter finished between polls failed: %s", poll2Out)
+			}
+			var poll2 struct {
+				Status         string `json:"status"`
+				ExecutedLenses []struct {
+					Lens               string `json:"lens"`
+					SubmittedToLineage bool   `json:"submittedToLineage"`
+					FallbackToNative   bool   `json:"fallbackToNative"`
+				} `json:"executedLenses"`
+				ReviewStatus rdd.LineageStatus `json:"reviewStatus"`
+			}
+			if err := json.Unmarshal([]byte(poll2Out), &poll2); err != nil {
+				t.Fatalf("unmarshal poll 2: %v\n%s", err, poll2Out)
+			}
+			if poll2.Status != "completed" {
+				t.Fatalf("poll 2 status = %q, want completed: %s", poll2.Status, poll2Out)
+			}
+			if len(poll2.ExecutedLenses) != 1 {
+				t.Fatalf("poll 2 executedLenses = %+v, want exactly one refuter entry: %s", poll2.ExecutedLenses, poll2Out)
+			}
+			if poll2.ExecutedLenses[0].Lens != rdd.LensRefuter {
+				t.Fatalf("poll 2 executedLenses[0].lens = %q, want %q: %s", poll2.ExecutedLenses[0].Lens, rdd.LensRefuter, poll2Out)
+			}
+			if !poll2.ExecutedLenses[0].SubmittedToLineage {
+				t.Fatalf("poll 2 executedLenses[0].submittedToLineage = false, want true: %s", poll2Out)
+			}
+			if poll2.ExecutedLenses[0].FallbackToNative {
+				t.Fatalf("poll 2 executedLenses[0].fallbackToNative = true, want false: %s", poll2Out)
+			}
+			if poll2.ReviewStatus.Status != tc.wantStatus {
+				t.Fatalf("poll 2 reviewStatus.status = %q, want %q: %s", poll2.ReviewStatus.Status, tc.wantStatus, poll2Out)
+			}
+
+			_ = inW.Close()
+			if err := <-serveDone; err != nil {
+				t.Fatalf("Serve error: %v", err)
+			}
+		})
+	}
+}
+
+func startAndGrantLineage(t *testing.T, cli *rpcClient, reason string) rdd.StartResult {
+	t.Helper()
+	startOut, isErr := cli.callTool("odd_review_start", map[string]any{
+		"lenses":       []string{"risk"},
+		"lensesReason": reason,
+	})
+	if isErr {
+		t.Fatalf("odd_review_start failed: %s", startOut)
+	}
+	var startRes rdd.StartResult
+	if err := json.Unmarshal([]byte(startOut), &startRes); err != nil {
+		t.Fatalf("unmarshal StartResult: %v\n%s", err, startOut)
+	}
+	if _, isErr := cli.callTool("odd_review_consent", map[string]any{
+		"lineageId":      startRes.LineageID,
+		"answer":         "granted",
+		"consentBinding": startRes.ConsentBinding,
+	}); isErr {
+		t.Fatal("odd_review_consent failed")
+	}
+	return startRes
+}
+
+func TestMCPReviewRunLensesNativeRefuterReturnsNativePending(t *testing.T) {
+	repo := initMCPRepo(t)
+	if err := os.WriteFile(filepath.Join(repo, "main.go"), []byte("package main\n\nfunc main() { println(13) }\n"), 0o644); err != nil {
+		t.Fatalf("write main.go: %v", err)
+	}
+
+	server := NewServer(ServerConfig{Workspace: repo})
+
+	inR, inW := io.Pipe()
+	outR, outW := io.Pipe()
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	serveDone := make(chan error, 1)
+	go func() {
+		serveDone <- server.Serve(ctx, inR, outW)
+		_ = outW.Close()
+	}()
+
+	cli := &rpcClient{t: t, pw: inW, reader: bufio.NewReader(outR)}
+	_ = cli.call("initialize", map[string]any{"protocolVersion": "2024-11-05"})
+	cli.notify("notifications/initialized", map[string]any{})
+
+	startOut, isErr := cli.callTool("odd_review_start", map[string]any{
+		"lenses":       []string{"risk"},
+		"lensesReason": "native refuter pending routing",
+	})
+	if isErr {
+		t.Fatalf("odd_review_start failed: %s", startOut)
+	}
+	var startRes rdd.StartResult
+	if err := json.Unmarshal([]byte(startOut), &startRes); err != nil {
+		t.Fatalf("unmarshal StartResult: %v\n%s", err, startOut)
+	}
+	if _, isErr := cli.callTool("odd_review_consent", map[string]any{
+		"lineageId":      startRes.LineageID,
+		"answer":         "granted",
+		"consentBinding": startRes.ConsentBinding,
+	}); isErr {
+		t.Fatal("odd_review_consent failed")
+	}
+
+	submitOut, isErr := cli.callTool("odd_review_submit", map[string]any{
+		"lineageId": startRes.LineageID,
+		"lens":      "risk",
+		"findings": []map[string]any{
+			{
+				"id":        "BLK-1",
+				"severity":  "SEVERE",
+				"causality": "candidate",
+				"location":  "main.go:1",
+				"claim":     "candidate severe blocker for the native refuter pass",
+			},
+		},
+	})
+	if isErr {
+		t.Fatalf("odd_review_submit failed: %s", submitOut)
+	}
+
+	statusOut, isErr := cli.callTool("odd_review_status", map[string]any{"lineageId": startRes.LineageID})
+	if isErr {
+		t.Fatalf("odd_review_status failed: %s", statusOut)
+	}
+	if !strings.Contains(statusOut, rdd.StatusCollectingRefuter) {
+		t.Fatalf("expected lineage status %q after severe blocker submit, got: %s", rdd.StatusCollectingRefuter, statusOut)
+	}
+
+	type nativeRunResult struct {
+		LineageID           string            `json:"lineageId"`
+		Status              string            `json:"status"`
+		ExecutedLenses      []json.RawMessage `json:"executedLenses"`
+		NativeLensesPending []string          `json:"nativeLensesPending"`
+		NextAction          string            `json:"nextAction"`
+		ReviewStatus        rdd.LineageStatus `json:"reviewStatus"`
+	}
+	assertNativePending := func(label, out string) {
+		t.Helper()
+		var res nativeRunResult
+		if err := json.Unmarshal([]byte(out), &res); err != nil {
+			t.Fatalf("%s: unmarshal result: %v\n%s", label, err, out)
+		}
+		if res.Status != "completed" {
+			t.Fatalf("%s: status = %q, want completed: %s", label, res.Status, out)
+		}
+		if len(res.ExecutedLenses) != 0 {
+			t.Fatalf("%s: expected no executedLenses for a native-only refuter, got %d: %s", label, len(res.ExecutedLenses), out)
+		}
+		if len(res.NativeLensesPending) != 1 || res.NativeLensesPending[0] != "review-refuter" {
+			t.Fatalf("%s: nativeLensesPending = %v, want [review-refuter]: %s", label, res.NativeLensesPending, out)
+		}
+		if !strings.Contains(res.NextAction, "review-refuter") {
+			t.Fatalf("%s: nextAction = %q, want it to mention review-refuter", label, res.NextAction)
+		}
+		if res.ReviewStatus.Status != rdd.StatusCollectingRefuter {
+			t.Fatalf("%s: reviewStatus.status = %q, want %q: %s", label, res.ReviewStatus.Status, rdd.StatusCollectingRefuter, out)
+		}
+	}
+
+	implicitOut, isErr := cli.callTool("odd_review_run_lenses", map[string]any{
+		"lineageId": startRes.LineageID,
+	})
+	if isErr {
+		t.Fatalf("odd_review_run_lenses (implicit refuter) failed: %s", implicitOut)
+	}
+	assertNativePending("implicit refuter", implicitOut)
+
+	explicitOut, isErr := cli.callTool("odd_review_run_lenses", map[string]any{
+		"lineageId": startRes.LineageID,
+		"lenses":    []string{"refuter"},
+	})
+	if isErr {
+		t.Fatalf("odd_review_run_lenses (explicit refuter) failed: %s", explicitOut)
+	}
+	assertNativePending("explicit refuter", explicitOut)
+
+	staleOut, isErr := cli.callTool("odd_review_run_lenses", map[string]any{
+		"lineageId": startRes.LineageID,
+		"lenses":    []string{"risk"},
+	})
+	if !isErr {
+		t.Fatalf("expected tool error for lenses=[risk] during collecting_refuter, got: %s", staleOut)
+	}
+
+	_ = inW.Close()
+	if err := <-serveDone; err != nil {
+		t.Fatalf("Serve error: %v", err)
+	}
+}
+
+// scopePageView decodes an odd_review_scope page while distinguishing an omitted
+// "content" key (diff-first scope) from an explicitly empty one.
+type scopePageView struct {
+	Mode           string `json:"mode"`
+	HasMore        bool   `json:"hasMore"`
+	NextCursor     int    `json:"nextCursor"`
+	RequestContext string `json:"requestContext"`
+	Files          []struct {
+		Path       string  `json:"path"`
+		Diff       string  `json:"diff"`
+		Content    *string `json:"content"`
+		TotalLines int     `json:"totalLines"`
+	} `json:"files"`
+}
+
+// frozenFileRangeView decodes an odd_review_file response.
+type frozenFileRangeView struct {
+	LineageID  string `json:"lineageId"`
+	Path       string `json:"path"`
+	StartLine  int    `json:"startLine"`
+	EndLine    int    `json:"endLine"`
+	TotalLines int    `json:"totalLines"`
+	HasMore    bool   `json:"hasMore"`
+	Content    string `json:"content"`
+}
+
+func findScopeFileView(t *testing.T, page scopePageView, path string) int {
+	t.Helper()
+	for i := range page.Files {
+		if page.Files[i].Path == path {
+			return i
+		}
+	}
+	t.Fatalf("scope page missing file %q: %+v", path, page.Files)
+	return -1
+}
+
+func TestMCPReviewScopeModeDiffAndFrozenFileRangeReads(t *testing.T) {
+	repo := initMCPRepo(t)
+	const frozenMain = "package main\n\nfunc main() { println(1) }\n// trailing frozen line\n"
+	if err := os.WriteFile(filepath.Join(repo, "main.go"), []byte(frozenMain), 0o644); err != nil {
+		t.Fatalf("write main.go: %v", err)
+	}
+	const envSecret = "SUPER_SECRET_ENV_TOKEN"
+	if err := os.WriteFile(filepath.Join(repo, ".env"), []byte("API_KEY="+envSecret+"\n"), 0o644); err != nil {
+		t.Fatalf("write .env: %v", err)
+	}
+
+	server := NewServer(ServerConfig{Workspace: repo})
+	inR, inW := io.Pipe()
+	outR, outW := io.Pipe()
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	serveDone := make(chan error, 1)
+	go func() {
+		serveDone <- server.Serve(ctx, inR, outW)
+		_ = outW.Close()
+	}()
+
+	cli := &rpcClient{t: t, pw: inW, reader: bufio.NewReader(outR)}
+	_ = cli.call("initialize", map[string]any{"protocolVersion": "2024-11-05"})
+	cli.notify("notifications/initialized", map[string]any{})
+
+	startOut, isErr := cli.callTool("odd_review_start", map[string]any{
+		"lenses":            []string{"risk"},
+		"lensesReason":      "diff-first scope plus frozen file ranges",
+		"untrackedScope":    rdd.UntrackedScopeSelect,
+		"intendedUntracked": []string{".env"},
+	})
+	if isErr {
+		t.Fatalf("odd_review_start failed: %s", startOut)
+	}
+	var startRes rdd.StartResult
+	if err := json.Unmarshal([]byte(startOut), &startRes); err != nil {
+		t.Fatalf("unmarshal StartResult: %v\n%s", err, startOut)
+	}
+	if _, isErr := cli.callTool("odd_review_consent", map[string]any{
+		"lineageId":      startRes.LineageID,
+		"answer":         "granted",
+		"consentBinding": startRes.ConsentBinding,
+	}); isErr {
+		t.Fatal("odd_review_consent failed")
+	}
+
+	// 1. Omitting mode must preserve the fully backward-compatible full payload.
+	fullOut, isErr := cli.callTool("odd_review_scope", map[string]any{
+		"lineageId": startRes.LineageID,
+		"cursor":    0,
+		"limit":     10,
+	})
+	if isErr {
+		t.Fatalf("odd_review_scope (default mode) failed: %s", fullOut)
+	}
+	var fullPage scopePageView
+	if err := json.Unmarshal([]byte(fullOut), &fullPage); err != nil {
+		t.Fatalf("unmarshal full scope page: %v\n%s", err, fullOut)
+	}
+	if fullPage.Mode != "" {
+		t.Fatalf("default scope page mode = %q, want empty (full)", fullPage.Mode)
+	}
+	mainIdx := findScopeFileView(t, fullPage, "main.go")
+	if fullPage.Files[mainIdx].Content == nil || *fullPage.Files[mainIdx].Content != frozenMain {
+		t.Fatalf("default scope main.go content = %v, want full frozen content", fullPage.Files[mainIdx].Content)
+	}
+	if fullPage.Files[mainIdx].TotalLines != 0 {
+		t.Fatalf("default scope main.go totalLines = %d, want 0", fullPage.Files[mainIdx].TotalLines)
+	}
+	envIdx := findScopeFileView(t, fullPage, ".env")
+	if fullPage.Files[envIdx].Content == nil || *fullPage.Files[envIdx].Content != "[REDACTED SENSITIVE FILE CONTENT]" {
+		t.Fatalf("default scope .env content = %v, want redaction placeholder", fullPage.Files[envIdx].Content)
+	}
+
+	// 2. mode:"diff" must omit content and expose totalLines + mode:"diff".
+	diffOut, isErr := cli.callTool("odd_review_scope", map[string]any{
+		"lineageId": startRes.LineageID,
+		"cursor":    0,
+		"limit":     10,
+		"mode":      rdd.ScopeModeDiff,
+	})
+	if isErr {
+		t.Fatalf("odd_review_scope (diff mode) failed: %s", diffOut)
+	}
+	var diffPage scopePageView
+	if err := json.Unmarshal([]byte(diffOut), &diffPage); err != nil {
+		t.Fatalf("unmarshal diff scope page: %v\n%s", err, diffOut)
+	}
+	if diffPage.Mode != rdd.ScopeModeDiff {
+		t.Fatalf("diff scope page mode = %q, want %q", diffPage.Mode, rdd.ScopeModeDiff)
+	}
+	diffMainIdx := findScopeFileView(t, diffPage, "main.go")
+	if diffPage.Files[diffMainIdx].Content != nil {
+		t.Fatalf("diff scope main.go leaked content %q, want it omitted", *diffPage.Files[diffMainIdx].Content)
+	}
+	if diffPage.Files[diffMainIdx].TotalLines != 4 {
+		t.Fatalf("diff scope main.go totalLines = %d, want 4", diffPage.Files[diffMainIdx].TotalLines)
+	}
+	if strings.Contains(diffOut, envSecret) {
+		t.Fatalf("diff scope leaked the .env secret: %s", diffOut)
+	}
+
+	// 3. Live worktree edits must never leak into frozen range reads.
+	if err := os.WriteFile(filepath.Join(repo, "main.go"), []byte("package main\n\nfunc main() { /* LIVE MUTATION */ }\n"), 0o644); err != nil {
+		t.Fatalf("mutate live main.go: %v", err)
+	}
+	rangeOut, isErr := cli.callTool("odd_review_file", map[string]any{
+		"lineageId": startRes.LineageID,
+		"path":      "main.go",
+		"startLine": 3,
+		"endLine":   3,
+	})
+	if isErr {
+		t.Fatalf("odd_review_file failed: %s", rangeOut)
+	}
+	if strings.Contains(rangeOut, "LIVE MUTATION") {
+		t.Fatalf("odd_review_file leaked the live worktree: %s", rangeOut)
+	}
+	var rangeRes frozenFileRangeView
+	if err := json.Unmarshal([]byte(rangeOut), &rangeRes); err != nil {
+		t.Fatalf("unmarshal frozen file range: %v\n%s", err, rangeOut)
+	}
+	if rangeRes.Path != "main.go" || rangeRes.StartLine != 3 || rangeRes.EndLine != 3 {
+		t.Fatalf("frozen file range bounds = %+v, want main.go 3..3", rangeRes)
+	}
+	if rangeRes.TotalLines != 4 || !rangeRes.HasMore {
+		t.Fatalf("frozen file range total/more = %d/%v, want 4/true", rangeRes.TotalLines, rangeRes.HasMore)
+	}
+	if want := "3: func main() { println(1) }\n"; rangeRes.Content != want {
+		t.Fatalf("frozen file range content = %q, want exact frozen %q", rangeRes.Content, want)
+	}
+
+	// 4. Paths outside the frozen snapshot must be rejected.
+	missingOut, isErr := cli.callTool("odd_review_file", map[string]any{
+		"lineageId": startRes.LineageID,
+		"path":      "not-frozen.go",
+	})
+	if !isErr || !strings.Contains(missingOut, "not part of frozen snapshot") {
+		t.Fatalf("odd_review_file on missing path unexpected (err=%v): %s", isErr, missingOut)
+	}
+
+	// 5. Sensitive frozen paths stay redacted in range reads.
+	envOut, isErr := cli.callTool("odd_review_file", map[string]any{
+		"lineageId": startRes.LineageID,
+		"path":      ".env",
+	})
+	if isErr {
+		t.Fatalf("odd_review_file(.env) failed: %s", envOut)
+	}
+	if strings.Contains(envOut, envSecret) {
+		t.Fatalf("odd_review_file leaked the .env secret: %s", envOut)
+	}
+	var envRange frozenFileRangeView
+	if err := json.Unmarshal([]byte(envOut), &envRange); err != nil {
+		t.Fatalf("unmarshal .env frozen range: %v\n%s", err, envOut)
+	}
+	if envRange.Content != "[REDACTED SENSITIVE FILE CONTENT]" {
+		t.Fatalf("odd_review_file(.env) content = %q, want redaction placeholder", envRange.Content)
+	}
+
+	_ = inW.Close()
+	if err := <-serveDone; err != nil {
+		t.Fatalf("Serve error: %v", err)
+	}
+}
+
+func TestMCPExternalLensUsesDiffFirstScopeAndFrozenFileRange(t *testing.T) {
+	const frozenMain = "package main\n\nfunc main() { println(2) }\n// frozen tail\n"
+	var (
+		seenToolNames     []string
+		toolNamesRecorded atomic.Bool
+		sawDiffScope      atomic.Bool
+		sawFrozenRange    atomic.Bool
+		sawSubmitted      atomic.Bool
+		postSubmitTurns   atomic.Int32
+	)
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var payload map[string]any
+		if err := json.NewDecoder(r.Body).Decode(&payload); err != nil {
+			http.Error(w, err.Error(), http.StatusBadRequest)
+			return
+		}
+		if rawTools, ok := payload["tools"].([]any); ok && toolNamesRecorded.CompareAndSwap(false, true) {
+			for _, rawTool := range rawTools {
+				fn, _ := rawTool.(map[string]any)["function"].(map[string]any)
+				name, _ := fn["name"].(string)
+				seenToolNames = append(seenToolNames, name)
+			}
+		}
+		msgs, _ := payload["messages"].([]any)
+		toolOutputs := make([]string, 0, len(msgs))
+		for _, rawM := range msgs {
+			m, _ := rawM.(map[string]any)
+			if m == nil || m["role"] != "tool" {
+				continue
+			}
+			content, _ := m["content"].(string)
+			toolOutputs = append(toolOutputs, content)
+		}
+
+		w.Header().Set("Content-Type", "application/json")
+		switch len(toolOutputs) {
+		case 0:
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"id": "d1", "model": "deepseek-v4-pro",
+				"choices": []map[string]any{{
+					"index": 0,
+					"message": map[string]any{
+						"role":              "assistant",
+						"content":           "",
+						"reasoning_content": "reading diff-first scope",
+						"tool_calls": []map[string]any{{
+							"id":   "call_scope",
+							"type": "function",
+							"function": map[string]any{
+								"name":      "read_review_scope",
+								"arguments": `{"cursor":0}`,
+							},
+						}},
+					},
+					"finish_reason": "tool_calls",
+				}},
+			})
+		case 1:
+			scopeOut := toolOutputs[0]
+			var scopeRes scopePageView
+			if err := json.Unmarshal([]byte(scopeOut), &scopeRes); err != nil {
+				t.Errorf("read_review_scope output is not valid JSON: %v\n%s", err, scopeOut)
+			} else {
+				if scopeRes.Mode != rdd.ScopeModeDiff {
+					t.Errorf("read_review_scope default mode = %q, want %q", scopeRes.Mode, rdd.ScopeModeDiff)
+				}
+				found := false
+				for _, f := range scopeRes.Files {
+					if f.Path != "main.go" {
+						continue
+					}
+					found = true
+					if f.Content != nil {
+						t.Errorf("diff-first read_review_scope leaked full content for main.go: %s", scopeOut)
+					}
+					if f.TotalLines != 4 {
+						t.Errorf("diff-first read_review_scope main.go totalLines = %d, want 4", f.TotalLines)
+					}
+				}
+				if !found {
+					t.Errorf("read_review_scope output missing main.go: %s", scopeOut)
+				}
+				if !strings.Contains(scopeOut, "totalLines") {
+					t.Errorf("read_review_scope output missing totalLines metadata: %s", scopeOut)
+				}
+				sawDiffScope.Store(true)
+			}
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"id": "d2", "model": "deepseek-v4-pro",
+				"choices": []map[string]any{{
+					"index": 0,
+					"message": map[string]any{
+						"role":              "assistant",
+						"content":           "",
+						"reasoning_content": "pulling surrounding frozen context",
+						"tool_calls": []map[string]any{{
+							"id":   "call_file",
+							"type": "function",
+							"function": map[string]any{
+								"name":      "read_review_file",
+								"arguments": `{"path":"main.go","startLine":1,"endLine":2}`,
+							},
+						}},
+					},
+					"finish_reason": "tool_calls",
+				}},
+			})
+		case 2:
+			fileOut := toolOutputs[1]
+			var fileRes frozenFileRangeView
+			if err := json.Unmarshal([]byte(fileOut), &fileRes); err != nil {
+				t.Errorf("read_review_file output is not valid JSON: %v\n%s", err, fileOut)
+			} else {
+				if fileRes.Path != "main.go" || fileRes.StartLine != 1 || fileRes.EndLine != 2 {
+					t.Errorf("read_review_file bounds = %+v, want main.go 1..2", fileRes)
+				}
+				if want := "1: package main\n2: \n"; fileRes.Content != want {
+					t.Errorf("read_review_file content = %q, want %q", fileRes.Content, want)
+				}
+				if fileRes.TotalLines != 4 || !fileRes.HasMore {
+					t.Errorf("read_review_file total/more = %d/%v, want 4/true", fileRes.TotalLines, fileRes.HasMore)
+				}
+				sawFrozenRange.Store(true)
+			}
+			sawSubmitted.Store(true)
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"id": "d3", "model": "deepseek-v4-pro",
+				"choices": []map[string]any{{
+					"index": 0,
+					"message": map[string]any{
+						"role":              "assistant",
+						"content":           "",
+						"reasoning_content": "submitting findings",
+						"tool_calls": []map[string]any{{
+							"id":   "call_submit",
+							"type": "function",
+							"function": map[string]any{
+								"name":      "submit_review_findings",
+								"arguments": `{"findings":[{"id":"R-DIFF-1","severity":"WARNING","causality":"candidate","location":"main.go:3","claim":"diff-first review note"}]}`,
+							},
+						}},
+					},
+					"finish_reason": "tool_calls",
+				}},
+			})
+		default:
+			postSubmitTurns.Add(1)
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"id": "dN", "model": "deepseek-v4-pro",
+				"choices": []map[string]any{{
+					"index": 0,
+					"message": map[string]any{
+						"role":    "assistant",
+						"content": "unexpected extra turn",
+					},
+					"finish_reason": "stop",
+				}},
+			})
+		}
+	}))
+	defer srv.Close()
+
+	repo := initMCPRepo(t)
+	if err := os.WriteFile(filepath.Join(repo, "main.go"), []byte(frozenMain), 0o644); err != nil {
+		t.Fatalf("write main.go: %v", err)
+	}
+
+	profiles := config.DefaultProfilesConfig()
+	profiles.ActiveProfile = "deepseek-hybrid"
+	ds := profiles.Providers["deepseek"]
+	ds.BaseURL = srv.URL + "/v1"
+	profiles.Providers["deepseek"] = ds
+	if err := config.SaveProfiles(repo, profiles); err != nil {
+		t.Fatalf("SaveProfiles: %v", err)
+	}
+
+	server := NewServer(ServerConfig{
+		Workspace: repo,
+		LookupEnv: func(k string) (string, bool) {
+			if k == "DEEPSEEK_API_KEY" {
+				return "ds-secret", true
+			}
+			return "", false
+		},
+	})
+
+	inR, inW := io.Pipe()
+	outR, outW := io.Pipe()
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	serveDone := make(chan error, 1)
+	go func() {
+		serveDone <- server.Serve(ctx, inR, outW)
+		_ = outW.Close()
+	}()
+
+	cli := &rpcClient{t: t, pw: inW, reader: bufio.NewReader(outR)}
+	_ = cli.call("initialize", map[string]any{"protocolVersion": "2024-11-05"})
+	cli.notify("notifications/initialized", map[string]any{})
+
+	startOut, isErr := cli.callTool("odd_review_start", map[string]any{
+		"lenses":       []string{"risk"},
+		"lensesReason": "diff-first external lens with frozen range reads",
+	})
+	if isErr {
+		t.Fatalf("odd_review_start failed: %s", startOut)
+	}
+	var startRes rdd.StartResult
+	if err := json.Unmarshal([]byte(startOut), &startRes); err != nil {
+		t.Fatalf("unmarshal StartResult: %v\n%s", err, startOut)
+	}
+	if _, isErr := cli.callTool("odd_review_consent", map[string]any{
+		"lineageId":      startRes.LineageID,
+		"answer":         "granted",
+		"consentBinding": startRes.ConsentBinding,
+	}); isErr {
+		t.Fatal("odd_review_consent failed")
+	}
+
+	runOut, isErr := cli.callTool("odd_external_run", map[string]any{
+		"role":      "review-risk",
+		"lineageId": startRes.LineageID,
+		"task":      "Review the frozen diff-first snapshot.",
+	})
+	if isErr {
+		t.Fatalf("odd_external_run(review-risk) failed: %s", runOut)
+	}
+	var runObj map[string]any
+	if err := json.Unmarshal([]byte(runOut), &runObj); err != nil {
+		t.Fatalf("unmarshal runOut: %v\n%s", err, runOut)
+	}
+	if runObj["status"] != "completed" || runObj["submittedToLineage"] != true {
+		t.Fatalf("unexpected review-risk runObj: %s", runOut)
+	}
+
+	exposed := make(map[string]bool, len(seenToolNames))
+	for _, name := range seenToolNames {
+		exposed[name] = true
+	}
+	for _, want := range []string{"read_review_scope", "read_review_file", "submit_review_findings"} {
+		if !exposed[want] {
+			t.Fatalf("external lens tools missing %q: %v", want, seenToolNames)
+		}
+	}
+	if !sawDiffScope.Load() {
+		t.Fatal("external lens never observed the diff-first read_review_scope payload")
+	}
+	if !sawFrozenRange.Load() {
+		t.Fatal("external lens never observed the frozen read_review_file range")
+	}
+	if !sawSubmitted.Load() {
+		t.Fatal("external lens never submitted its findings")
+	}
+	if n := postSubmitTurns.Load(); n != 0 {
+		t.Fatalf("external lens made %d post-submit LLM turns, want 0", n)
+	}
+
+	statusOut, isErr := cli.callTool("odd_review_status", map[string]any{"lineageId": startRes.LineageID})
+	if isErr || !strings.Contains(statusOut, rdd.StatusApprovedPending) {
+		t.Fatalf("odd_review_status unexpected (err=%v): %s", isErr, statusOut)
+	}
+
+	_ = inW.Close()
+	if err := <-serveDone; err != nil {
+		t.Fatalf("Serve error: %v", err)
+	}
+}
