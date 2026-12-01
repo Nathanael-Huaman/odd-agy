@@ -722,6 +722,129 @@ func TestReviewAgentsScopePaginationAndRubricContract(t *testing.T) {
 	}
 }
 
+// TestExternalAgentBudgetOverflowAskBeforeRaisingCap enforces S13/T12c: the
+// overflow rule must never allow silently or permanently raising external-agent
+// budgets. All three orchestration contracts must document the same ask-first
+// flow (maxReviewFileReads / max_turns / ask_question for temporary cap rises),
+// and the combined always-on rules must stay well under the 24000-byte budget.
+func TestExternalAgentBudgetOverflowAskBeforeRaisingCap(t *testing.T) {
+	const (
+		hardAlwaysOnBudget  = 24000
+		minAlwaysOnHeadroom = 4000
+	)
+
+	rules, err := assets.Rules()
+	if err != nil {
+		t.Fatalf("Rules() error: %v", err)
+	}
+	agents, err := assets.Agents()
+	if err != nil {
+		t.Fatalf("Agents() error: %v", err)
+	}
+
+	ruleByPath := map[string]assets.AssetFile{}
+	var alwaysOnBytes int
+	for _, r := range rules {
+		ruleByPath[r.RelPath] = r
+		fm, _, err := assets.ParseFrontmatter(r.Content)
+		if err != nil {
+			t.Fatalf("rule %s frontmatter parse error: %v", r.RelPath, err)
+		}
+		if fm.Trigger == "always_on" {
+			alwaysOnBytes += len(r.Content)
+		}
+	}
+	agentByPath := map[string]assets.AssetFile{}
+	for _, a := range agents {
+		agentByPath[a.RelPath] = a
+	}
+
+	// Always-on rules (odd-01-core + odd-02-orchestrator) must remain well under
+	// the 24000-byte prompt budget so the overflow rule never crowds them out.
+	if alwaysOnBytes >= hardAlwaysOnBudget {
+		t.Fatalf("combined always_on rules size = %d bytes, must be < %d", alwaysOnBytes, hardAlwaysOnBudget)
+	}
+	if headroom := hardAlwaysOnBudget - alwaysOnBytes; headroom < minAlwaysOnHeadroom {
+		t.Errorf("combined always_on rules size = %d bytes leaves only %d bytes headroom, want >= %d (must stay well under %d)", alwaysOnBytes, headroom, minAlwaysOnHeadroom, hardAlwaysOnBudget)
+	}
+	coreRule, ok := ruleByPath["rules/odd-01-core.md"]
+	if !ok {
+		t.Fatalf("missing rules/odd-01-core.md")
+	}
+	orchRule, ok := ruleByPath["rules/odd-02-orchestrator.md"]
+	if !ok {
+		t.Fatalf("missing rules/odd-02-orchestrator.md")
+	}
+	if got, want := alwaysOnBytes, len(coreRule.Content)+len(orchRule.Content); got != want {
+		t.Errorf("always_on bytes = %d, want exactly odd-01-core + odd-02-orchestrator = %d", got, want)
+	}
+
+	cases := []struct {
+		relPath string
+		marker  string
+		content string
+	}{
+		{
+			relPath: "rules/odd-02-orchestrator.md",
+			marker:  "**Temporary budget overflow (ask before raising caps)**",
+			content: string(orchRule.Content),
+		},
+		{
+			relPath: "rules/odd-05-rdd.md",
+			marker:  "**Overflow ask-before-raising-cap**",
+			content: string(ruleByPath["rules/odd-05-rdd.md"].Content),
+		},
+		{
+			relPath: "agents/odd-orchestrator.md",
+			marker:  "**Temporary budget overflow — ask before raising caps**",
+			content: string(agentByPath["agents/odd-orchestrator.md"].Content),
+		},
+	}
+
+	for _, tc := range cases {
+		if tc.content == "" {
+			t.Fatalf("missing asset %s", tc.relPath)
+		}
+		section := ruleBulletLine(tc.content, tc.marker)
+		if section == "" {
+			t.Fatalf("%s missing overflow rule bullet %q", tc.relPath, tc.marker)
+		}
+		for _, needle := range []string{
+			"maxReviewFileReads",
+			"maxTurns",
+			"max_turns",
+			"ask_question",
+			"reviewFileReadBudgetHit",
+			"40",
+			"24",
+			"odd_review_run_lenses",
+			"odd_external_continue",
+			"native",
+			"scope",
+			"silently",
+			"temporarily",
+		} {
+			if !strings.Contains(section, needle) {
+				t.Errorf("%s overflow rule must mention %q, got %q", tc.relPath, needle, section)
+			}
+		}
+		if !strings.Contains(strings.ToLower(section), "never raise") && !strings.Contains(strings.ToLower(section), "do not silently") {
+			t.Errorf("%s overflow rule must explicitly forbid silently/permanently raising caps, got %q", tc.relPath, section)
+		}
+	}
+}
+
+// ruleBulletLine returns the single bullet line containing marker, or "" when
+// the marker is absent.
+func ruleBulletLine(content, marker string) string {
+	for _, line := range strings.Split(content, "\n") {
+		if strings.Contains(line, marker) {
+			return line
+		}
+	}
+	return ""
+}
+
 func TestZeroPiOnlyTokensAcrossAllAssets(t *testing.T) {
 	all, err := assets.All()
 	if err != nil {
