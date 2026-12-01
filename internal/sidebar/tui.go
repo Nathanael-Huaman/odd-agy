@@ -27,7 +27,7 @@ const (
 	maxVisibleTasks        = 5
 
 	// maxRecentFinishedAgents bounds how many finished agents are shown
-	// before the "+N completed · press a" hint appears.
+	// before the "+N earlier · press a" hint appears.
 	maxRecentFinishedAgents = 3
 	// maxSidebarWidth caps the sidebar so extreme --width values cannot
 	// cause huge allocations or unusable layouts.
@@ -775,18 +775,39 @@ func (m Model) renderSectionBlock(idx int, badgePlain string, badgeStyle lipglos
 	return strings.Join(lines, "\n")
 }
 
-// isNativeActive reports whether a native subagent status counts as active.
-func isNativeActive(status string) bool {
-	switch strings.ToLower(strings.TrimSpace(status)) {
-	case "running", "working", "active":
-		return true
-	}
-	return false
-}
+type agentStatusKind int
 
-// isExternalActive reports whether an external task status counts as active.
-func isExternalActive(status string) bool {
-	return strings.ToLower(strings.TrimSpace(status)) == "running"
+const (
+	agentKindRunning agentStatusKind = iota
+	agentKindWarn
+	agentKindError
+	agentKindDone
+	agentKindOther
+)
+
+func classifyAgentStatus(status string, isExternal bool) agentStatusKind {
+	s := strings.ToLower(strings.TrimSpace(status))
+	if isExternal {
+		if s == "running" {
+			return agentKindRunning
+		}
+	} else {
+		switch s {
+		case "running", "working", "active":
+			return agentKindRunning
+		}
+	}
+
+	switch s {
+	case "max_turns", "fallback_to_native", "timeout", "timed_out", "cancelled", "canceled":
+		return agentKindWarn
+	case "failed", "error", "crashed":
+		return agentKindError
+	case "", "completed", "done", "succeeded", "success", "idle":
+		return agentKindDone
+	default:
+		return agentKindOther
+	}
 }
 
 // nativeStatusIsActivelyRunning reports whether the status is running/working
@@ -799,110 +820,537 @@ func nativeStatusIsActivelyRunning(status string) bool {
 	return false
 }
 
-// isNoisyNativeStatus reports statuses that would be redundant clutter in the
-// compact finished-agent rows.
-func isNoisyNativeStatus(status string) bool {
-	switch strings.ToLower(strings.TrimSpace(status)) {
-	case "", "completed", "done", "idle":
-		return true
-	}
-	return false
-}
-
 func (m Model) renderAgentsSection(w, innerW int) string {
-	var nativeActive, nativeFinished []AgentEntry
+	var (
+		nativeActive                                 []AgentEntry
+		externalActive                               []ExternalTaskEntry
+		runningCount, doneCount, warnCount, errCount int
+	)
+
 	for _, sa := range m.snap.Agents.Native {
-		if isNativeActive(sa.Status) {
+		switch classifyAgentStatus(sa.Status, false) {
+		case agentKindRunning:
+			runningCount++
 			nativeActive = append(nativeActive, sa)
-		} else {
-			nativeFinished = append(nativeFinished, sa)
+		case agentKindWarn:
+			warnCount++
+		case agentKindError:
+			errCount++
+		case agentKindDone:
+			doneCount++
 		}
 	}
 
-	var externalActive, externalFinished []ExternalTaskEntry
 	for _, ext := range m.snap.Agents.External {
-		if isExternalActive(ext.Status) {
+		switch classifyAgentStatus(ext.Status, true) {
+		case agentKindRunning:
+			runningCount++
 			externalActive = append(externalActive, ext)
-		} else {
-			externalFinished = append(externalFinished, ext)
+		case agentKindWarn:
+			warnCount++
+		case agentKindError:
+			errCount++
+		case agentKindDone:
+			doneCount++
 		}
 	}
-
-	runningCount := len(nativeActive) + len(externalActive)
 
 	var rows []string
 
-	// Active native subagents first.
+	// 1. Active agents (●): native first, then external. Never folded.
 	for _, sa := range nativeActive {
-		role := firstNonEmptyClean(sa.Role, sa.Name, "agent")
-		dotStyle := gentlePalette.cyan
-		if nativeStatusIsActivelyRunning(sa.Status) {
-			dotStyle = gentlePalette.green
-		}
-		text := truncatePlainCells(fmt.Sprintf("%s · agy", role), innerW-2)
-		rows = append(rows, m.style(dotStyle, "●")+" "+m.style(gentlePalette.text, text))
+		l1, l2 := m.renderActiveNativeAgent(sa, innerW)
+		rows = append(rows, l1, l2)
 	}
-	// Active external tasks next.
 	for _, ext := range externalActive {
-		role := firstNonEmptyClean(ext.Role, ext.TaskID, "task")
-		prov := firstNonEmptyClean(ext.Provider, "external")
-		text := truncatePlainCells(fmt.Sprintf("%s · %s (%dt)", role, prov, ext.Turns), innerW-2)
-		rows = append(rows, m.style(gentlePalette.green, "●")+" "+m.style(gentlePalette.text, text))
+		l1, l2 := m.renderActiveExternalAgent(ext, innerW)
+		rows = append(rows, l1, l2)
 	}
 
-	// Finished agents, newest-first.
-	var finishedRows []string
-	for _, ext := range externalFinished {
-		role := firstNonEmptyClean(ext.Role, ext.TaskID, "task")
-		prov := firstNonEmptyClean(ext.Provider, "external")
-		text := truncatePlainCells(fmt.Sprintf("%s · %s (%dt)", role, prov, ext.Turns), innerW-2)
-		finishedRows = append(finishedRows, m.style(gentlePalette.muted, "○")+" "+m.style(gentlePalette.text, text))
-	}
-	for i := len(nativeFinished) - 1; i >= 0; i-- {
-		sa := nativeFinished[i]
-		role := firstNonEmptyClean(sa.Role, sa.Name, "agent")
-		st := statusline.SanitizeText(sa.Status)
-		text := fmt.Sprintf("%s · agy", role)
-		if !isNoisyNativeStatus(st) {
-			text = fmt.Sprintf("%s · agy (%s)", role, st)
+	// 2. Unified chronological finished agents (newest-first): external first
+	// (already sorted UpdatedAt desc), then native (preserving live-session.json
+	// newest-first order). Alert/error cards take 2 lines; completed/other take 1 line.
+	var finishedItems [][]string
+	for _, ext := range m.snap.Agents.External {
+		kind := classifyAgentStatus(ext.Status, true)
+		switch kind {
+		case agentKindRunning:
+			continue
+		case agentKindWarn, agentKindError:
+			l1, l2 := m.renderAlertExternalAgent(ext, innerW)
+			finishedItems = append(finishedItems, []string{l1, l2})
+		default:
+			finishedItems = append(finishedItems, []string{m.renderFinishedExternalAgent(ext, innerW)})
 		}
-		text = truncatePlainCells(text, innerW-2)
-		finishedRows = append(finishedRows, m.style(gentlePalette.muted, "○")+" "+m.style(gentlePalette.text, text))
+	}
+	for _, sa := range m.snap.Agents.Native {
+		kind := classifyAgentStatus(sa.Status, false)
+		switch kind {
+		case agentKindRunning:
+			continue
+		case agentKindWarn, agentKindError:
+			l1, l2 := m.renderAlertNativeAgent(sa, innerW)
+			finishedItems = append(finishedItems, []string{l1, l2})
+		default:
+			finishedItems = append(finishedItems, []string{m.renderFinishedNativeAgent(sa, innerW)})
+		}
 	}
 
-	if !m.showAllAgents && len(finishedRows) > maxRecentFinishedAgents {
-		rows = append(rows, finishedRows[:maxRecentFinishedAgents]...)
-		hint := fmt.Sprintf("+%d completed · press a", len(finishedRows)-maxRecentFinishedAgents)
+	visibleFinished := finishedItems
+	hiddenCount := 0
+	if !m.showAllAgents && len(finishedItems) > maxRecentFinishedAgents {
+		hiddenCount = len(finishedItems) - maxRecentFinishedAgents
+		visibleFinished = finishedItems[:maxRecentFinishedAgents]
+	}
+	for _, item := range visibleFinished {
+		rows = append(rows, item...)
+	}
+
+	// 3. Folding hint / empty state.
+	if !m.showAllAgents && hiddenCount > 0 {
+		hint := fmt.Sprintf("+%d earlier · press a", hiddenCount)
 		rows = append(rows, m.style(gentlePalette.muted, truncatePlainCells(hint, innerW)))
-	} else {
-		rows = append(rows, finishedRows...)
-		if m.showAllAgents && len(finishedRows) > maxRecentFinishedAgents {
-			hint := "showing all · press a to fold"
-			rows = append(rows, m.style(gentlePalette.muted, truncatePlainCells(hint, innerW)))
-		}
+	} else if m.showAllAgents && len(finishedItems) > maxRecentFinishedAgents {
+		rows = append(rows, m.style(gentlePalette.muted, truncatePlainCells("showing all · press a to fold", innerW)))
 	}
 
 	if len(rows) == 0 {
 		rows = append(rows, m.style(gentlePalette.muted, truncatePlainCells("none running", innerW)))
 	}
 
-	// Header badge.
+	// 5. Header badge.
+	var summaryParts []string
+	if doneCount > 0 {
+		summaryParts = append(summaryParts, fmt.Sprintf("%d✓", doneCount))
+	}
+	if warnCount > 0 {
+		summaryParts = append(summaryParts, fmt.Sprintf("%d!", warnCount))
+	}
+	if errCount > 0 {
+		summaryParts = append(summaryParts, fmt.Sprintf("%d✗", errCount))
+	}
+	finishedSummary := strings.Join(summaryParts, " ")
+
 	state := statusline.SanitizeText(m.snap.Agents.State)
 	badge := "idle"
 	badgeStyle := gentlePalette.muted
 	switch {
 	case runningCount > 0:
-		badge = fmt.Sprintf("%d running", runningCount)
+		badge = fmt.Sprintf("%d run", runningCount)
+		if finishedSummary != "" {
+			badge += " · " + finishedSummary
+		}
 		badgeStyle = gentlePalette.green
 	case state != "" && state != "idle":
 		badge = state
+		if finishedSummary != "" {
+			badge += " · " + finishedSummary
+		}
 		badgeStyle = gentlePalette.yellow
-	case len(finishedRows) > 0:
-		badge = fmt.Sprintf("idle · %d", len(finishedRows))
-		badgeStyle = gentlePalette.muted
+	case finishedSummary != "":
+		badge = "idle · " + finishedSummary
+		switch {
+		case errCount > 0:
+			badgeStyle = gentlePalette.red
+		case warnCount > 0:
+			badgeStyle = gentlePalette.yellow
+		default:
+			badgeStyle = gentlePalette.green
+		}
 	}
 
 	return m.renderSectionBlock(secAgents, badge, badgeStyle, rows, w, innerW)
+}
+
+func (m Model) renderActiveNativeAgent(sa AgentEntry, innerW int) (string, string) {
+	role := firstNonEmptyClean(sa.Role, sa.Name, "agent")
+	dotStyle := gentlePalette.cyan
+	if nativeStatusIsActivelyRunning(sa.Status) {
+		dotStyle = gentlePalette.green
+	}
+	rightMeta := firstNonEmptyClean(formatAgentModelAndEffort(sa.Model, ""), "native")
+	l1 := m.renderAgentCardLine("●", dotStyle, role, gentlePalette.text, rightMeta, gentlePalette.muted, innerW)
+
+	detail := firstNonEmptyClean(sa.Model, "agy native")
+	if name := statusline.SanitizeText(sa.Name); name != "" && !strings.EqualFold(name, role) {
+		detail += " · " + name
+	}
+	l2 := m.renderAgentDetailLine(detail, gentlePalette.muted, innerW)
+	return l1, l2
+}
+
+func (m Model) renderActiveExternalAgent(ext ExternalTaskEntry, innerW int) (string, string) {
+	role := firstNonEmptyClean(ext.Role, ext.TaskID, "task")
+
+	var elapsed string
+	now := m.usageNow()
+	switch {
+	case !ext.CreatedAt.IsZero():
+		elapsed = formatAgentDuration(now.Sub(ext.CreatedAt))
+	case !ext.UpdatedAt.IsZero():
+		elapsed = formatAgentDuration(now.Sub(ext.UpdatedAt))
+	}
+
+	var rightMeta string
+	switch {
+	case ext.Turns > 0 && elapsed != "":
+		rightMeta = fmt.Sprintf("%dt · %s", ext.Turns, elapsed)
+	case ext.Turns > 0:
+		rightMeta = fmt.Sprintf("%dt", ext.Turns)
+	case elapsed != "":
+		rightMeta = elapsed
+	}
+	l1 := m.renderAgentCardLine("●", gentlePalette.green, role, gentlePalette.text, rightMeta, gentlePalette.muted, innerW)
+
+	var detailParts []string
+	if prov := statusline.SanitizeText(ext.Provider); prov != "" {
+		detailParts = append(detailParts, prov)
+	}
+	if modelEff := formatAgentModelAndEffort(ext.Model, ext.Effort); modelEff != "" {
+		detailParts = append(detailParts, modelEff)
+	}
+	if ext.SurfaceCount > 0 {
+		if ext.SurfaceCount == 1 {
+			detailParts = append(detailParts, "1 file")
+		} else {
+			detailParts = append(detailParts, fmt.Sprintf("%d files", ext.SurfaceCount))
+		}
+	} else if ext.TotalTokens > 0 {
+		detailParts = append(detailParts, formatCompactTokens(ext.TotalTokens)+" tok")
+	}
+	if len(detailParts) == 0 {
+		detailParts = append(detailParts, "external")
+	}
+	l2 := m.renderAgentDetailLine(strings.Join(detailParts, " · "), gentlePalette.muted, innerW)
+	return l1, l2
+}
+
+func (m Model) renderAlertExternalAgent(ext ExternalTaskEntry, innerW int) (string, string) {
+	role := firstNonEmptyClean(ext.Role, ext.TaskID, "task")
+	kind := classifyAgentStatus(ext.Status, true)
+	icon, iconStyle := "!", gentlePalette.yellow
+	if kind == agentKindError {
+		icon, iconStyle = "✗", gentlePalette.red
+	}
+
+	stClean := statusline.SanitizeText(ext.Status)
+	stLower := strings.ToLower(stClean)
+	var rightMeta string
+	switch stLower {
+	case "max_turns":
+		if ext.Turns > 0 {
+			rightMeta = fmt.Sprintf("%dt · max", ext.Turns)
+		} else {
+			rightMeta = "max"
+		}
+	case "fallback_to_native":
+		if ext.Turns > 0 {
+			rightMeta = fmt.Sprintf("%dt · native", ext.Turns)
+		} else {
+			rightMeta = "native"
+		}
+	case "failed", "error":
+		if ext.Turns > 0 {
+			rightMeta = fmt.Sprintf("%dt · fail", ext.Turns)
+		} else {
+			rightMeta = "failed"
+		}
+	default:
+		if ext.Turns > 0 {
+			rightMeta = fmt.Sprintf("%dt · %s", ext.Turns, stClean)
+		} else {
+			rightMeta = stClean
+		}
+	}
+	l1 := m.renderAgentCardLine(icon, iconStyle, role, gentlePalette.text, rightMeta, iconStyle, innerW)
+
+	modelEff := formatAgentModelAndEffort(ext.Model, ext.Effort)
+	errDetail := sanitizeExternalTaskError(ext.Error)
+	var detail string
+	if errDetail != "" {
+		if modelEff != "" {
+			detail = modelEff + " · " + errDetail
+		} else {
+			detail = errDetail
+		}
+	} else {
+		var parts []string
+		if prov := statusline.SanitizeText(ext.Provider); prov != "" {
+			parts = append(parts, prov)
+		}
+		if modelEff != "" {
+			parts = append(parts, modelEff)
+		}
+		if stClean != "" {
+			parts = append(parts, stClean)
+		}
+		detail = strings.Join(parts, " · ")
+	}
+	l2 := m.renderAgentDetailLine(detail, gentlePalette.muted, innerW)
+	return l1, l2
+}
+
+func (m Model) renderAlertNativeAgent(sa AgentEntry, innerW int) (string, string) {
+	role := firstNonEmptyClean(sa.Role, sa.Name, "agent")
+	kind := classifyAgentStatus(sa.Status, false)
+	icon, iconStyle := "!", gentlePalette.yellow
+	if kind == agentKindError {
+		icon, iconStyle = "✗", gentlePalette.red
+	}
+	stClean := statusline.SanitizeText(sa.Status)
+	rightMeta := firstNonEmptyClean(formatAgentModelAndEffort(sa.Model, ""), stClean)
+	l1 := m.renderAgentCardLine(icon, iconStyle, role, gentlePalette.text, rightMeta, iconStyle, innerW)
+
+	var parts []string
+	parts = append(parts, firstNonEmptyClean(sa.Model, "agy native"))
+	if stClean != "" {
+		parts = append(parts, stClean)
+	}
+	l2 := m.renderAgentDetailLine(strings.Join(parts, " · "), gentlePalette.muted, innerW)
+	return l1, l2
+}
+
+func (m Model) renderFinishedExternalAgent(ext ExternalTaskEntry, innerW int) string {
+	kind := classifyAgentStatus(ext.Status, true)
+	icon, iconStyle := "✓", gentlePalette.green
+	if kind != agentKindDone {
+		icon, iconStyle = "○", gentlePalette.muted
+	}
+
+	role := firstNonEmptyClean(ext.Role, ext.TaskID, "task")
+	left := role
+	if kind == agentKindOther {
+		if st := statusline.SanitizeText(ext.Status); st != "" {
+			left += " (" + st + ")"
+		}
+	}
+
+	var durStr string
+	if ext.DurationSec > 0 {
+		durStr = formatAgentDuration(time.Duration(ext.DurationSec) * time.Second)
+	}
+
+	var rightMeta string
+	modelEff := formatAgentModelAndEffort(ext.Model, ext.Effort)
+	if modelEff != "" {
+		var cand1, cand2 string
+		if ext.Turns > 0 && durStr != "" {
+			cand1 = fmt.Sprintf("%s · %dt · %s", modelEff, ext.Turns, durStr)
+		}
+		switch {
+		case durStr != "":
+			cand2 = fmt.Sprintf("%s · %s", modelEff, durStr)
+		case ext.Turns > 0:
+			cand2 = fmt.Sprintf("%s · %dt", modelEff, ext.Turns)
+		}
+		cand3 := modelEff
+
+		leftW := lipgloss.Width(icon + " " + left)
+		switch {
+		case cand1 != "" && leftW+2+lipgloss.Width(cand1) <= innerW:
+			rightMeta = cand1
+		case cand2 != "" && leftW+2+lipgloss.Width(cand2) <= innerW:
+			rightMeta = cand2
+		case cand2 != "" && innerW-2-lipgloss.Width(cand2) >= 12:
+			rightMeta = cand2
+		default:
+			rightMeta = cand3
+		}
+	} else {
+		if durStr != "" {
+			if ext.Turns > 0 {
+				rightMeta = fmt.Sprintf("%dt · %s", ext.Turns, durStr)
+			} else {
+				rightMeta = durStr
+			}
+		} else {
+			rightMeta = fmt.Sprintf("%dt", ext.Turns)
+		}
+	}
+
+	return m.renderAgentCardLine(icon, iconStyle, left, gentlePalette.text, rightMeta, gentlePalette.muted, innerW)
+}
+
+func (m Model) renderFinishedNativeAgent(sa AgentEntry, innerW int) string {
+	kind := classifyAgentStatus(sa.Status, false)
+	icon, iconStyle := "✓", gentlePalette.green
+	if kind != agentKindDone {
+		icon, iconStyle = "○", gentlePalette.muted
+	}
+
+	left := firstNonEmptyClean(sa.Role, sa.Name, "agent")
+	if kind == agentKindOther {
+		if st := statusline.SanitizeText(sa.Status); st != "" {
+			left += " (" + st + ")"
+		}
+	}
+	rightMeta := firstNonEmptyClean(formatAgentModelAndEffort(sa.Model, ""), "native")
+	return m.renderAgentCardLine(icon, iconStyle, left, gentlePalette.text, rightMeta, gentlePalette.muted, innerW)
+}
+
+func (m Model) renderAgentCardLine(
+	icon string,
+	iconStyle lipgloss.Style,
+	leftPlain string,
+	leftStyle lipgloss.Style,
+	rightPlain string,
+	rightStyle lipgloss.Style,
+	innerW int,
+) string {
+	if innerW <= 0 {
+		return ""
+	}
+	iconW := lipgloss.Width(icon)
+	if innerW <= iconW+1 {
+		return m.style(iconStyle, truncatePlainCells(icon, innerW))
+	}
+	prefix := m.style(iconStyle, icon) + " "
+	availW := innerW - (iconW + 1)
+
+	if rightPlain == "" || innerW < 18 {
+		return prefix + m.style(leftStyle, truncatePlainCells(leftPlain, availW))
+	}
+
+	maxRight := availW - 6
+	if maxRight < 4 {
+		maxRight = availW / 2
+	}
+	rp := truncatePlainCells(rightPlain, maxRight)
+	return prefix + alignLeftRight(
+		leftPlain,
+		rp,
+		availW,
+		func(s string) string { return m.style(leftStyle, s) },
+		func(s string) string { return m.style(rightStyle, s) },
+	)
+}
+
+func (m Model) renderAgentDetailLine(detail string, st lipgloss.Style, innerW int) string {
+	if innerW <= 2 {
+		return ""
+	}
+	return "  " + m.style(st, truncatePlainCells(detail, innerW-2))
+}
+
+func compactEffortTag(effort string) string {
+	e := strings.ToLower(strings.TrimSpace(statusline.SanitizeText(effort)))
+	switch e {
+	case "":
+		return ""
+	case "low", "lo":
+		return "lo"
+	case "medium", "med":
+		return "med"
+	case "high", "hi":
+		return "hi"
+	case "xhigh", "xhi":
+		return "xhi"
+	case "max":
+		return "max"
+	default:
+		return e
+	}
+}
+
+func stripModelEffortSuffix(model string) (base string, embeddedEffort string) {
+	s := strings.TrimSpace(model)
+	if s == "" {
+		return "", ""
+	}
+	lower := strings.ToLower(s)
+	suffixes := []struct {
+		suffix string
+		effort string
+	}{
+		{"(xhigh)", "xhigh"},
+		{"(high)", "high"},
+		{"(medium)", "medium"},
+		{"(low)", "low"},
+		{"(max)", "max"},
+		{"-xhigh", "xhigh"},
+		{"-high", "high"},
+		{"-medium", "medium"},
+		{"-low", "low"},
+		{"-max", "max"},
+	}
+	for _, item := range suffixes {
+		if strings.HasSuffix(lower, item.suffix) {
+			trimmed := strings.TrimSpace(s[:len(s)-len(item.suffix)])
+			return trimmed, item.effort
+		}
+	}
+	return s, ""
+}
+
+func formatAgentModelAndEffort(model, effort string) string {
+	s := strings.TrimSpace(statusline.SanitizeText(model))
+	if s != "" {
+		if idx := strings.LastIndex(s, "/"); idx >= 0 && idx+1 < len(s) {
+			s = strings.TrimSpace(s[idx+1:])
+		}
+
+		lower := strings.ToLower(s)
+		if strings.HasPrefix(lower, "gemini ") {
+			rest := strings.TrimSpace(s[len("gemini "):])
+			if sp := strings.IndexByte(rest, ' '); sp > 0 {
+				ver := rest[:sp]
+				if ver[0] >= '0' && ver[0] <= '9' {
+					if tail := strings.TrimSpace(rest[sp+1:]); tail != "" {
+						s = tail
+					}
+				}
+			}
+		} else if strings.HasPrefix(lower, "gemini-") {
+			rest := s[len("gemini-"):]
+			if dash := strings.IndexByte(rest, '-'); dash > 0 && rest[0] >= '0' && rest[0] <= '9' {
+				if tail := strings.TrimSpace(rest[dash+1:]); tail != "" {
+					s = tail
+				}
+			}
+		}
+	}
+
+	base, embeddedEffort := stripModelEffortSuffix(s)
+	eff := compactEffortTag(effort)
+	if eff == "" {
+		eff = compactEffortTag(embeddedEffort)
+	}
+
+	switch {
+	case base != "" && eff != "":
+		return base + " (" + eff + ")"
+	case base != "":
+		return base
+	case eff != "":
+		return "(" + eff + ")"
+	default:
+		return ""
+	}
+}
+
+func formatShortAgentModel(model string) string {
+	return formatAgentModelAndEffort(model, "")
+}
+
+func formatAgentDuration(d time.Duration) string {
+	if d < 0 {
+		d = 0
+	}
+	totalSec := int(d.Seconds())
+	if totalSec < 60 {
+		return fmt.Sprintf("%ds", totalSec)
+	}
+	totalMin := totalSec / 60
+	remSec := totalSec % 60
+	if totalMin < 60 {
+		if remSec == 0 {
+			return fmt.Sprintf("%dm", totalMin)
+		}
+		return fmt.Sprintf("%dm%02ds", totalMin, remSec)
+	}
+	hours := totalMin / 60
+	remMin := totalMin % 60
+	return fmt.Sprintf("%dh%02dm", hours, remMin)
 }
 
 func (m Model) renderChangesSection(w, innerW int) string {

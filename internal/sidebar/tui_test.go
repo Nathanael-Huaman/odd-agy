@@ -457,7 +457,8 @@ func countOccurrences(haystack, needle string) int {
 func TestSidebarAgentsCappingAndToggleAll(t *testing.T) {
 	native := make([]AgentEntry, 0, 11)
 	native = append(native, AgentEntry{Name: "sub-run", Role: "explore", Status: "running"})
-	for i := 1; i <= 10; i++ {
+	// agy live-session.json emits subagents newest-first.
+	for i := 10; i >= 1; i-- {
 		native = append(native, AgentEntry{
 			Name:   fmt.Sprintf("agent-%02d", i),
 			Role:   fmt.Sprintf("agent-%02d", i),
@@ -475,30 +476,36 @@ func TestSidebarAgentsCappingAndToggleAll(t *testing.T) {
 				State:  "idle",
 				Native: native,
 				External: []ExternalTaskEntry{
-					{TaskID: "ext-1", Role: "refuter", Provider: "codex", Turns: 4, Status: "completed"},
+					{TaskID: "ext-1", Role: "refuter", Provider: "codex", Turns: 4, DurationSec: 17, Status: "completed"},
 				},
 			},
 		},
 	}
 
 	view := m.View()
+	if !strings.Contains(view, "1 run · 11✓") {
+		t.Fatalf("expected header badge '1 run · 11✓' in view:\n%s", view)
+	}
 
-	// Running agent is shown first, before any finished rows.
-	runningIdx := strings.Index(view, "explore · agy")
+	// Running agent 2-line card is shown first, before any completed rows.
+	runningIdx := strings.Index(view, "● explore")
 	if runningIdx < 0 {
-		t.Fatalf("expected running agent row in view:\n%s", view)
+		t.Fatalf("expected running agent row '● explore' in view:\n%s", view)
 	}
-	if firstFinished := strings.Index(view, "○"); firstFinished < 0 || firstFinished < runningIdx {
-		t.Fatalf("expected running agent before finished rows:\n%s", view)
+	if !strings.Contains(view, "agy native · sub-run") {
+		t.Fatalf("expected running agent detail line 'agy native · sub-run' in view:\n%s", view)
+	}
+	if firstFinished := strings.Index(view, "│ ✓ "); firstFinished < 0 || firstFinished < runningIdx {
+		t.Fatalf("expected running agent before completed rows:\n%s", view)
 	}
 
-	// Finished agents are capped to maxRecentFinishedAgents, newest-first.
-	if got := countOccurrences(view, "○"); got != maxRecentFinishedAgents {
-		t.Fatalf("finished rows = %d, want %d:\n%s", got, maxRecentFinishedAgents, view)
+	// Completed agents are capped to maxRecentFinishedAgents, external first then newest-first native.
+	if got := countOccurrences(view, "│ ✓ "); got != maxRecentFinishedAgents {
+		t.Fatalf("completed rows = %d, want %d:\n%s", got, maxRecentFinishedAgents, view)
 	}
-	for _, want := range []string{"agent-10", "agent-09", "refuter · codex"} {
+	for _, want := range []string{"refuter", "4t · 17s", "agent-10", "agent-09"} {
 		if !strings.Contains(view, want) {
-			t.Fatalf("expected newest finished agent %q in view:\n%s", want, view)
+			t.Fatalf("expected newest completed agent %q in view:\n%s", want, view)
 		}
 	}
 	for _, hidden := range []string{"agent-08", "agent-01"} {
@@ -509,7 +516,7 @@ func TestSidebarAgentsCappingAndToggleAll(t *testing.T) {
 	if strings.Contains(view, "(completed)") {
 		t.Fatalf("expected noisy '(completed)' status to be omitted:\n%s", view)
 	}
-	if want := "+8 completed · press a"; !strings.Contains(view, want) {
+	if want := "+8 earlier · press a"; !strings.Contains(view, want) {
 		t.Fatalf("expected %q hint in view:\n%s", want, view)
 	}
 	if strings.Contains(view, "showing all") {
@@ -525,10 +532,10 @@ func TestSidebarAgentsCappingAndToggleAll(t *testing.T) {
 	if !strings.Contains(view, "showing all · press a to fold") {
 		t.Fatalf("expected 'showing all · press a to fold' after expanding:\n%s", view)
 	}
-	if got := countOccurrences(view, "○"); got != 11 {
-		t.Fatalf("expanded finished rows = %d, want 11:\n%s", got, view)
+	if got := countOccurrences(view, "│ ✓ "); got != 11 {
+		t.Fatalf("expanded completed rows = %d, want 11:\n%s", got, view)
 	}
-	for _, want := range []string{"agent-01", "agent-05", "agent-10", "refuter · codex"} {
+	for _, want := range []string{"agent-01", "agent-05", "agent-10", "refuter"} {
 		if !strings.Contains(view, want) {
 			t.Fatalf("expected expanded agent %q in view:\n%s", want, view)
 		}
@@ -543,10 +550,10 @@ func TestSidebarAgentsCappingAndToggleAll(t *testing.T) {
 	if strings.Contains(view, "showing all") {
 		t.Fatalf("did not expect 'showing all' after folding back:\n%s", view)
 	}
-	if got := countOccurrences(view, "○"); got != maxRecentFinishedAgents {
-		t.Fatalf("folded finished rows = %d, want %d:\n%s", got, maxRecentFinishedAgents, view)
+	if got := countOccurrences(view, "│ ✓ "); got != maxRecentFinishedAgents {
+		t.Fatalf("folded completed rows = %d, want %d:\n%s", got, maxRecentFinishedAgents, view)
 	}
-	if !strings.Contains(view, "+8 completed · press a") {
+	if !strings.Contains(view, "+8 earlier · press a") {
 		t.Fatalf("expected capping hint to return after folding back:\n%s", view)
 	}
 }
@@ -2428,5 +2435,575 @@ func TestSidebarUsageFetchCanceledWithProgramContext(t *testing.T) {
 	case <-time.After(500 * time.Millisecond):
 		t.Fatal("timed out waiting for fetchUsageCmd to return after cancel")
 	}
+}
+
+func TestSidebarAgentsOptionCHybridCardsAndBadges(t *testing.T) {
+	now := time.Date(2026, 6, 1, 12, 0, 0, 0, time.UTC)
+
+	t.Run("active_cards_live_elapsed_files_tokens_and_native", func(t *testing.T) {
+		m := Model{
+			opts: TUIOptions{
+				NoColor: true,
+				Now:     func() time.Time { return now },
+			},
+			width: 48,
+			snap: Snapshot{
+				ProjectName: "proj",
+				Branch:      "main",
+				Agents: AgentsSection{
+					State: "working",
+					Native: []AgentEntry{
+						{Name: "explore", Role: "Explore", Model: "Gemini 4 Neon (High)", Status: "active"},
+						{Name: "sub-impl", Role: "implementer", Model: "ag/gemini-4-hydrogen-high", Status: "running"},
+					},
+					External: []ExternalTaskEntry{
+						{
+							TaskID:       "ext-files",
+							Role:         "review",
+							Provider:     "codex",
+							Model:        "gpt-5.4",
+							Turns:        7,
+							Status:       "running",
+							CreatedAt:    now.Add(-42 * time.Second),
+							SurfaceCount: 3,
+						},
+						{
+							TaskID:      "ext-tok",
+							Role:        "audit",
+							Provider:    "claude",
+							Model:       "Gemini 4 Flash (Medium)",
+							Turns:       0,
+							Status:      "running",
+							UpdatedAt:   now.Add(-15 * time.Second),
+							TotalTokens: 12500,
+						},
+					},
+				},
+			},
+		}
+
+		sect := m.renderAgentsSection(48, 44)
+		for _, want := range []string{
+			"4 run",
+			"● Explore", "Neon (hi)", "Gemini 4 Neon (High)",
+			"● implementer", "hydrogen (hi)", "ag/gemini-4-hydrogen-high · sub-impl",
+			"● review", "7t · 42s", "codex · gpt-5.4 · 3 files",
+			"● audit", "15s", "claude · Flash (med) · 12.5k tok",
+		} {
+			if !strings.Contains(sect, want) {
+				t.Fatalf("expected %q in active AGENTS section:\n%s", want, sect)
+			}
+		}
+		// Name == Role case-insensitively ("explore" vs "Explore") must not duplicate on line 2.
+		if strings.Contains(sect, "Gemini 4 Neon (High) · explore") {
+			t.Fatalf("did not expect duplicate case-insensitive name on line 2:\n%s", sect)
+		}
+	})
+
+	t.Run("unified_chronological_finished_agents_and_redacted_error", func(t *testing.T) {
+		m := Model{
+			opts:  TUIOptions{NoColor: true},
+			width: 60,
+			snap: Snapshot{
+				ProjectName: "proj",
+				Branch:      "main",
+				Agents: AgentsSection{
+					State: "idle",
+					Native: []AgentEntry{
+						{Name: "n-ok", Role: "explore", Model: "Gemini 4 Pro (Low)", Status: "completed"},
+						{Name: "n-err", Role: "planner", Model: "Gemini 4 Hydrogen (XHigh)", Status: "failed"},
+					},
+					External: []ExternalTaskEntry{
+						{
+							TaskID:   "e-max",
+							Role:     "refuter",
+							Provider: "codex",
+							Model:    "gpt-5.4",
+							Turns:    20,
+							Status:   "max_turns",
+							Error:    "hit limit with Bearer secret-abc123\x1b[31m!",
+						},
+						{
+							TaskID:   "e-fb",
+							Role:     "verifier",
+							Provider: "claude",
+							Model:    "sonnet-4",
+							Turns:    5,
+							Status:   "fallback_to_native",
+						},
+						{
+							TaskID:   "e-fail",
+							Role:     "coder",
+							Provider: "codex",
+							Model:    "gpt-5.4",
+							Effort:   "high",
+							Turns:    3,
+							Status:   "failed",
+							Error:    "boom sk-ant-secret999",
+						},
+						{
+							TaskID:      "e-done",
+							Role:        "worker",
+							Provider:    "codex",
+							Turns:       6,
+							DurationSec: 105,
+							Status:      "completed",
+						},
+						{
+							TaskID:      "e-other",
+							Role:        "custom",
+							Provider:    "local",
+							Turns:       2,
+							DurationSec: 3660,
+							Status:      "paused",
+						},
+					},
+				},
+			},
+		}
+
+		sect := m.renderAgentsSection(60, 56)
+		// 7 total finished items (5 external + 2 native); top 3 (e-max, e-fb, e-fail) shown by default.
+		if !strings.Contains(sect, "idle · 2✓ 2! 2✗") {
+			t.Fatalf("expected badge 'idle · 2✓ 2! 2✗' in:\n%s", sect)
+		}
+		if !strings.Contains(sect, "! refuter") || !strings.Contains(sect, "20t · max") {
+			t.Fatalf("expected max_turns alert card in:\n%s", sect)
+		}
+		if strings.Contains(sect, "secret-abc123") || strings.Contains(sect, "secret999") || strings.Contains(sect, "\x1b[") {
+			t.Fatalf("expected secret and ANSI escape redacted from error line:\n%s", sect)
+		}
+		if !strings.Contains(sect, "gpt-5.4 · hit limit with Bearer [redacted]!") {
+			t.Fatalf("expected model prepended before redacted bearer token in error line:\n%s", sect)
+		}
+		if !strings.Contains(sect, "! verifier") || !strings.Contains(sect, "5t · native") || !strings.Contains(sect, "claude · sonnet-4 · fallback_to_native") {
+			t.Fatalf("expected fallback_to_native alert card in:\n%s", sect)
+		}
+		if !strings.Contains(sect, "✗ coder") || !strings.Contains(sect, "3t · fail") || !strings.Contains(sect, "gpt-5.4 (hi) · boom [redacted]") {
+			t.Fatalf("expected failed error card in top 3:\n%s", sect)
+		}
+		for _, hidden := range []string{"worker", "custom", "explore", "planner"} {
+			if strings.Contains(sect, hidden) {
+				t.Fatalf("expected older item %q folded by default:\n%s", hidden, sect)
+			}
+		}
+		if !strings.Contains(sect, "+4 earlier · press a") {
+			t.Fatalf("expected '+4 earlier · press a' for 4 folded items:\n%s", sect)
+		}
+
+		// Expanding via 'a' reveals all remaining items in chronological order.
+		m, _ = sendSidebarKey(t, m, sidebarKeyRune('a'))
+		expanded := m.renderAgentsSection(60, 56)
+		for _, want := range []string{
+			"✓ worker", "6t · 1m45s",
+			"○ custom (paused)", "2t · 1h01m",
+			"✓ explore", "Pro (lo)",
+			"✗ planner", "Hydrogen (xhi)",
+			"showing all · press a to fold",
+		} {
+			if !strings.Contains(expanded, want) {
+				t.Fatalf("expected %q in expanded view:\n%s", want, expanded)
+			}
+		}
+	})
+
+	t.Run("newer_completed_precedes_older_alert_and_alerts_age_out", func(t *testing.T) {
+		m := Model{
+			opts:  TUIOptions{NoColor: true},
+			width: 60,
+			snap: Snapshot{
+				ProjectName: "proj",
+				Branch:      "main",
+				Agents: AgentsSection{
+					State: "working",
+					Native: []AgentEntry{
+						{Name: "sub-run", Role: "explore", Model: "Gemini 4 Neon (High)", Status: "running"},
+						{Name: "n-old-warn", Role: "auditor", Model: "Gemini 4 Pro (Low)", Status: "timeout"},
+					},
+					External: []ExternalTaskEntry{
+						// External slice is ordered newest-first (UpdatedAt desc).
+						{
+							TaskID:      "e-new-1",
+							Role:        "reviewer",
+							Provider:    "codex",
+							Model:       "gpt-5.4",
+							Turns:       4,
+							DurationSec: 22,
+							Status:      "completed",
+						},
+						{
+							TaskID:      "e-new-2",
+							Role:        "tester",
+							Provider:    "codex",
+							Model:       "gpt-5.4",
+							Turns:       3,
+							DurationSec: 15,
+							Status:      "completed",
+						},
+						{
+							TaskID:   "e-old-err",
+							Role:     "builder",
+							Provider: "codex",
+							Model:    "gpt-5.4",
+							Effort:   "high",
+							Turns:    7,
+							Status:   "failed",
+							Error:    "compile failed",
+						},
+						{
+							TaskID:      "e-new-3",
+							Role:        "planner",
+							Provider:    "claude",
+							Model:       "sonnet-4",
+							Turns:       2,
+							DurationSec: 10,
+							Status:      "completed",
+						},
+						{
+							TaskID:   "e-older-warn",
+							Role:     "refuter",
+							Provider: "codex",
+							Model:    "gpt-5.4",
+							Turns:    20,
+							Status:   "max_turns",
+							Error:    "max turns reached",
+						},
+					},
+				},
+			},
+		}
+
+		// Case 1: newer ✓ task precedes older ✗ task within the visible top 3.
+		sect := m.renderAgentsSection(60, 56)
+		if !strings.Contains(sect, "1 run · 3✓ 2! 1✗") {
+			t.Fatalf("expected header badge '1 run · 3✓ 2! 1✗' in:\n%s", sect)
+		}
+		runIdx := strings.Index(sect, "● explore")
+		done1Idx := strings.Index(sect, "✓ reviewer")
+		done2Idx := strings.Index(sect, "✓ tester")
+		errIdx := strings.Index(sect, "✗ builder")
+		if runIdx < 0 || done1Idx < 0 || done2Idx < 0 || errIdx < 0 {
+			t.Fatalf("expected active and top 3 finished items in:\n%s", sect)
+		}
+		if !(runIdx < done1Idx && done1Idx < done2Idx && done2Idx < errIdx) {
+			t.Fatalf("expected active -> newer ✓ -> older ✗ chronological order in:\n%s", sect)
+		}
+		// Older items beyond maxRecentFinishedAgents (e-new-3, e-older-warn, n-old-warn) are folded.
+		for _, hidden := range []string{"✓ planner", "! refuter", "max turns reached", "! auditor"} {
+			if strings.Contains(sect, hidden) {
+				t.Fatalf("expected older finished item %q to age out into fold:\n%s", hidden, sect)
+			}
+		}
+		if !strings.Contains(sect, "+3 earlier · press a") {
+			t.Fatalf("expected '+3 earlier · press a' in:\n%s", sect)
+		}
+
+		// Case 2: once >3 newer finished items precede ALL alerts/errors, alerts age out completely
+		// while the header badge still counts them and 'a' reveals their full 2-line cards.
+		m.snap.Agents.State = "idle"
+		m.snap.Agents.External = []ExternalTaskEntry{
+			{TaskID: "e-1", Role: "newer-one", Provider: "codex", Turns: 1, DurationSec: 5, Status: "completed"},
+			{TaskID: "e-2", Role: "newer-two", Provider: "codex", Turns: 2, DurationSec: 8, Status: "completed"},
+			{TaskID: "e-3", Role: "newer-three", Provider: "codex", Turns: 3, DurationSec: 12, Status: "completed"},
+			{TaskID: "e-4", Role: "aged-fail", Provider: "codex", Model: "gpt-5.4", Effort: "high", Turns: 9, Status: "failed", Error: "aged failure detail"},
+			{TaskID: "e-5", Role: "aged-warn", Provider: "claude", Model: "sonnet-4", Turns: 12, Status: "max_turns", Error: "aged warn detail"},
+		}
+		m.snap.Agents.Native = nil
+
+		sect2 := m.renderAgentsSection(60, 56)
+		if !strings.Contains(sect2, "idle · 3✓ 1! 1✗") {
+			t.Fatalf("expected header badge to still include aged-out 1! 1✗:\n%s", sect2)
+		}
+		for _, want := range []string{"✓ newer-one", "✓ newer-two", "✓ newer-three", "+2 earlier · press a"} {
+			if !strings.Contains(sect2, want) {
+				t.Fatalf("expected %q in:\n%s", want, sect2)
+			}
+		}
+		for _, agedOut := range []string{"✗ aged-fail", "aged failure detail", "! aged-warn", "aged warn detail"} {
+			if strings.Contains(sect2, agedOut) {
+				t.Fatalf("expected aged-out alert/error %q to be folded:\n%s", agedOut, sect2)
+			}
+		}
+
+		m, _ = sendSidebarKey(t, m, sidebarKeyRune('a'))
+		expanded := m.renderAgentsSection(60, 56)
+		for _, want := range []string{
+			"✗ aged-fail", "9t · fail", "gpt-5.4 (hi) · aged failure detail",
+			"! aged-warn", "12t · max", "sonnet-4 · aged warn detail",
+			"showing all · press a to fold",
+		} {
+			if !strings.Contains(expanded, want) {
+				t.Fatalf("expected %q in expanded view:\n%s", want, expanded)
+			}
+		}
+		idx3 := strings.Index(expanded, "✓ newer-three")
+		idxFail := strings.Index(expanded, "✗ aged-fail")
+		idxWarn := strings.Index(expanded, "! aged-warn")
+		if !(idx3 >= 0 && idx3 < idxFail && idxFail < idxWarn) {
+			t.Fatalf("expected chronological order in expanded view:\n%s", expanded)
+		}
+	})
+
+	t.Run("header_badge_variants", func(t *testing.T) {
+		cases := []struct {
+			name   string
+			agents AgentsSection
+			want   string
+		}{
+			{
+				name: "running_plus_done_and_warn",
+				agents: AgentsSection{
+					State: "working",
+					Native: []AgentEntry{
+						{Role: "a1", Status: "running"},
+						{Role: "a2", Status: "completed"},
+						{Role: "a3", Status: "done"},
+					},
+					External: []ExternalTaskEntry{
+						{Role: "e1", Status: "max_turns"},
+					},
+				},
+				want: "1 run · 2✓ 1!",
+			},
+			{
+				name: "idle_done_only",
+				agents: AgentsSection{
+					State: "idle",
+					Native: []AgentEntry{
+						{Role: "a1", Status: "completed"},
+						{Role: "a2", Status: "completed"},
+						{Role: "a3", Status: "completed"},
+					},
+				},
+				want: "idle · 3✓",
+			},
+			{
+				name: "idle_done_and_err",
+				agents: AgentsSection{
+					State: "idle",
+					External: []ExternalTaskEntry{
+						{Role: "e1", Status: "completed"},
+						{Role: "e2", Status: "failed"},
+					},
+				},
+				want: "idle · 1✓ 1✗",
+			},
+			{
+				name:   "empty_idle",
+				agents: AgentsSection{State: "idle"},
+				want:   "idle",
+			},
+		}
+
+		for _, tc := range cases {
+			t.Run(tc.name, func(t *testing.T) {
+				m := Model{
+					opts:  TUIOptions{NoColor: true},
+					width: 44,
+					snap:  Snapshot{ProjectName: "proj", Agents: tc.agents},
+				}
+				sect := m.renderAgentsSection(44, 40)
+				headerLine := strings.Split(sect, "\n")[1]
+				if !strings.Contains(headerLine, tc.want) {
+					t.Fatalf("headerLine = %q, want %q", headerLine, tc.want)
+				}
+				if tc.name == "empty_idle" && !strings.Contains(sect, "none running") {
+					t.Fatalf("expected 'none running' in empty AGENTS section:\n%s", sect)
+				}
+			})
+		}
+	})
+}
+
+func TestSidebarAgentsOptionCWidthInvariants(t *testing.T) {
+	now := time.Date(2026, 6, 1, 12, 0, 0, 0, time.UTC)
+	snap := Snapshot{
+		ProjectName: "proj",
+		Branch:      "main",
+		Agents: AgentsSection{
+			State: "working",
+			Native: []AgentEntry{
+				{
+					Name:   "sub-extremely-long-agent-name-for-narrow-width",
+					Role:   "extremely-long-role-identifier-日本語",
+					Model:  "Gemini 4 Hydrogen (XHigh)",
+					Status: "running",
+				},
+				{
+					Name:   "done-native",
+					Role:   "research-assistant-with-a-very-long-name",
+					Model:  "Gemini 4 Neon (High)",
+					Status: "completed",
+				},
+			},
+			External: []ExternalTaskEntry{
+				{
+					TaskID:       "ext-run",
+					Role:         "long-external-worker-role-name",
+					Provider:     "codex",
+					Model:        "ag/gemini-4-hydrogen-high",
+					Turns:        14,
+					Status:       "running",
+					CreatedAt:    now.Add(-125 * time.Second),
+					SurfaceCount: 1,
+				},
+				{
+					TaskID:   "ext-err",
+					Role:     "failing-external-verifier-role",
+					Provider: "claude",
+					Model:    "claude-opus-5-5-high",
+					Turns:    9,
+					Status:   "failed",
+					Error:    "long error message explaining why the external task crashed repeatedly across multiple retries",
+				},
+				{
+					TaskID:      "ext-done",
+					Role:        "worker",
+					Provider:    "codex",
+					Turns:       8,
+					DurationSec: 65,
+					Status:      "completed",
+				},
+			},
+		},
+	}
+
+	widths := []int{28, 36, 40, 42, 60, 120, 200}
+	for _, w := range widths {
+		for _, noColor := range []bool{true, false} {
+			m := Model{
+				opts:  TUIOptions{NoColor: noColor, Now: func() time.Time { return now }},
+				width: w,
+				snap:  snap,
+			}
+			view := m.View()
+			for i, line := range strings.Split(strings.TrimSuffix(view, "\n"), "\n") {
+				if lw := lipgloss.Width(line); lw > w {
+					t.Fatalf("width=%d noColor=%v line %d exceeds width (%d > %d): %q",
+						w, noColor, i, lw, w, line)
+				}
+			}
+		}
+	}
+}
+
+func TestSidebarFormatAgentModelAndEffortAndRows(t *testing.T) {
+	t.Run("formatAgentModelAndEffort_cases", func(t *testing.T) {
+		cases := []struct {
+			model  string
+			effort string
+			want   string
+		}{
+			{"ag/gemini-4-hydrogen-high", "high", "hydrogen (hi)"},
+			{"ag/gemini-4-hydrogen-high", "", "hydrogen (hi)"},
+			{"Gemini 4 Neon (High)", "", "Neon (hi)"},
+			{"Gemini 4 Hydrogen (XHigh)", "", "Hydrogen (xhi)"},
+			{"deepseek-v4-pro", "medium", "deepseek-v4-pro (med)"},
+			{"gpt-4.1", "", "gpt-4.1"},
+			{"", "high", "(hi)"},
+			{"", "", ""},
+			{"gemini-4-pro-max", "", "pro (max)"},
+			{"gemini-4-pro-low", "xhigh", "pro (xhi)"},
+		}
+		for _, tc := range cases {
+			if got := formatAgentModelAndEffort(tc.model, tc.effort); got != tc.want {
+				t.Errorf("formatAgentModelAndEffort(%q, %q) = %q, want %q", tc.model, tc.effort, got, tc.want)
+			}
+		}
+	})
+
+	t.Run("all_agent_rows_include_model_and_effort_without_duplication_or_mode_header", func(t *testing.T) {
+		now := time.Date(2026, 6, 1, 12, 0, 0, 0, time.UTC)
+		m := Model{
+			opts:  TUIOptions{NoColor: true, Now: func() time.Time { return now }},
+			width: 40, // innerW = 36
+			snap: Snapshot{
+				ProjectName:    "proj",
+				Branch:         "main",
+				DelegationMode: "full-delegation",
+				Agents: AgentsSection{
+					State: "working",
+					Native: []AgentEntry{
+						{Name: "sub-1", Role: "explore", Model: "Gemini 4 Neon (High)", Status: "running"},
+						{Name: "sub-err", Role: "architect", Model: "Gemini 4 Hydrogen (XHigh)", Status: "failed"},
+						{Name: "sub-done", Role: "planner", Model: "Gemini 4 Hydrogen (XHigh)", Status: "completed"},
+					},
+					External: []ExternalTaskEntry{
+						{
+							TaskID:       "ext-run",
+							Role:         "implement",
+							Provider:     "9router",
+							Model:        "ag/gemini-4-hydrogen-high",
+							Effort:       "high",
+							Turns:        2,
+							Status:       "running",
+							CreatedAt:    now.Add(-20 * time.Second),
+							SurfaceCount: 5,
+						},
+						{
+							TaskID:   "ext-warn",
+							Role:     "verifier",
+							Provider: "9router",
+							Model:    "ag/gemini-4-hydrogen-xhigh",
+							Effort:   "xhigh",
+							Turns:    4,
+							Status:   "fallback_to_native",
+						},
+						{
+							TaskID:      "ext-done-long",
+							Role:        "review-resilience",
+							Provider:    "9router",
+							Model:       "ag/gemini-4-hydrogen-high",
+							Effort:      "high",
+							Turns:       6,
+							DurationSec: 59,
+							Status:      "completed",
+						},
+					},
+				},
+			},
+		}
+
+		m.showAllAgents = true
+		sect40 := m.renderAgentsSection(40, 36)
+		if strings.Contains(sect40, "full-delegation") || strings.Contains(sect40, "mode ") {
+			t.Fatalf("AGENTS section must not render full-delegation header:\n%s", sect40)
+		}
+		for _, want := range []string{
+			"● explore", "Neon (hi)",
+			"● implement", "9router · hydrogen (hi) · 5 files",
+			"! verifier", "9router · hydrogen (xhi) · fallba",
+			"✗ architect", "Hydrogen (xhi)",
+			"hydrogen (hi) · 59s",
+			"✓ planner", "Hydrogen (xhi)",
+		} {
+			if !strings.Contains(sect40, want) {
+				t.Fatalf("expected %q in width=40 AGENTS section:\n%s", want, sect40)
+			}
+		}
+		// Never duplicate effort tags.
+		for _, bad := range []string{"(hi) (hi)", "(xhi) (xhi)", "-high (hi)", "(High) (hi)", "(XHigh) (xhi)"} {
+			if strings.Contains(sect40, bad) {
+				t.Fatalf("found duplicated effort %q in:\n%s", bad, sect40)
+			}
+		}
+
+		// Narrow width 28 (innerW=24) drops duration on long role to show modelEff cleanly.
+		sect28 := m.renderAgentsSection(28, 24)
+		if !strings.Contains(sect28, "hydrogen (hi)") {
+			t.Fatalf("expected modelEff at width=28:\n%s", sect28)
+		}
+
+		// Wide width 60 (innerW=56) shows full cand1: modelEff · turns · dur and full detail line.
+		sect60 := m.renderAgentsSection(60, 56)
+		for _, want := range []string{
+			"9router · hydrogen (xhi) · fallback_to_native",
+			"hydrogen (hi) · 6t · 59s",
+		} {
+			if !strings.Contains(sect60, want) {
+				t.Fatalf("expected %q at width=60:\n%s", want, sect60)
+			}
+		}
+	})
 }
 

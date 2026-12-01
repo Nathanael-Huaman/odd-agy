@@ -27,8 +27,8 @@ const (
 	maxTaskReadBytes      = 2 * 1024 * 1024
 	maxGitStdoutBytes     = 2 * 1024 * 1024
 	maxDisplayedFiles     = 25
-	maxRecentExternal     = 3
-	recentExternalWindow  = 30 * time.Minute
+	maxRecentExternal     = 12
+	recentExternalWindow  = 6 * time.Hour
 	gitWaitDelay          = 500 * time.Millisecond
 )
 
@@ -74,13 +74,20 @@ type rawLineageFile struct {
 }
 
 type rawExternalTask struct {
-	TaskID    string `json:"taskId"`
-	Role      string `json:"role"`
-	Provider  string `json:"provider"`
-	Model     string `json:"model"`
-	Turns     int    `json:"turns"`
-	Status    string `json:"status"`
-	UpdatedAt string `json:"updatedAt"`
+	TaskID          string   `json:"taskId"`
+	Role            string   `json:"role"`
+	Provider        string   `json:"provider"`
+	Model           string   `json:"model"`
+	Effort          string   `json:"effort"`
+	Turns           int      `json:"turns"`
+	Status          string   `json:"status"`
+	CreatedAt       string   `json:"createdAt"`
+	UpdatedAt       string   `json:"updatedAt"`
+	AllowedSurfaces []string `json:"allowedSurfaces"`
+	Error           string   `json:"error"`
+	Usage           struct {
+		TotalTokens int64 `json:"total_tokens"`
+	} `json:"usage"`
 }
 
 type rawEngramConfig struct {
@@ -149,6 +156,13 @@ func Collect(workspace string, opts CollectOptions) Snapshot {
 	if liveMatchesSession {
 		if st := statusline.SanitizeText(live.AgentState); st != "" {
 			snap.Agents.State = st
+		}
+		if live.Model != nil {
+			model := statusline.SanitizeText(live.Model.DisplayName)
+			if model == "" {
+				model = statusline.SanitizeText(live.Model.ID)
+			}
+			snap.Agents.Model = model
 		}
 		if len(live.Subagents) > 0 {
 			snap.Agents.Native = make([]AgentEntry, 0, len(live.Subagents))
@@ -296,34 +310,55 @@ func collectExternalTasks(gitDir, oddRoot string, now time.Time) []ExternalTaskE
 		if err := json.Unmarshal(data, &raw); err != nil {
 			continue
 		}
-		var updatedAt time.Time
-		if raw.UpdatedAt != "" {
-			if parsed, err := time.Parse(time.RFC3339Nano, raw.UpdatedAt); err == nil {
-				updatedAt = parsed.UTC()
-			} else if parsed, err := time.Parse(time.RFC3339, raw.UpdatedAt); err == nil {
-				updatedAt = parsed.UTC()
-			}
-		}
+		createdAt := parseExternalTaskTime(raw.CreatedAt)
+		updatedAt := parseExternalTaskTime(raw.UpdatedAt)
 		if updatedAt.IsZero() {
 			if info, err := entry.Info(); err == nil {
 				updatedAt = info.ModTime().UTC()
 			}
 		}
 
+		status := statusline.SanitizeText(raw.Status)
+		isRunning := strings.EqualFold(strings.TrimSpace(status), "running")
+		var durationSec int
+		if !isRunning && !createdAt.IsZero() && !updatedAt.IsZero() && updatedAt.After(createdAt) {
+			durationSec = int(updatedAt.Sub(createdAt).Seconds())
+			if durationSec < 0 {
+				durationSec = 0
+			}
+		}
+
+		turns := raw.Turns
+		if turns < 0 {
+			turns = 0
+		}
+
+		model := statusline.SanitizeText(raw.Model)
+		effort := strings.ToLower(strings.TrimSpace(statusline.SanitizeText(raw.Effort)))
+		if effort == "" {
+			effort = inferModelEffort(model)
+		}
+
 		item := ExternalTaskEntry{
-			TaskID:    statusline.SanitizeText(raw.TaskID),
-			Role:      statusline.SanitizeText(raw.Role),
-			Provider:  statusline.SanitizeText(raw.Provider),
-			Model:     statusline.SanitizeText(raw.Model),
-			Turns:     raw.Turns,
-			Status:    statusline.SanitizeText(raw.Status),
-			UpdatedAt: updatedAt,
+			TaskID:       statusline.SanitizeText(raw.TaskID),
+			Role:         statusline.SanitizeText(raw.Role),
+			Provider:     statusline.SanitizeText(raw.Provider),
+			Model:        model,
+			Effort:       effort,
+			Turns:        turns,
+			Status:       status,
+			CreatedAt:    createdAt,
+			UpdatedAt:    updatedAt,
+			DurationSec:  durationSec,
+			TotalTokens:  clampNonNeg(raw.Usage.TotalTokens),
+			SurfaceCount: len(raw.AllowedSurfaces),
+			Error:        sanitizeExternalTaskError(raw.Error),
 		}
 		if item.TaskID == "" {
 			item.TaskID = statusline.SanitizeText(strings.TrimSuffix(entry.Name(), ".json"))
 		}
 
-		if item.Status == "running" {
+		if isRunning {
 			running = append(running, item)
 		} else if !updatedAt.IsZero() && now.Sub(updatedAt) <= recentExternalWindow {
 			recent = append(recent, item)
@@ -349,6 +384,33 @@ func collectExternalTasks(gitDir, oddRoot string, now time.Time) []ExternalTaskE
 	out = append(out, running...)
 	out = append(out, recent...)
 	return out
+}
+
+func inferModelEffort(model string) string {
+	_, effort := stripModelEffortSuffix(statusline.SanitizeText(model))
+	return effort
+}
+
+func parseExternalTaskTime(raw string) time.Time {
+	s := strings.TrimSpace(raw)
+	if s == "" {
+		return time.Time{}
+	}
+	if parsed, err := time.Parse(time.RFC3339Nano, s); err == nil {
+		return parsed.UTC()
+	}
+	if parsed, err := time.Parse(time.RFC3339, s); err == nil {
+		return parsed.UTC()
+	}
+	return time.Time{}
+}
+
+func sanitizeExternalTaskError(raw string) string {
+	cleaned := strings.NewReplacer("\r\n", " ", "\n", " ", "\r", " ", "\t", " ").Replace(raw)
+	if strings.TrimSpace(statusline.SanitizeText(cleaned)) == "" {
+		return ""
+	}
+	return sanitizeUsageErrorText(raw)
 }
 
 func collectGitChanges(gitRoot string) ChangesSection {

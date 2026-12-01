@@ -379,7 +379,7 @@ func TestCollectFullODDGitWorkspace(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	// External tasks: 2 running (even old!), 4 recent completed (cap 3), 1 stale completed (>30m).
+	// External tasks: 2 running (even >6h old!), 13 recent completed (cap 12), 1 stale completed (>6h).
 	tasksDir := filepath.Join(gitDir, "odd-agy", "tasks")
 	if err := os.MkdirAll(tasksDir, 0o755); err != nil {
 		t.Fatal(err)
@@ -399,13 +399,12 @@ func TestCollectFullODDGitWorkspace(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
-	writeExtTask("run-1", "verify\x1b[31m", "running", 45*time.Minute)
+	writeExtTask("run-1", "verify\x1b[31m", "running", 7*time.Hour)
 	writeExtTask("run-2", "review-risk", "running", 2*time.Minute)
-	writeExtTask("done-1", "review-resilience", "completed", 1*time.Minute)
-	writeExtTask("done-2", "review-readability", "completed", 5*time.Minute)
-	writeExtTask("done-3", "review-reliability", "completed", 10*time.Minute)
-	writeExtTask("done-4", "review-refuter", "completed", 20*time.Minute)
-	writeExtTask("old-1", "verify", "completed", 40*time.Minute)
+	for i := 1; i <= 13; i++ {
+		writeExtTask(fmt.Sprintf("done-%02d", i), "review-resilience", "completed", time.Duration(i)*time.Minute)
+	}
+	writeExtTask("old-1", "verify", "completed", 7*time.Hour)
 
 	cache := &TranscriptCache{}
 	snap := Collect(repo, CollectOptions{
@@ -420,23 +419,30 @@ func TestCollectFullODDGitWorkspace(t *testing.T) {
 	if snap.Branch != "feat/live-sidebar" {
 		t.Fatalf("Branch = %q, want feat/live-sidebar", snap.Branch)
 	}
-	if snap.Agents.State != "working" {
-		t.Fatalf("Agents.State = %q, want working", snap.Agents.State)
+	if snap.Agents.State != "working" || snap.Agents.Model != "Gemini 4 Neon" {
+		t.Fatalf("Agents = %+v, want State=working Model='Gemini 4 Neon'", snap.Agents)
 	}
 	if len(snap.Agents.Native) != 1 || snap.Agents.Native[0].Role != "explore" {
 		t.Fatalf("Agents.Native = %+v", snap.Agents.Native)
 	}
-	// 2 running + 3 most recent completed = 5 external tasks.
-	if len(snap.Agents.External) != 5 {
-		t.Fatalf("len(Agents.External) = %d, want 5: %+v", len(snap.Agents.External), snap.Agents.External)
+	// 2 running + 12 most recent completed = 14 external tasks.
+	if len(snap.Agents.External) != 14 {
+		t.Fatalf("len(Agents.External) = %d, want 14: %+v", len(snap.Agents.External), snap.Agents.External)
 	}
+	var sawOldRunning bool
 	for _, ext := range snap.Agents.External {
-		if ext.TaskID == "done-4" || ext.TaskID == "old-1" {
+		if ext.TaskID == "done-13" || ext.TaskID == "old-1" {
 			t.Fatalf("unexpected task %q in External list", ext.TaskID)
+		}
+		if ext.TaskID == "run-1" {
+			sawOldRunning = true
 		}
 		if strings.ContainsRune(ext.Role, '\x1b') {
 			t.Fatalf("unsanitized Role in External task: %q", ext.Role)
 		}
+	}
+	if !sawOldRunning {
+		t.Fatal("expected running task >6h old (run-1) to remain included")
 	}
 
 	if snap.Changes.Clean {
@@ -1185,6 +1191,299 @@ func TestCollectIncludeUsageOptIn(t *testing.T) {
 		})
 		if snap.Usage.Available || snap.Usage.Error != "agy CLI not found" {
 			t.Fatalf("expected default fetcher missing binary error, got %+v", snap.Usage)
+		}
+	})
+}
+
+func TestCollectExternalTaskMetadataAndRedaction(t *testing.T) {
+	now := time.Now().UTC().Truncate(time.Second)
+
+	t.Run("agents_model_display_name_and_id_fallback", func(t *testing.T) {
+		oddRoot := t.TempDir()
+		stateDir := filepath.Join(oddRoot, ".agents", "odd", ".state")
+		if err := os.MkdirAll(stateDir, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		_ = os.WriteFile(filepath.Join(oddRoot, ".agents", "odd", "config.json"), []byte(`{"delegationMode":"organic"}`), 0o644)
+
+		liveDisplay, _ := json.Marshal(statusline.LiveSessionState{
+			ConversationID: "44444444-5555-6666-7777-888888888888",
+			AgentState:     "working",
+			Model:          &statusline.ModelInfo{ID: "gemini-4-neon", DisplayName: "Gemini 4 Neon (High)"},
+			UpdatedAt:      now.Format(time.RFC3339),
+		})
+		if err := os.WriteFile(filepath.Join(stateDir, "live-session.json"), liveDisplay, 0o600); err != nil {
+			t.Fatal(err)
+		}
+		snap1 := Collect(oddRoot, CollectOptions{HomeDir: t.TempDir()})
+		if snap1.Agents.Model != "Gemini 4 Neon (High)" {
+			t.Fatalf("Agents.Model = %q, want %q", snap1.Agents.Model, "Gemini 4 Neon (High)")
+		}
+
+		// Empty DisplayName falls back to Model.ID.
+		liveFallback, _ := json.Marshal(statusline.LiveSessionState{
+			ConversationID: "44444444-5555-6666-7777-888888888888",
+			AgentState:     "idle",
+			Model:          &statusline.ModelInfo{ID: "gemini-4-flash"},
+			UpdatedAt:      now.Format(time.RFC3339),
+		})
+		if err := os.WriteFile(filepath.Join(stateDir, "live-session.json"), liveFallback, 0o600); err != nil {
+			t.Fatal(err)
+		}
+		snap2 := Collect(oddRoot, CollectOptions{HomeDir: t.TempDir()})
+		if snap2.Agents.Model != "gemini-4-flash" {
+			t.Fatalf("Agents.Model fallback = %q, want %q", snap2.Agents.Model, "gemini-4-flash")
+		}
+	})
+
+	t.Run("external_task_metadata_clamping_clock_skew_and_redaction", func(t *testing.T) {
+		oddRoot := t.TempDir()
+		tasksDir := filepath.Join(oddRoot, ".agents", "odd", ".state", "tasks")
+		if err := os.MkdirAll(tasksDir, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		_ = os.WriteFile(filepath.Join(oddRoot, ".agents", "odd", "config.json"), []byte(`{"delegationMode":"full-delegation"}`), 0o644)
+
+		writeTask := func(name string, body map[string]any) {
+			t.Helper()
+			b, err := json.Marshal(body)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if err := os.WriteFile(filepath.Join(tasksDir, name), b, 0o600); err != nil {
+				t.Fatal(err)
+			}
+		}
+
+		// 1. Completed task with metadata + ANSI & secret in Error.
+		created1 := now.Add(-105 * time.Second)
+		updated1 := now.Add(-20 * time.Second) // 85s duration
+		writeTask("task-done.json", map[string]any{
+			"taskId":          "t-done",
+			"role":            "refuter",
+			"provider":        "codex",
+			"model":           "gpt-5.4",
+			"turns":           5,
+			"status":          "failed",
+			"createdAt":       created1.Format(time.RFC3339),
+			"updatedAt":       updated1.Format(time.RFC3339),
+			"allowedSurfaces": []string{"a.go", "b.go", "c.go"},
+			"error":           "err \x1b[31mfailed\x1b[0m: Bearer tok-secret-123 https://user:pw123@example.com/x?api_key=abc&ok=1 sk-ant-secret456\nline2",
+			"usage":           map[string]any{"total_tokens": 12345},
+		})
+
+		// 2. Clock skew (updatedAt < createdAt -> DurationSec == 0) + negative total_tokens & turns -> clamped to 0.
+		created2 := now.Add(-30 * time.Second)
+		updated2 := now.Add(-90 * time.Second)
+		writeTask("task-skew.json", map[string]any{
+			"taskId":    "t-skew",
+			"role":      "worker",
+			"provider":  "claude",
+			"model":     "sonnet-4",
+			"turns":     -3,
+			"status":    "completed",
+			"createdAt": created2.Format(time.RFC3339),
+			"updatedAt": updated2.Format(time.RFC3339),
+			"usage":     map[string]any{"total_tokens": -500},
+		})
+
+		// 3. Running task -> DurationSec stays 0 even when updatedAt > createdAt.
+		created3 := now.Add(-50 * time.Second)
+		updated3 := now.Add(-10 * time.Second)
+		writeTask("task-run.json", map[string]any{
+			"taskId":          "t-run",
+			"role":            "reviewer",
+			"provider":        "codex",
+			"model":           "gpt-5.4",
+			"turns":           3,
+			"status":          "running",
+			"createdAt":       created3.Format(time.RFC3339),
+			"updatedAt":       updated3.Format(time.RFC3339),
+			"allowedSurfaces": []string{"main.go"},
+			"usage":           map[string]any{"total_tokens": 4200},
+		})
+
+		// 4. Mixed-case "Running" task older than 6h -> still included as running with DurationSec == 0.
+		created4 := now.Add(-8 * time.Hour)
+		updated4 := now.Add(-7 * time.Hour)
+		writeTask("task-run-old.json", map[string]any{
+			"taskId":    "t-run-old",
+			"role":      "worker",
+			"provider":  "codex",
+			"model":     "gpt-5.4",
+			"turns":     1,
+			"status":    "Running",
+			"createdAt": created4.Format(time.RFC3339),
+			"updatedAt": updated4.Format(time.RFC3339),
+		})
+
+		snap := Collect(oddRoot, CollectOptions{HomeDir: t.TempDir()})
+		byID := make(map[string]ExternalTaskEntry, len(snap.Agents.External))
+		for _, ext := range snap.Agents.External {
+			byID[ext.TaskID] = ext
+		}
+
+		done, ok := byID["t-done"]
+		if !ok {
+			t.Fatalf("missing t-done in %+v", snap.Agents.External)
+		}
+		if !done.CreatedAt.Equal(created1) {
+			t.Errorf("t-done CreatedAt = %v, want %v", done.CreatedAt, created1)
+		}
+		if done.DurationSec != 85 {
+			t.Errorf("t-done DurationSec = %d, want 85", done.DurationSec)
+		}
+		if done.TotalTokens != 12345 {
+			t.Errorf("t-done TotalTokens = %d, want 12345", done.TotalTokens)
+		}
+		if done.SurfaceCount != 3 {
+			t.Errorf("t-done SurfaceCount = %d, want 3", done.SurfaceCount)
+		}
+		for _, leaked := range []string{"\x1b", "tok-secret-123", "pw123", "api_key=abc", "sk-ant-secret456", "\n"} {
+			if strings.Contains(done.Error, leaked) {
+				t.Errorf("t-done Error leaked %q: %q", leaked, done.Error)
+			}
+		}
+		if !strings.Contains(done.Error, "[redacted]") || !strings.Contains(done.Error, "line2") {
+			t.Errorf("t-done Error missing expected redacted content: %q", done.Error)
+		}
+
+		skew, ok := byID["t-skew"]
+		if !ok {
+			t.Fatalf("missing t-skew in %+v", snap.Agents.External)
+		}
+		if skew.DurationSec != 0 {
+			t.Errorf("t-skew DurationSec = %d, want 0 on clock skew", skew.DurationSec)
+		}
+		if skew.TotalTokens != 0 {
+			t.Errorf("t-skew TotalTokens = %d, want 0 (clamped negative)", skew.TotalTokens)
+		}
+		if skew.Turns != 0 {
+			t.Errorf("t-skew Turns = %d, want 0 (clamped negative)", skew.Turns)
+		}
+
+		run, ok := byID["t-run"]
+		if !ok {
+			t.Fatalf("missing t-run in %+v", snap.Agents.External)
+		}
+		if run.DurationSec != 0 {
+			t.Errorf("t-run DurationSec = %d, want 0 while running", run.DurationSec)
+		}
+		if run.SurfaceCount != 1 || run.TotalTokens != 4200 {
+			t.Errorf("t-run metadata = (%d surfaces, %d tok), want (1, 4200)", run.SurfaceCount, run.TotalTokens)
+		}
+
+		runOld, ok := byID["t-run-old"]
+		if !ok {
+			t.Fatalf("missing mixed-case running t-run-old (>6h) in %+v", snap.Agents.External)
+		}
+		if runOld.DurationSec != 0 {
+			t.Errorf("t-run-old DurationSec = %d, want 0 while running", runOld.DurationSec)
+		}
+	})
+
+	t.Run("external_task_effort_persistence_and_model_inference", func(t *testing.T) {
+		oddRoot := t.TempDir()
+		tasksDir := filepath.Join(oddRoot, ".agents", "odd", ".state", "tasks")
+		if err := os.MkdirAll(tasksDir, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		_ = os.WriteFile(filepath.Join(oddRoot, ".agents", "odd", "config.json"), []byte(`{"delegationMode":"full-delegation"}`), 0o644)
+
+		writeTask := func(name string, body map[string]any) {
+			t.Helper()
+			b, err := json.Marshal(body)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if err := os.WriteFile(filepath.Join(tasksDir, name), b, 0o600); err != nil {
+				t.Fatal(err)
+			}
+		}
+
+		ts := now.Add(-1 * time.Minute).Format(time.RFC3339)
+		writeTask("explicit.json", map[string]any{
+			"taskId":    "explicit",
+			"role":      "worker",
+			"provider":  "deepseek",
+			"model":     "deepseek-v4-pro",
+			"effort":    "  MEDIUM\x1b[31m ",
+			"status":    "completed",
+			"updatedAt": ts,
+		})
+		writeTask("explicit-override.json", map[string]any{
+			"taskId":    "explicit-override",
+			"role":      "worker",
+			"provider":  "9router",
+			"model":     "ag/gemini-4-hydrogen-high",
+			"effort":    "low",
+			"status":    "completed",
+			"updatedAt": ts,
+		})
+		writeTask("infer-high.json", map[string]any{
+			"taskId":    "infer-high",
+			"role":      "review-resilience",
+			"provider":  "9router",
+			"model":     "ag/gemini-4-hydrogen-high",
+			"status":    "completed",
+			"updatedAt": ts,
+		})
+		writeTask("infer-xhigh.json", map[string]any{
+			"taskId":    "infer-xhigh",
+			"role":      "refuter",
+			"provider":  "codex",
+			"model":     "gpt-5.4-xhigh",
+			"status":    "running",
+			"updatedAt": ts,
+		})
+		writeTask("infer-paren.json", map[string]any{
+			"taskId":    "infer-paren",
+			"role":      "planner",
+			"provider":  "agy",
+			"model":     "Gemini 4 Hydrogen (XHigh)",
+			"status":    "completed",
+			"updatedAt": ts,
+		})
+		writeTask("infer-max.json", map[string]any{
+			"taskId":    "infer-max",
+			"role":      "auditor",
+			"provider":  "claude",
+			"model":     "claude-opus-5-max",
+			"status":    "completed",
+			"updatedAt": ts,
+		})
+		writeTask("no-effort.json", map[string]any{
+			"taskId":    "no-effort",
+			"role":      "worker",
+			"provider":  "codex",
+			"model":     "gpt-4.1",
+			"status":    "completed",
+			"updatedAt": ts,
+		})
+
+		snap := Collect(oddRoot, CollectOptions{HomeDir: t.TempDir()})
+		byID := make(map[string]ExternalTaskEntry, len(snap.Agents.External))
+		for _, ext := range snap.Agents.External {
+			byID[ext.TaskID] = ext
+		}
+
+		wants := map[string]string{
+			"explicit":          "medium",
+			"explicit-override": "low",
+			"infer-high":        "high",
+			"infer-xhigh":       "xhigh",
+			"infer-paren":       "xhigh",
+			"infer-max":         "max",
+			"no-effort":         "",
+		}
+		for id, want := range wants {
+			got, ok := byID[id]
+			if !ok {
+				t.Fatalf("missing task %q in %+v", id, snap.Agents.External)
+			}
+			if got.Effort != want {
+				t.Errorf("%s Effort = %q, want %q", id, got.Effort, want)
+			}
 		}
 	})
 }

@@ -47,6 +47,7 @@ type Snapshot struct {
 // AgentsSection summarizes live orchestrator state, native subagents, and external runner tasks.
 type AgentsSection struct {
 	State    string              `json:"state"`
+	Model    string              `json:"model,omitempty"`
 	Native   []AgentEntry        `json:"native,omitempty"`
 	External []ExternalTaskEntry `json:"external,omitempty"`
 }
@@ -61,13 +62,19 @@ type AgentEntry struct {
 
 // ExternalTaskEntry describes a persisted odd_external_run task.
 type ExternalTaskEntry struct {
-	TaskID    string    `json:"taskId"`
-	Role      string    `json:"role"`
-	Provider  string    `json:"provider"`
-	Model     string    `json:"model"`
-	Turns     int       `json:"turns"`
-	Status    string    `json:"status"`
-	UpdatedAt time.Time `json:"updatedAt"`
+	TaskID       string    `json:"taskId"`
+	Role         string    `json:"role"`
+	Provider     string    `json:"provider"`
+	Model        string    `json:"model"`
+	Effort       string    `json:"effort,omitempty"`
+	Turns        int       `json:"turns"`
+	Status       string    `json:"status"`
+	CreatedAt    time.Time `json:"createdAt,omitzero"`
+	UpdatedAt    time.Time `json:"updatedAt"`
+	DurationSec  int       `json:"durationSec,omitempty"`
+	TotalTokens  int64     `json:"totalTokens,omitempty"`
+	SurfaceCount int       `json:"surfaceCount,omitempty"`
+	Error        string    `json:"error,omitempty"`
 }
 
 // ChangesSection summarizes bounded working tree and index changes.
