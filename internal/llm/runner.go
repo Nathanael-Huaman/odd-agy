@@ -57,6 +57,7 @@ type TaskRecord struct {
 	Role               string          `json:"role"`
 	Provider           string          `json:"provider,omitempty"`
 	Model              string          `json:"model,omitempty"`
+	Effort             string          `json:"effort,omitempty"`
 	Compatibility      string          `json:"compatibility,omitempty"`
 	AllowedSurfaces    []string        `json:"allowedSurfaces,omitempty"`
 	LineageID          string          `json:"lineageId,omitempty"`
@@ -681,6 +682,15 @@ func (r *Runner) StartRun(ctx context.Context, req RunRequest) (TaskRecord, <-ch
 		CreatedAt: now,
 		UpdatedAt: now,
 	}
+	for _, cand := range candidates {
+		if !cand.Skipped {
+			rec.Provider = cand.Target.Provider
+			rec.Model = cand.Target.Model
+			rec.Compatibility = cand.Endpoint.Compatibility
+			rec.Effort = cand.Effort
+			break
+		}
+	}
 
 	maxTurns := req.MaxTurns
 	if maxTurns <= 0 {
@@ -1052,6 +1062,20 @@ func (r *Runner) executeWithCandidates(
 			continue
 		}
 
+		if rec.Provider != cand.Target.Provider ||
+			rec.Model != cand.Target.Model ||
+			rec.Compatibility != cand.Endpoint.Compatibility ||
+			rec.Effort != cand.Effort {
+			rec.Provider = cand.Target.Provider
+			rec.Model = cand.Target.Model
+			rec.Compatibility = cand.Endpoint.Compatibility
+			rec.Effort = cand.Effort
+			rec.UpdatedAt = nowUTC()
+			if err := r.saveTask(rec); err != nil {
+				return TaskRecord{}, err
+			}
+		}
+
 		// Reset turn-specific messages when retrying a fresh fallback candidate.
 		attemptMsgs := append([]Message(nil), rec.Messages[:baseMsgsLen]...)
 		var attemptUsage Usage
@@ -1163,6 +1187,7 @@ func (r *Runner) executeWithCandidates(
 				progressRec.Provider = cand.Target.Provider
 				progressRec.Model = cand.Target.Model
 				progressRec.Compatibility = cand.Endpoint.Compatibility
+				progressRec.Effort = cand.Effort
 				progressRec.Messages = append([]Message(nil), attemptMsgs...)
 				progressRec.Turns += turnsTaken
 				progressRec.Usage.PromptTokens += attemptUsage.PromptTokens
@@ -1189,6 +1214,7 @@ func (r *Runner) executeWithCandidates(
 			rec.Provider = cand.Target.Provider
 			rec.Model = cand.Target.Model
 			rec.Compatibility = cand.Endpoint.Compatibility
+			rec.Effort = cand.Effort
 			rec.Messages = attemptMsgs
 			rec.Turns += turnsTaken
 			rec.SubmittedToLineage = attemptSubmitted
@@ -1205,6 +1231,7 @@ func (r *Runner) executeWithCandidates(
 		rec.Provider = cand.Target.Provider
 		rec.Model = cand.Target.Model
 		rec.Compatibility = cand.Endpoint.Compatibility
+		rec.Effort = cand.Effort
 		rec.Messages = attemptMsgs
 		rec.Turns += turnsTaken
 		rec.Usage.PromptTokens += attemptUsage.PromptTokens
@@ -1227,6 +1254,10 @@ func (r *Runner) executeWithCandidates(
 	}
 
 	if nativeFB != nil {
+		rec.Provider = ""
+		rec.Model = ""
+		rec.Compatibility = ""
+		rec.Effort = ""
 		rec.Status = TaskStatusFallbackNative
 		rec.NativeFallback = nativeFB
 		rec.UpdatedAt = nowUTC()
@@ -1236,6 +1267,10 @@ func (r *Runner) executeWithCandidates(
 		return rec, nil
 	}
 
+	rec.Provider = ""
+	rec.Model = ""
+	rec.Compatibility = ""
+	rec.Effort = ""
 	rec.Status = TaskStatusFailed
 	rec.Error = "all configured external providers failed or were skipped with no fallback remaining"
 	rec.UpdatedAt = nowUTC()

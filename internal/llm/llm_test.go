@@ -5418,3 +5418,388 @@ func TestExternalReviewTurnRunwayReadRejectedWithSubmitOnlyErr(t *testing.T) {
 	}
 }
 
+func TestTaskRecordEffortPersistence(t *testing.T) {
+	t.Run("configured effort is persisted while running and after completion", func(t *testing.T) {
+		repo := initTestGitRepo(t)
+		gate := make(chan struct{})
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			<-gate
+			w.Header().Set("Content-Type", "application/json")
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"id":    "resp-effort",
+				"model": "gpt-4.1",
+				"choices": []map[string]any{{
+					"index":         0,
+					"message":       map[string]any{"role": "assistant", "content": "done"},
+					"finish_reason": "stop",
+				}},
+			})
+		}))
+		defer srv.Close()
+
+		profiles := config.DefaultProfilesConfig()
+		profiles.ActiveProfile = "deepseek-hybrid"
+		oai := profiles.Providers["openai-compatible"]
+		oai.BaseURL = srv.URL + "/v1"
+		profiles.Providers["openai-compatible"] = oai
+		prof := profiles.Profiles["deepseek-hybrid"]
+		prof.Roles["verify"] = config.RoleRoute{
+			Runtime:  config.RuntimeExternalMCP,
+			Provider: "openai-compatible",
+			Model:    "gpt-4.1",
+			Effort:   "xhigh",
+		}
+		profiles.Profiles["deepseek-hybrid"] = prof
+		if err := config.SaveProfiles(repo, profiles); err != nil {
+			t.Fatalf("SaveProfiles: %v", err)
+		}
+
+		runner := NewRunner(RunnerConfig{
+			RepoRoot: repo,
+			LookupEnv: func(k string) (string, bool) {
+				if k == "OPENAI_API_KEY" {
+					return "sk-effort-test", true
+				}
+				return "", false
+			},
+		})
+
+		started, done, err := runner.StartRun(context.Background(), RunRequest{
+			Role: "verify",
+			Task: "check effort persistence",
+		})
+		if err != nil {
+			close(gate)
+			t.Fatalf("StartRun: %v", err)
+		}
+
+		if started.Effort != "xhigh" {
+			close(gate)
+			<-done
+			t.Fatalf("StartRun returned Effort=%q, want xhigh", started.Effort)
+		}
+		if started.Provider != "openai-compatible" || started.Model != "gpt-4.1" {
+			close(gate)
+			<-done
+			t.Fatalf("StartRun returned provider/model=(%q,%q), want (openai-compatible,gpt-4.1)", started.Provider, started.Model)
+		}
+
+		liveRec, err := runner.Status(started.TaskID)
+		if err != nil {
+			close(gate)
+			<-done
+			t.Fatalf("Status while running: %v", err)
+		}
+		if liveRec.Status != TaskStatusRunning || liveRec.Effort != "xhigh" {
+			close(gate)
+			<-done
+			t.Fatalf("live Status = (%q, effort=%q), want (running, xhigh)", liveRec.Status, liveRec.Effort)
+		}
+
+		close(gate)
+		<-done
+
+		completed, err := runner.Status(started.TaskID)
+		if err != nil {
+			t.Fatalf("Status after completion: %v", err)
+		}
+		if completed.Status != TaskStatusCompleted || completed.Effort != "xhigh" {
+			t.Fatalf("completed Status = (%q, effort=%q), want (completed, xhigh)", completed.Status, completed.Effort)
+		}
+
+		raw, err := os.ReadFile(runner.taskFilePath(started.TaskID))
+		if err != nil {
+			t.Fatalf("ReadFile task json: %v", err)
+		}
+		var disk map[string]any
+		if err := json.Unmarshal(raw, &disk); err != nil {
+			t.Fatalf("Unmarshal task json: %v", err)
+		}
+		if disk["effort"] != "xhigh" {
+			t.Fatalf("disk JSON effort = %v, want xhigh", disk["effort"])
+		}
+	})
+
+	t.Run("empty effort omits effort field in JSON", func(t *testing.T) {
+		repo := initTestGitRepo(t)
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			w.Header().Set("Content-Type", "application/json")
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"id":    "resp-no-effort",
+				"model": "gpt-4.1",
+				"choices": []map[string]any{{
+					"index":         0,
+					"message":       map[string]any{"role": "assistant", "content": "done"},
+					"finish_reason": "stop",
+				}},
+			})
+		}))
+		defer srv.Close()
+
+		profiles := config.DefaultProfilesConfig()
+		profiles.ActiveProfile = "deepseek-hybrid"
+		oai := profiles.Providers["openai-compatible"]
+		oai.BaseURL = srv.URL + "/v1"
+		profiles.Providers["openai-compatible"] = oai
+		prof := profiles.Profiles["deepseek-hybrid"]
+		prof.Roles["verify"] = config.RoleRoute{
+			Runtime:  config.RuntimeExternalMCP,
+			Provider: "openai-compatible",
+			Model:    "gpt-4.1",
+		}
+		profiles.Profiles["deepseek-hybrid"] = prof
+		if err := config.SaveProfiles(repo, profiles); err != nil {
+			t.Fatalf("SaveProfiles: %v", err)
+		}
+
+		runner := NewRunner(RunnerConfig{
+			RepoRoot: repo,
+			LookupEnv: func(k string) (string, bool) {
+				if k == "OPENAI_API_KEY" {
+					return "sk-no-effort-test", true
+				}
+				return "", false
+			},
+		})
+
+		rec, err := runner.Run(context.Background(), RunRequest{
+			Role: "verify",
+			Task: "check empty effort omission",
+		})
+		if err != nil {
+			t.Fatalf("Run: %v", err)
+		}
+		if rec.Effort != "" {
+			t.Fatalf("rec.Effort = %q, want empty", rec.Effort)
+		}
+
+		raw, err := os.ReadFile(runner.taskFilePath(rec.TaskID))
+		if err != nil {
+			t.Fatalf("ReadFile task json: %v", err)
+		}
+		var disk map[string]any
+		if err := json.Unmarshal(raw, &disk); err != nil {
+			t.Fatalf("Unmarshal task json: %v", err)
+		}
+		if _, exists := disk["effort"]; exists {
+			t.Fatalf("disk JSON unexpectedly contains effort=%v", disk["effort"])
+		}
+	})
+
+	t.Run("fallback to secondary candidate updates provider model compatibility and clears effort", func(t *testing.T) {
+		repo := initTestGitRepo(t)
+		primarySrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			http.Error(w, `{"error":"rate limited"}`, http.StatusTooManyRequests)
+		}))
+		defer primarySrv.Close()
+
+		secEntered := make(chan struct{})
+		secGate := make(chan struct{})
+		secondarySrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			close(secEntered)
+			<-secGate
+			w.Header().Set("Content-Type", "application/json")
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"id":    "sec-resp",
+				"model": "deepseek-v4-pro",
+				"choices": []map[string]any{{
+					"index":         0,
+					"message":       map[string]any{"role": "assistant", "content": "secondary ok", "reasoning_content": "done"},
+					"finish_reason": "stop",
+				}},
+			})
+		}))
+		defer secondarySrv.Close()
+
+		profiles := config.DefaultProfilesConfig()
+		profiles.ActiveProfile = "deepseek-hybrid"
+		oai := profiles.Providers["openai-compatible"]
+		oai.BaseURL = primarySrv.URL + "/v1"
+		profiles.Providers["openai-compatible"] = oai
+		ds := profiles.Providers["deepseek"]
+		ds.BaseURL = secondarySrv.URL + "/v1"
+		profiles.Providers["deepseek"] = ds
+
+		prof := profiles.Profiles["deepseek-hybrid"]
+		prof.Roles["verify"] = config.RoleRoute{
+			Runtime:  config.RuntimeExternalMCP,
+			Provider: "openai-compatible",
+			Model:    "gpt-4.1",
+			Effort:   "xhigh",
+			Fallback: []config.RoleTarget{
+				{Runtime: config.RuntimeExternalMCP, Provider: "deepseek", Model: "deepseek-v4-pro"},
+			},
+		}
+		profiles.Profiles["deepseek-hybrid"] = prof
+		if err := config.SaveProfiles(repo, profiles); err != nil {
+			t.Fatalf("SaveProfiles: %v", err)
+		}
+
+		runner := NewRunner(RunnerConfig{
+			RepoRoot: repo,
+			LookupEnv: func(k string) (string, bool) {
+				if k == "OPENAI_API_KEY" || k == "DEEPSEEK_API_KEY" {
+					return "sk-fallback-test", true
+				}
+				return "", false
+			},
+		})
+
+		started, done, err := runner.StartRun(context.Background(), RunRequest{
+			Role: "verify",
+			Task: "check effort cleared on fallback",
+		})
+		if err != nil {
+			close(secGate)
+			t.Fatalf("StartRun: %v", err)
+		}
+
+		select {
+		case <-secEntered:
+		case <-time.After(5 * time.Second):
+			close(secGate)
+			<-done
+			t.Fatal("timed out waiting for secondary candidate turn 0")
+		}
+
+		// Persisted BEFORE turn 0 response of secondary candidate completes.
+		liveSec, err := runner.Status(started.TaskID)
+		if err != nil {
+			close(secGate)
+			<-done
+			t.Fatalf("Status during secondary turn 0: %v", err)
+		}
+		if liveSec.Provider != "deepseek" || liveSec.Model != "deepseek-v4-pro" ||
+			liveSec.Compatibility != config.CompatibilityDeepSeekThinking || liveSec.Effort != "" {
+			close(secGate)
+			<-done
+			t.Fatalf("live secondary Status = (provider=%q model=%q compat=%q effort=%q), want (deepseek, deepseek-v4-pro, %q, empty)",
+				liveSec.Provider, liveSec.Model, liveSec.Compatibility, liveSec.Effort, config.CompatibilityDeepSeekThinking)
+		}
+
+		close(secGate)
+		<-done
+
+		finalRec, err := runner.Status(started.TaskID)
+		if err != nil {
+			t.Fatalf("Status after completion: %v", err)
+		}
+		if finalRec.Status != TaskStatusCompleted ||
+			finalRec.Provider != "deepseek" ||
+			finalRec.Model != "deepseek-v4-pro" ||
+			finalRec.Compatibility != config.CompatibilityDeepSeekThinking ||
+			finalRec.Effort != "" {
+			t.Fatalf("finalRec = %+v, want completed with deepseek/deepseek-v4-pro/%s and empty effort",
+				finalRec, config.CompatibilityDeepSeekThinking)
+		}
+
+		raw, err := os.ReadFile(runner.taskFilePath(started.TaskID))
+		if err != nil {
+			t.Fatalf("ReadFile task json: %v", err)
+		}
+		var disk map[string]any
+		if err := json.Unmarshal(raw, &disk); err != nil {
+			t.Fatalf("Unmarshal task json: %v", err)
+		}
+		if _, exists := disk["effort"]; exists {
+			t.Fatalf("disk JSON unexpectedly contains stale effort=%v after fallback", disk["effort"])
+		}
+	})
+
+	t.Run("all external candidates exhausted clears provider model compatibility and effort", func(t *testing.T) {
+		failSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			http.Error(w, `{"error":"rate limited"}`, http.StatusTooManyRequests)
+		}))
+		defer failSrv.Close()
+
+		for _, tc := range []struct {
+			name       string
+			fallback   []config.RoleTarget
+			wantStatus string
+		}{
+			{
+				name: "fallback_to_native",
+				fallback: []config.RoleTarget{
+					{Runtime: config.RuntimeAgyNative, Model: "pro"},
+				},
+				wantStatus: TaskStatusFallbackNative,
+			},
+			{
+				name:       "failed",
+				fallback:   nil,
+				wantStatus: TaskStatusFailed,
+			},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				repo := initTestGitRepo(t)
+				profiles := config.DefaultProfilesConfig()
+				profiles.ActiveProfile = "deepseek-hybrid"
+				oai := profiles.Providers["openai-compatible"]
+				oai.BaseURL = failSrv.URL + "/v1"
+				profiles.Providers["openai-compatible"] = oai
+
+				prof := profiles.Profiles["deepseek-hybrid"]
+				prof.Roles["verify"] = config.RoleRoute{
+					Runtime:  config.RuntimeExternalMCP,
+					Provider: "openai-compatible",
+					Model:    "gpt-4.1",
+					Effort:   "xhigh",
+					Fallback: tc.fallback,
+				}
+				profiles.Profiles["deepseek-hybrid"] = prof
+				if err := config.SaveProfiles(repo, profiles); err != nil {
+					t.Fatalf("SaveProfiles: %v", err)
+				}
+
+				runner := NewRunner(RunnerConfig{
+					RepoRoot: repo,
+					LookupEnv: func(k string) (string, bool) {
+						if k == "OPENAI_API_KEY" {
+							return "sk-exhaust-test", true
+						}
+						return "", false
+					},
+				})
+
+				rec, err := runner.Run(context.Background(), RunRequest{
+					Role: "verify",
+					Task: "exhaust all candidates",
+				})
+				if err != nil {
+					t.Fatalf("Run: %v", err)
+				}
+				if rec.Status != tc.wantStatus {
+					t.Fatalf("rec.Status = %q, want %q (err=%q)", rec.Status, tc.wantStatus, rec.Error)
+				}
+				if rec.Provider != "" || rec.Model != "" || rec.Compatibility != "" || rec.Effort != "" {
+					t.Fatalf("exhausted rec still has stale fields: provider=%q model=%q compat=%q effort=%q",
+						rec.Provider, rec.Model, rec.Compatibility, rec.Effort)
+				}
+
+				persisted, err := runner.Status(rec.TaskID)
+				if err != nil {
+					t.Fatalf("Status: %v", err)
+				}
+				if persisted.Provider != "" || persisted.Model != "" || persisted.Compatibility != "" || persisted.Effort != "" {
+					t.Fatalf("persisted task still has stale fields: provider=%q model=%q compat=%q effort=%q",
+						persisted.Provider, persisted.Model, persisted.Compatibility, persisted.Effort)
+				}
+
+				raw, err := os.ReadFile(runner.taskFilePath(rec.TaskID))
+				if err != nil {
+					t.Fatalf("ReadFile task json: %v", err)
+				}
+				var disk map[string]any
+				if err := json.Unmarshal(raw, &disk); err != nil {
+					t.Fatalf("Unmarshal task json: %v", err)
+				}
+				for _, k := range []string{"provider", "model", "compatibility", "effort"} {
+					if _, exists := disk[k]; exists {
+						t.Fatalf("disk JSON unexpectedly contains %q=%v when candidates exhausted", k, disk[k])
+					}
+				}
+			})
+		}
+	})
+}
+
