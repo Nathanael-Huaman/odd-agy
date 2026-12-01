@@ -16,9 +16,9 @@ Project mode lives in `.agents/odd/config.json` (`delegationMode`: `full-delegat
 
 - **Ask**: Use `ask_question` with a concise closed set of choices and a clear recommendation.
 - **Explore**:
-  - For small or read-only exploration requests that fit in 3 bounded reads (e.g., repos with `<= 3` source/test files), read them directly without spawning `gentle-ai-explore`, and skip reading `.agents/odd/profiles.json` when no delegation or external-model call is needed.
-  - Otherwise, invoke `gentle-ai-explore` (`flash`, read-only) via `invoke_subagent` to produce a `<=2k` token map with `path:line` evidence before planning.
-  - When you do spawn `gentle-ai-explore`, wait for its result — never duplicate the same reads in parallel and never cancel (`manage_subagents kill`) a running explorer just to answer first.
+  - For Medium/Large tasks or multi-file discovery (`> 3` files or multiple packages), delegate codebase mapping to `explore` before designing or planning edits, routing per `.agents/odd/profiles.json` (`invoke_subagent` `gentle-ai-explore` (`flash`, read-only) when `agy-native`, or `odd_external_run` with `role: "explore"` when `external-mcp`) to produce a `<=2k` token map with `path:line` evidence instead of piecemeal parent reads.
+  - For small or targeted read-only exploration requests that fit in 3 bounded reads (e.g., repos with `<= 3` source/test files), read them directly without spawning `gentle-ai-explore`, and skip reading `.agents/odd/profiles.json` when no delegation or external-model call is needed.
+  - When you do delegate to `explore` (`gentle-ai-explore` or external `explore`), wait for its result — never duplicate the same reads in parallel and never cancel (`manage_subagents kill`) a running explorer just to answer first.
 - **Implement (Writer)**: Invoke `gentle-ai-worker` (`pro`, `inheritCustomizations: false`, `commandExecutionPolicy: sandbox`) with:
   - `Spec: odd/tasks/<feature>.md, T<n>, S#...`
   - `## Allowed edit surfaces` listing exact repo-relative files or globs

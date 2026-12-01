@@ -179,7 +179,7 @@ func TestRulesContractAndBudget(t *testing.T) {
 
 	// Verify key semantic content in always_on rules
 	core := string(byPath["rules/odd-01-core.md"].Content)
-	for _, needle := range []string{"Authorize", "Explore", "Resolve", "Classify", "Track", "Implement", "Close", "odd/tasks/", "High-Risk", "Organic Driven Development", "reviewDue: false"} {
+	for _, needle := range []string{"Authorize", "Explore", "Resolve", "Classify", "Track", "Implement", "Close", "odd/tasks/", "High-Risk", "Organic Driven Development", "reviewDue: false", "Medium/Large", "> 3", "gentle-ai-explore", "external `explore`", "<= 3` bounded reads"} {
 		if !strings.Contains(core, needle) {
 			t.Errorf("odd-01-core.md missing %q", needle)
 		}
@@ -348,6 +348,10 @@ func TestRulesContractAndBudget(t *testing.T) {
 		"external-mcp",
 		"profiles.json",
 		"3 bounded reads",
+		"Medium/Large",
+		"> 3",
+		`role: "explore"`,
+		"invoke_subagent",
 		"manage_subagents",
 		"duplicate",
 		"Risk: none",
@@ -366,6 +370,12 @@ func TestRulesContractAndBudget(t *testing.T) {
 		if !strings.Contains(orch, needle) {
 			t.Errorf("odd-02-orchestrator.md missing %q", needle)
 		}
+	}
+	if idxMed, idxSmall := strings.Index(orch, "Medium/Large"), strings.Index(orch, "3 bounded reads"); idxMed < 0 || idxSmall <= idxMed {
+		t.Errorf("odd-02-orchestrator.md must lead Explore with Medium/Large delegation before the 3 bounded reads exception")
+	}
+	if strings.Contains(orch, "Otherwise, invoke `gentle-ai-explore` (`flash`, read-only) via `invoke_subagent`") {
+		t.Errorf("odd-02-orchestrator.md must not hardcode invoke_subagent for explore without profile routing")
 	}
 	if strings.Contains(orch, "returns `fallbackToNative: true` / `nativeLensesPending`") {
 		t.Errorf("odd-02-orchestrator.md must not imply fallbackToNative is top-level")
@@ -430,6 +440,11 @@ func TestAgentsContractAndToolAllowlist(t *testing.T) {
 		"agy-native",
 		"external-mcp",
 		"3 bounded reads",
+		"Medium/Large",
+		"> 3",
+		`role: "explore"`,
+		"odd-agy/odd_external_run",
+		"invoke_subagent",
 		"manage_subagents",
 		"duplicate",
 		"Risk: none",
@@ -451,6 +466,9 @@ func TestAgentsContractAndToolAllowlist(t *testing.T) {
 		if !strings.Contains(orchAgent, needle) {
 			t.Errorf("odd-orchestrator.md missing %q", needle)
 		}
+	}
+	if idxMed, idxSmall := strings.Index(orchAgent, "Medium/Large"), strings.Index(orchAgent, "3 bounded reads"); idxMed < 0 || idxSmall <= idxMed {
+		t.Errorf("odd-orchestrator.md must lead Explore with Medium/Large delegation before the 3 bounded reads exception")
 	}
 	if strings.Contains(orchAgent, "completes with `fallbackToNative: true` / `nativeLensesPending`") {
 		t.Errorf("odd-orchestrator.md must not imply fallbackToNative is top-level")

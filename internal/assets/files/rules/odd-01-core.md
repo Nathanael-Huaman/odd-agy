@@ -10,7 +10,7 @@ Follow **ODD = Organic Driven Development** proportionally on every task.
 ## 1. Seven-Step Mandatory Workflow
 
 1. **Authorize**: Before mutating repository files, configs, or git state, confirm the task is clearly authorized. Discussing, exploring, and diagnosing are always safe; confirm before ambiguous, irreversible, or high-impact changes.
-2. **Explore**: Inspect existing code first using `gentle-ai-explore` or targeted file reads to gather exact `path:line` anchors before planning or editing.
+2. **Explore**: Before planning or editing Medium/Large or multi-file (`> 3` files) changes, delegate codebase discovery to `gentle-ai-explore` (or external `explore` per active profile) for a `<=2k` token `path:line` map, reserving direct targeted file reads for small or read-only lookups (`<= 3` bounded reads).
 3. **Resolve uncertainty**: Never guess when requirements, scope, ownership, or trade-offs are ambiguous. Pause and ask via `ask_question` with concrete bounded choices and a recommended option.
    - **Assumption Challenge**: Before mutating code on a high-consequence unproven premise, run at most one scoped read-only challenge naming the premise, the observed evidence (or missing proof), and the concrete consequence. Never enter a debate loop; this challenge never replaces the RDD refuter.
 4. **Classify**: Size the task (`Small`, `Medium`, `Large`) by changed lines, touched files, dependencies, and reversibility, and apply the **Resume Test**:
