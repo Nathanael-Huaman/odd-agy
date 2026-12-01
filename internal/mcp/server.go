@@ -53,6 +53,13 @@ type lensBatchEntry struct {
 	startErr error
 }
 
+// lensTemporaryCaps carries the validated per-call temporary budget overrides for a
+// lens batch (zero means "use the runner defaults").
+type lensTemporaryCaps struct {
+	maxTurns           int
+	maxReviewFileReads int
+}
+
 type inFlightLensBatch struct {
 	revision     int
 	phase        string
@@ -1167,6 +1174,10 @@ type lensExecResult struct {
 	TaskID             string `json:"taskId,omitempty"`
 	Error              string `json:"error,omitempty"`
 	FallbackToNative   bool   `json:"fallbackToNative,omitempty"`
+	// Review file-read budget telemetry (review roles only; omitted otherwise).
+	ReviewFileReadsUsed     int  `json:"reviewFileReadsUsed,omitempty"`
+	ReviewFileReadsLimit    int  `json:"reviewFileReadsLimit,omitempty"`
+	ReviewFileReadBudgetHit bool `json:"reviewFileReadBudgetHit,omitempty"`
 }
 
 type reviewStatusSummary struct {
@@ -1253,6 +1264,33 @@ func formatNativeLensesNextAction(nativePending, fallbackRoles []string, lineage
 		)
 	}
 	return nextAction
+}
+
+// formatMaxTurnsOverflowGuidance returns the explicit ask-before-raising-cap guidance
+// for nextAction when external review lenses burned their turn budget.
+func formatMaxTurnsOverflowGuidance(lineageID string, maxTurnsLenses []string) string {
+	return fmt.Sprintf(
+		"External review lens(es) [%s] hit max_turns and did not submit findings for lineage %s. Do NOT silently or permanently raise the caps, and do NOT immediately fall back to native lenses: call ask_question to ask the human whether to temporarily raise maxTurns (1-%d) and/or maxReviewFileReads (1-%d) and retry odd_review_run_lenses for lineage %s (or resume with odd_external_continue using the same temporary overrides), explicitly choose native fallback, or narrow/split scope.",
+		strings.Join(maxTurnsLenses, ", "),
+		lineageID,
+		llm.MaxTemporaryTurns,
+		llm.MaxTemporaryReviewFileReads,
+		lineageID,
+	)
+}
+
+// validateOptionalTempCap validates a per-call temporary budget override. Zero means
+// "use the runner default" and is always accepted; negative values and values above
+// the shared safety ceiling are rejected with an actionable error so the
+// orchestrator can surface them to the human instead of silently clamping.
+func validateOptionalTempCap(name string, val, maxCap int) error {
+	if val == 0 {
+		return nil
+	}
+	if val < 0 || val > maxCap {
+		return fmt.Errorf("%s must be between 1 and %d (got %d)", name, maxCap, val)
+	}
+	return nil
 }
 
 func resolveWaitTimeout(waitSeconds *int, defaultDuration time.Duration) (time.Duration, error) {
@@ -1391,6 +1429,7 @@ func (s *Server) attachOrStartLensBatch(
 	lineageID string,
 	requestedLenses []string,
 	includeFullStatus bool,
+	temporaryCaps lensTemporaryCaps,
 ) (batch *inFlightLensBatch, st rdd.LineageStatus, nativeOnly *reviewRunLensesResult, err error) {
 	ws.batchMu.Lock()
 	defer ws.batchMu.Unlock()
@@ -1435,6 +1474,14 @@ func (s *Server) attachOrStartLensBatch(
 			}
 		}
 		if canReuse {
+			if temporaryCaps.maxTurns > 0 || temporaryCaps.maxReviewFileReads > 0 {
+				return nil, rdd.LineageStatus{}, nil, fmt.Errorf(
+					"cannot apply temporary budget overrides (maxTurns=%d, maxReviewFileReads=%d) while attaching to an already-running lens batch for lineage %s; omit overrides to poll the running batch",
+					temporaryCaps.maxTurns,
+					temporaryCaps.maxReviewFileReads,
+					lineageID,
+				)
+			}
 			for _, rl := range requestedLenses {
 				if !batch.trackedSet[rl] {
 					return nil, rdd.LineageStatus{}, nil, fmt.Errorf(
@@ -1473,9 +1520,11 @@ func (s *Server) attachOrStartLensBatch(
 			prompt = buildReviewRefuterPrompt(lineageID)
 		}
 		rec, done, startErr := ws.runner.StartRun(bgCtx, llm.RunRequest{
-			Role:      role,
-			LineageID: lineageID,
-			Task:      prompt,
+			Role:               role,
+			LineageID:          lineageID,
+			Task:               prompt,
+			MaxTurns:           temporaryCaps.maxTurns,
+			MaxReviewFileReads: temporaryCaps.maxReviewFileReads,
 		})
 		if startErr != nil {
 			entries = append(entries, lensBatchEntry{
@@ -1606,11 +1655,19 @@ func collectLensExecResults(ws *workspaceServices, entries []lensBatchEntry, bat
 			SubmittedToLineage: rec.SubmittedToLineage,
 			TaskID:             e.taskID,
 			Error:              rec.Error,
+
+			ReviewFileReadsUsed:     rec.ReviewFileReadsUsed,
+			ReviewFileReadsLimit:    rec.ReviewFileReadsLimit,
+			ReviewFileReadBudgetHit: rec.ReviewFileReadBudgetHit,
 		}
 		if !batchCompleted && rec.Status == llm.TaskStatusRunning {
 			runningLenses = append(runningLenses, e.lens)
 		} else if !rec.SubmittedToLineage {
-			res.FallbackToNative = true
+			// Reserve FallbackToNative for provider/transport failures or explicit
+			// fallback_to_native; max_turns overflow is gated by human ask_question first.
+			if rec.Status != llm.TaskStatusMaxTurns {
+				res.FallbackToNative = true
+			}
 			if res.Error == "" && rec.Status != llm.TaskStatusFallbackNative {
 				res.Error = "external lens did not submit findings to lineage"
 			}
@@ -1679,9 +1736,18 @@ func buildCompletedLensesResult(ws *workspaceServices, lineageID string, fallbac
 		return postStatus.Status == rdd.StatusCollectingLenses && postPendingSet[lens]
 	}
 
+	maxTurnsLenses := make([]string, 0, len(executed))
+	maxTurnsSet := make(map[string]bool)
+	for _, ex := range executed {
+		if ex.Status == llm.TaskStatusMaxTurns && !ex.SubmittedToLineage {
+			maxTurnsLenses = append(maxTurnsLenses, ex.Lens)
+			maxTurnsSet[ex.Lens] = true
+		}
+	}
+
 	fallbackSet := make(map[string]bool)
 	for _, ex := range executed {
-		if ex.FallbackToNative && !ex.SubmittedToLineage && isPending(ex.Lens) {
+		if ex.FallbackToNative && !ex.SubmittedToLineage && !maxTurnsSet[ex.Lens] && isPending(ex.Lens) {
 			fallbackSet[ex.Lens] = true
 		}
 	}
@@ -1689,7 +1755,7 @@ func buildCompletedLensesResult(ws *workspaceServices, lineageID string, fallbac
 	nativePending := make([]string, 0, len(batch.targetLenses))
 	var fallbackRoles []string
 	for _, lens := range batch.targetLenses {
-		if !isPending(lens) {
+		if !isPending(lens) || maxTurnsSet[lens] {
 			continue
 		}
 		if batch.nativeSet[lens] || fallbackSet[lens] {
@@ -1701,9 +1767,31 @@ func buildCompletedLensesResult(ws *workspaceServices, lineageID string, fallbac
 		}
 	}
 
-	nextAction := postStatus.NextAction
-	if len(nativePending) > 0 {
+	var nextAction string
+	if len(maxTurnsLenses) > 0 {
+		// S13: when an external lens burned its turn budget without submitting,
+		// lead nextAction with the ask_question human gate and never command
+		// immediate fallback for max_turns lenses.
+		nextAction = formatMaxTurnsOverflowGuidance(lineageID, maxTurnsLenses)
+		if len(nativePending) > 0 {
+			secondary := fmt.Sprintf(
+				"Other pending non-overflow review lens(es) remain for lineage %s: [%s].",
+				lineageID,
+				strings.Join(nativePending, ", "),
+			)
+			if len(fallbackRoles) > 0 {
+				secondary += fmt.Sprintf(
+					" Failed external-mcp role(s) [%s] require fallback_to_native if dispatched natively; do NOT fall back for max_turns lens(es) [%s] without human decision.",
+					strings.Join(fallbackRoles, ", "),
+					strings.Join(maxTurnsLenses, ", "),
+				)
+			}
+			nextAction += " " + secondary
+		}
+	} else if len(nativePending) > 0 {
 		nextAction = formatNativeLensesNextAction(nativePending, fallbackRoles, lineageID)
+	} else {
+		nextAction = postStatus.NextAction
 	}
 
 	return reviewRunLensesResult{
@@ -1718,13 +1806,21 @@ func buildCompletedLensesResult(ws *workspaceServices, lineageID string, fallbac
 
 func (s *Server) handleReviewRunLenses(ctx context.Context, ws *workspaceServices, rawArgs json.RawMessage) (callToolResult, *rpcError) {
 	var args struct {
-		LineageID         string   `json:"lineageId"`
-		Lenses            []string `json:"lenses"`
-		WaitSeconds       *int     `json:"waitSeconds"`
-		IncludeFullStatus bool     `json:"includeFullStatus"`
+		LineageID          string   `json:"lineageId"`
+		Lenses             []string `json:"lenses"`
+		WaitSeconds        *int     `json:"waitSeconds"`
+		IncludeFullStatus  bool     `json:"includeFullStatus"`
+		MaxTurns           int      `json:"maxTurns"`
+		MaxReviewFileReads int      `json:"maxReviewFileReads"`
 	}
 	if err := json.Unmarshal(rawArgs, &args); err != nil {
 		return toolErr(fmt.Errorf("invalid arguments: %w", err)), nil
+	}
+	if err := validateOptionalTempCap("maxTurns", args.MaxTurns, llm.MaxTemporaryTurns); err != nil {
+		return toolErr(err), nil
+	}
+	if err := validateOptionalTempCap("maxReviewFileReads", args.MaxReviewFileReads, llm.MaxTemporaryReviewFileReads); err != nil {
+		return toolErr(err), nil
 	}
 	waitDur, err := resolveWaitTimeout(args.WaitSeconds, s.effectiveDefaultWaitTimeout())
 	if err != nil {
@@ -1739,7 +1835,11 @@ func (s *Server) handleReviewRunLenses(ctx context.Context, ws *workspaceService
 		return toolErr(err), nil
 	}
 
-	batch, st, nativeOnly, err := s.attachOrStartLensBatch(ws, lineageID, requestedLenses, args.IncludeFullStatus)
+	temporaryCaps := lensTemporaryCaps{
+		maxTurns:           args.MaxTurns,
+		maxReviewFileReads: args.MaxReviewFileReads,
+	}
+	batch, st, nativeOnly, err := s.attachOrStartLensBatch(ws, lineageID, requestedLenses, args.IncludeFullStatus, temporaryCaps)
 	if err != nil {
 		return toolErr(err), nil
 	}
@@ -1807,8 +1907,12 @@ type externalTaskResponse struct {
 	NextAction         string              `json:"nextAction,omitempty"`
 	Attempts           []llm.AttemptInfo   `json:"attempts,omitempty"`
 	Error              string              `json:"error,omitempty"`
-	CreatedAt          string              `json:"createdAt"`
-	UpdatedAt          string              `json:"updatedAt"`
+	// Review file-read budget telemetry (review roles only; omitted otherwise).
+	ReviewFileReadsUsed     int    `json:"reviewFileReadsUsed,omitempty"`
+	ReviewFileReadsLimit    int    `json:"reviewFileReadsLimit,omitempty"`
+	ReviewFileReadBudgetHit bool   `json:"reviewFileReadBudgetHit,omitempty"`
+	CreatedAt               string `json:"createdAt"`
+	UpdatedAt               string `json:"updatedAt"`
 }
 
 func formatExternalTaskResponse(rec llm.TaskRecord, includeMessages bool) externalTaskResponse {
@@ -1830,8 +1934,13 @@ func formatExternalTaskResponse(rec llm.TaskRecord, includeMessages bool) extern
 		NextAction:         rec.NextAction,
 		Attempts:           rec.Attempts,
 		Error:              rec.Error,
-		CreatedAt:          rec.CreatedAt,
-		UpdatedAt:          rec.UpdatedAt,
+
+		ReviewFileReadsUsed:     rec.ReviewFileReadsUsed,
+		ReviewFileReadsLimit:    rec.ReviewFileReadsLimit,
+		ReviewFileReadBudgetHit: rec.ReviewFileReadBudgetHit,
+
+		CreatedAt: rec.CreatedAt,
+		UpdatedAt: rec.UpdatedAt,
 	}
 	if includeMessages {
 		resp.Messages = rec.Messages
@@ -1846,31 +1955,39 @@ func (s *Server) handleExternalProfiles(ws *workspaceServices) (callToolResult, 
 
 func (s *Server) handleExternalRun(ctx context.Context, ws *workspaceServices, rawArgs json.RawMessage) (callToolResult, *rpcError) {
 	var args struct {
-		Role            string   `json:"role"`
-		Task            string   `json:"task"`
-		LineageID       string   `json:"lineageId"`
-		Provider        string   `json:"provider"`
-		Model           string   `json:"model"`
-		MaxTurns        int      `json:"maxTurns"`
-		AllowedSurfaces []string `json:"allowedSurfaces"`
-		WaitSeconds     *int     `json:"waitSeconds"`
-		IncludeMessages bool     `json:"includeMessages"`
+		Role               string   `json:"role"`
+		Task               string   `json:"task"`
+		LineageID          string   `json:"lineageId"`
+		Provider           string   `json:"provider"`
+		Model              string   `json:"model"`
+		MaxTurns           int      `json:"maxTurns"`
+		MaxReviewFileReads int      `json:"maxReviewFileReads"`
+		AllowedSurfaces    []string `json:"allowedSurfaces"`
+		WaitSeconds        *int     `json:"waitSeconds"`
+		IncludeMessages    bool     `json:"includeMessages"`
 	}
 	if err := json.Unmarshal(rawArgs, &args); err != nil {
 		return toolErr(fmt.Errorf("invalid arguments: %w", err)), nil
+	}
+	if err := validateOptionalTempCap("maxTurns", args.MaxTurns, llm.MaxTemporaryTurns); err != nil {
+		return toolErr(err), nil
+	}
+	if err := validateOptionalTempCap("maxReviewFileReads", args.MaxReviewFileReads, llm.MaxTemporaryReviewFileReads); err != nil {
+		return toolErr(err), nil
 	}
 	waitDur, err := resolveWaitTimeout(args.WaitSeconds, s.effectiveDefaultWaitTimeout())
 	if err != nil {
 		return toolErr(err), nil
 	}
 	rec, done, err := ws.runner.StartRun(s.backgroundCtx(), llm.RunRequest{
-		Role:            args.Role,
-		Task:            args.Task,
-		LineageID:       args.LineageID,
-		Provider:        args.Provider,
-		Model:           args.Model,
-		MaxTurns:        args.MaxTurns,
-		AllowedSurfaces: args.AllowedSurfaces,
+		Role:               args.Role,
+		Task:               args.Task,
+		LineageID:          args.LineageID,
+		Provider:           args.Provider,
+		Model:              args.Model,
+		MaxTurns:           args.MaxTurns,
+		MaxReviewFileReads: args.MaxReviewFileReads,
+		AllowedSurfaces:    args.AllowedSurfaces,
 	})
 	if err != nil {
 		return toolErr(err), nil
@@ -1891,25 +2008,33 @@ func (s *Server) handleExternalRun(ctx context.Context, ws *workspaceServices, r
 
 func (s *Server) handleExternalContinue(ctx context.Context, ws *workspaceServices, rawArgs json.RawMessage) (callToolResult, *rpcError) {
 	var args struct {
-		TaskID          string   `json:"taskId"`
-		Prompt          string   `json:"prompt"`
-		AllowedSurfaces []string `json:"allowedSurfaces"`
-		MaxTurns        int      `json:"maxTurns"`
-		WaitSeconds     *int     `json:"waitSeconds"`
-		IncludeMessages bool     `json:"includeMessages"`
+		TaskID             string   `json:"taskId"`
+		Prompt             string   `json:"prompt"`
+		AllowedSurfaces    []string `json:"allowedSurfaces"`
+		MaxTurns           int      `json:"maxTurns"`
+		MaxReviewFileReads int      `json:"maxReviewFileReads"`
+		WaitSeconds        *int     `json:"waitSeconds"`
+		IncludeMessages    bool     `json:"includeMessages"`
 	}
 	if err := json.Unmarshal(rawArgs, &args); err != nil {
 		return toolErr(fmt.Errorf("invalid arguments: %w", err)), nil
+	}
+	if err := validateOptionalTempCap("maxTurns", args.MaxTurns, llm.MaxTemporaryTurns); err != nil {
+		return toolErr(err), nil
+	}
+	if err := validateOptionalTempCap("maxReviewFileReads", args.MaxReviewFileReads, llm.MaxTemporaryReviewFileReads); err != nil {
+		return toolErr(err), nil
 	}
 	waitDur, err := resolveWaitTimeout(args.WaitSeconds, s.effectiveDefaultWaitTimeout())
 	if err != nil {
 		return toolErr(err), nil
 	}
 	rec, done, err := ws.runner.StartContinue(s.backgroundCtx(), llm.ContinueRequest{
-		TaskID:          args.TaskID,
-		Prompt:          args.Prompt,
-		AllowedSurfaces: args.AllowedSurfaces,
-		MaxTurns:        args.MaxTurns,
+		TaskID:             args.TaskID,
+		Prompt:             args.Prompt,
+		AllowedSurfaces:    args.AllowedSurfaces,
+		MaxTurns:           args.MaxTurns,
+		MaxReviewFileReads: args.MaxReviewFileReads,
 	})
 	if err != nil {
 		return toolErr(err), nil
@@ -2164,6 +2289,18 @@ func (s *Server) toolDefinitions() []toolSpec {
 						"default":     false,
 						"description": "Optional (default false). When true, includes the full rdd.LineageStatus (including advisories, refuterVerdicts, maintenanceHistory, and forecast) in reviewStatus; by default reviewStatus is compact with counts and active blockers only.",
 					},
+					"maxTurns": map[string]any{
+						"type":        "integer",
+						"minimum":     1,
+						"maximum":     llm.MaxTemporaryTurns,
+						"description": fmt.Sprintf("Optional temporary per-call override of the external lens maxTurns budget (1-%d, default runner value). It applies only to this call's lens batch and never mutates persisted runner defaults; ask the human via ask_question before raising it.", llm.MaxTemporaryTurns),
+					},
+					"maxReviewFileReads": map[string]any{
+						"type":        "integer",
+						"minimum":     1,
+						"maximum":     llm.MaxTemporaryReviewFileReads,
+						"description": fmt.Sprintf("Optional temporary per-call override of the external lens read_review_file budget (1-%d, default %d). Applies only to this call's lens batch and never mutates persisted runner defaults; ask the human via ask_question before raising it.", llm.MaxTemporaryReviewFileReads, llm.DefaultMaxReviewFileReads),
+					},
 				},
 				"required": []string{"lineageId"},
 			},
@@ -2239,15 +2376,16 @@ func (s *Server) toolDefinitions() []toolSpec {
 			InputSchema: map[string]any{
 				"type": "object",
 				"properties": map[string]any{
-					"role":            map[string]any{"type": "string"},
-					"task":            map[string]any{"type": "string"},
-					"lineageId":       map[string]any{"type": "string", "description": "Optional RDD review lineage ID (recommended for review-* roles to bind frozen-snapshot inspection and direct finding submission)"},
-					"provider":        map[string]any{"type": "string"},
-					"model":           map[string]any{"type": "string"},
-					"maxTurns":        map[string]any{"type": "integer"},
-					"allowedSurfaces": map[string]any{"type": "array", "items": map[string]any{"type": "string"}},
-					"waitSeconds":     map[string]any{"type": "integer", "minimum": 0, "maximum": int(maxMCPWaitTimeout / time.Second), "description": fmt.Sprintf("Optional bounded wait window in seconds (0-%d, default %ds) before returning status=\"running\"", int(maxMCPWaitTimeout/time.Second), defaultMCPWaitSeconds())},
-					"includeMessages": map[string]any{"type": "boolean", "default": false, "description": "Optional (default false). When true, includes the full messages transcript; by default only messageCount and finalResponse are returned while full history stays persisted on disk."},
+					"role":               map[string]any{"type": "string"},
+					"task":               map[string]any{"type": "string"},
+					"lineageId":          map[string]any{"type": "string", "description": "Optional RDD review lineage ID (recommended for review-* roles to bind frozen-snapshot inspection and direct finding submission)"},
+					"provider":           map[string]any{"type": "string"},
+					"model":              map[string]any{"type": "string"},
+					"maxTurns":           map[string]any{"type": "integer", "minimum": 1, "maximum": llm.MaxTemporaryTurns, "description": fmt.Sprintf("Optional temporary per-call override of the task maxTurns budget (1-%d; omit to use the runner default). Applies only to this call and never mutates persisted runner defaults.", llm.MaxTemporaryTurns)},
+					"maxReviewFileReads": map[string]any{"type": "integer", "minimum": 1, "maximum": llm.MaxTemporaryReviewFileReads, "description": fmt.Sprintf("Optional temporary per-call override of the read_review_file budget for review roles (1-%d, default %d). Applies only to this call and never mutates persisted runner defaults; ask the human via ask_question before raising it.", llm.MaxTemporaryReviewFileReads, llm.DefaultMaxReviewFileReads)},
+					"allowedSurfaces":    map[string]any{"type": "array", "items": map[string]any{"type": "string"}},
+					"waitSeconds":        map[string]any{"type": "integer", "minimum": 0, "maximum": int(maxMCPWaitTimeout / time.Second), "description": fmt.Sprintf("Optional bounded wait window in seconds (0-%d, default %ds) before returning status=\"running\"", int(maxMCPWaitTimeout/time.Second), defaultMCPWaitSeconds())},
+					"includeMessages":    map[string]any{"type": "boolean", "default": false, "description": "Optional (default false). When true, includes the full messages transcript; by default only messageCount and finalResponse are returned while full history stays persisted on disk."},
 				},
 				"required": []string{"role", "task"},
 			},
@@ -2258,12 +2396,13 @@ func (s *Server) toolDefinitions() []toolSpec {
 			InputSchema: map[string]any{
 				"type": "object",
 				"properties": map[string]any{
-					"taskId":          map[string]any{"type": "string"},
-					"prompt":          map[string]any{"type": "string"},
-					"allowedSurfaces": map[string]any{"type": "array", "items": map[string]any{"type": "string"}},
-					"maxTurns":        map[string]any{"type": "integer"},
-					"waitSeconds":     map[string]any{"type": "integer", "minimum": 0, "maximum": int(maxMCPWaitTimeout / time.Second), "description": fmt.Sprintf("Optional bounded wait window in seconds (0-%d, default %ds) before returning status=\"running\"", int(maxMCPWaitTimeout/time.Second), defaultMCPWaitSeconds())},
-					"includeMessages": map[string]any{"type": "boolean", "default": false, "description": "Optional (default false). When true, includes the full messages transcript; by default only messageCount and finalResponse are returned while full history stays persisted on disk."},
+					"taskId":             map[string]any{"type": "string"},
+					"prompt":             map[string]any{"type": "string"},
+					"allowedSurfaces":    map[string]any{"type": "array", "items": map[string]any{"type": "string"}},
+					"maxTurns":           map[string]any{"type": "integer", "minimum": 1, "maximum": llm.MaxTemporaryTurns, "description": fmt.Sprintf("Optional temporary per-call override of the resumed task maxTurns budget (1-%d; omit to use the runner default). Applies only to this resume call and never mutates persisted runner defaults.", llm.MaxTemporaryTurns)},
+					"maxReviewFileReads": map[string]any{"type": "integer", "minimum": 1, "maximum": llm.MaxTemporaryReviewFileReads, "description": fmt.Sprintf("Optional temporary per-call override of the read_review_file budget for review roles (1-%d, default %d). Applies only to this resume call and never mutates persisted runner defaults; ask the human via ask_question before raising it.", llm.MaxTemporaryReviewFileReads, llm.DefaultMaxReviewFileReads)},
+					"waitSeconds":        map[string]any{"type": "integer", "minimum": 0, "maximum": int(maxMCPWaitTimeout / time.Second), "description": fmt.Sprintf("Optional bounded wait window in seconds (0-%d, default %ds) before returning status=\"running\"", int(maxMCPWaitTimeout/time.Second), defaultMCPWaitSeconds())},
+					"includeMessages":    map[string]any{"type": "boolean", "default": false, "description": "Optional (default false). When true, includes the full messages transcript; by default only messageCount and finalResponse are returned while full history stays persisted on disk."},
 				},
 				"required": []string{"taskId", "prompt"},
 			},

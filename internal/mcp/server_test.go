@@ -6124,3 +6124,592 @@ func TestMCPExternalLensUsesDiffFirstScopeAndFrozenFileRange(t *testing.T) {
 		t.Fatalf("Serve error: %v", err)
 	}
 }
+
+// ---------------------------------------------------------------------------
+// S13: temporary maxTurns / maxReviewFileReads caps + review file-read telemetry
+// ---------------------------------------------------------------------------
+
+// s13Harness owns an in-process MCP server served over pipes for the S13 budget
+// tests (temporary cap validation, telemetry, and overflow guidance).
+type s13Harness struct {
+	cli       *rpcClient
+	inW       *io.PipeWriter
+	serveDone chan error
+}
+
+func newS13Harness(t *testing.T, repo string) *s13Harness {
+	t.Helper()
+	server := NewServer(ServerConfig{
+		Workspace: repo,
+		LookupEnv: func(k string) (string, bool) {
+			if k == "DEEPSEEK_API_KEY" {
+				return "ds-secret", true
+			}
+			return "", false
+		},
+	})
+
+	inR, inW := io.Pipe()
+	outR, outW := io.Pipe()
+	ctx, cancel := context.WithCancel(context.Background())
+	serveDone := make(chan error, 1)
+	go func() {
+		serveDone <- server.Serve(ctx, inR, outW)
+		_ = outW.Close()
+	}()
+
+	cli := &rpcClient{t: t, pw: inW, reader: bufio.NewReader(outR)}
+	_ = cli.call("initialize", map[string]any{"protocolVersion": "2024-11-05"})
+	cli.notify("notifications/initialized", map[string]any{})
+
+	t.Cleanup(func() {
+		_ = inW.Close()
+		select {
+		case err := <-serveDone:
+			if err != nil {
+				t.Errorf("Serve error: %v", err)
+			}
+		case <-time.After(10 * time.Second):
+			cancel()
+			<-serveDone
+			t.Errorf("Serve did not stop within 10s")
+		}
+		cancel()
+	})
+	return &s13Harness{cli: cli, inW: inW, serveDone: serveDone}
+}
+
+// configureS13ExternalProfile routes the external review roles at an httptest
+// OpenAI-compatible provider through the deepseek-hybrid profile.
+func configureS13ExternalProfile(t *testing.T, repo, baseURL string) {
+	t.Helper()
+	profiles := config.DefaultProfilesConfig()
+	profiles.ActiveProfile = "deepseek-hybrid"
+	ds := profiles.Providers["deepseek"]
+	ds.BaseURL = baseURL + "/v1"
+	profiles.Providers["deepseek"] = ds
+	if err := config.SaveProfiles(repo, profiles); err != nil {
+		t.Fatalf("SaveProfiles: %v", err)
+	}
+}
+
+// decodeS13ToolOutputs returns the persisted tool payloads of a chat request.
+func decodeS13ToolOutputs(payload map[string]any) []string {
+	msgs, _ := payload["messages"].([]any)
+	out := make([]string, 0, len(msgs))
+	for _, rawM := range msgs {
+		m, _ := rawM.(map[string]any)
+		if m == nil || m["role"] != "tool" {
+			continue
+		}
+		content, _ := m["content"].(string)
+		out = append(out, content)
+	}
+	return out
+}
+
+// writeS13ChatResponse emits either a single tool call (toolName != "") or a
+// plain-text assistant turn.
+func writeS13ChatResponse(w http.ResponseWriter, toolName, callID, argsJSON, content string) {
+	w.Header().Set("Content-Type", "application/json")
+	msg := map[string]any{"role": "assistant", "content": content}
+	finish := "stop"
+	if toolName != "" {
+		finish = "tool_calls"
+		msg["tool_calls"] = []map[string]any{{
+			"id":   callID,
+			"type": "function",
+			"function": map[string]any{
+				"name":      toolName,
+				"arguments": argsJSON,
+			},
+		}}
+	}
+	_ = json.NewEncoder(w).Encode(map[string]any{
+		"id": "s13", "model": "deepseek-v4-pro",
+		"choices": []map[string]any{{
+			"index":         0,
+			"message":       msg,
+			"finish_reason": finish,
+		}},
+	})
+}
+
+// s13ReviewTelemetry is the shared telemetry shape of executedLenses entries and
+// odd_external_run responses.
+type s13ReviewTelemetry struct {
+	Lens                    string `json:"lens,omitempty"`
+	Role                    string `json:"role,omitempty"`
+	Status                  string `json:"status"`
+	SubmittedToLineage      bool   `json:"submittedToLineage"`
+	FallbackToNative        bool   `json:"fallbackToNative,omitempty"`
+	ReviewFileReadsUsed     int    `json:"reviewFileReadsUsed"`
+	ReviewFileReadsLimit    int    `json:"reviewFileReadsLimit"`
+	ReviewFileReadBudgetHit bool   `json:"reviewFileReadBudgetHit"`
+}
+
+func TestS13ToolsListSchemasExposeTemporaryBudgetCaps(t *testing.T) {
+	repo := initMCPRepo(t)
+	h := newS13Harness(t, repo)
+
+	listResp := h.cli.call("tools/list", map[string]any{})
+	toolsRaw := listResp["result"].(map[string]any)["tools"].([]any)
+	byName := make(map[string]map[string]any, len(toolsRaw))
+	for _, raw := range toolsRaw {
+		obj := raw.(map[string]any)
+		byName[obj["name"].(string)] = obj
+	}
+
+	propsOf := func(toolName string) map[string]any {
+		t.Helper()
+		toolObj, ok := byName[toolName]
+		if !ok {
+			t.Fatalf("tools/list missing %s", toolName)
+		}
+		return toolObj["inputSchema"].(map[string]any)["properties"].(map[string]any)
+	}
+	assertIntCap := func(toolName, propName string, wantMin, wantMax int) {
+		t.Helper()
+		props := propsOf(toolName)
+		prop, ok := props[propName].(map[string]any)
+		if !ok {
+			t.Fatalf("%s missing %q property: %+v", toolName, propName, props)
+		}
+		if prop["type"] != "integer" {
+			t.Fatalf("%s.%s type = %v, want integer", toolName, propName, prop["type"])
+		}
+		if prop["minimum"] != float64(wantMin) {
+			t.Fatalf("%s.%s minimum = %v, want %d", toolName, propName, prop["minimum"], wantMin)
+		}
+		if prop["maximum"] != float64(wantMax) {
+			t.Fatalf("%s.%s maximum = %v, want %d", toolName, propName, prop["maximum"], wantMax)
+		}
+		desc, _ := prop["description"].(string)
+		if strings.TrimSpace(desc) == "" {
+			t.Fatalf("%s.%s is missing guidance description", toolName, propName)
+		}
+	}
+
+	assertIntCap("odd_review_run_lenses", "maxTurns", 1, llm.MaxTemporaryTurns)
+	assertIntCap("odd_review_run_lenses", "maxReviewFileReads", 1, llm.MaxTemporaryReviewFileReads)
+	assertIntCap("odd_external_run", "maxReviewFileReads", 1, llm.MaxTemporaryReviewFileReads)
+	assertIntCap("odd_external_continue", "maxReviewFileReads", 1, llm.MaxTemporaryReviewFileReads)
+
+	// The temporary-cap guidance must point the orchestrator at ask_question.
+	runLensesDesc, _ := propsOf("odd_review_run_lenses")["maxReviewFileReads"].(map[string]any)["description"].(string)
+	if !strings.Contains(runLensesDesc, "ask_question") {
+		t.Fatalf("odd_review_run_lenses.maxReviewFileReads description = %q, want ask_question guidance", runLensesDesc)
+	}
+}
+
+func TestS13ReviewRunLensesRejectsOutOfRangeTemporaryCaps(t *testing.T) {
+	repo := initMCPRepo(t)
+	h := newS13Harness(t, repo)
+
+	cases := []struct {
+		name    string
+		tool    string
+		args    map[string]any
+		wantSub string
+	}{
+		{
+			name:    "run_lenses negative maxReviewFileReads",
+			tool:    "odd_review_run_lenses",
+			args:    map[string]any{"lineageId": "lineage-s13", "maxReviewFileReads": -1},
+			wantSub: "maxReviewFileReads must be between 1 and 24 (got -1)",
+		},
+		{
+			name:    "run_lenses maxReviewFileReads above ceiling",
+			tool:    "odd_review_run_lenses",
+			args:    map[string]any{"lineageId": "lineage-s13", "maxReviewFileReads": 25},
+			wantSub: "maxReviewFileReads must be between 1 and 24 (got 25)",
+		},
+		{
+			name:    "run_lenses negative maxTurns",
+			tool:    "odd_review_run_lenses",
+			args:    map[string]any{"lineageId": "lineage-s13", "maxTurns": -1},
+			wantSub: "maxTurns must be between 1 and 40 (got -1)",
+		},
+		{
+			name:    "run_lenses maxTurns above ceiling",
+			tool:    "odd_review_run_lenses",
+			args:    map[string]any{"lineageId": "lineage-s13", "maxTurns": 41},
+			wantSub: "maxTurns must be between 1 and 40 (got 41)",
+		},
+		{
+			name:    "external_run maxReviewFileReads above ceiling",
+			tool:    "odd_external_run",
+			args:    map[string]any{"role": "review-risk", "task": "review", "maxReviewFileReads": 25},
+			wantSub: "maxReviewFileReads must be between 1 and 24 (got 25)",
+		},
+		{
+			name:    "external_continue maxReviewFileReads above ceiling",
+			tool:    "odd_external_continue",
+			args:    map[string]any{"taskId": "task-s13", "prompt": "continue", "maxReviewFileReads": 25},
+			wantSub: "maxReviewFileReads must be between 1 and 24 (got 25)",
+		},
+	}
+
+	for _, tc := range cases {
+		out, isErr := h.cli.callTool(tc.tool, tc.args)
+		if !isErr {
+			t.Fatalf("%s: expected tool error for out-of-range temporary cap, got: %s", tc.name, out)
+		}
+		if !strings.Contains(out, tc.wantSub) {
+			t.Fatalf("%s: error = %q, want it to contain %q", tc.name, out, tc.wantSub)
+		}
+	}
+}
+
+func TestS13ReviewRunLensesTemporaryMaxReviewFileReadsAndTelemetry(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var payload map[string]any
+		if err := json.NewDecoder(r.Body).Decode(&payload); err != nil {
+			http.Error(w, err.Error(), http.StatusBadRequest)
+			return
+		}
+		toolOutputs := decodeS13ToolOutputs(payload)
+
+		// toolOutputs[0] is always the read_review_scope page, so the frozen range
+		// read payloads are toolOutputs[1] and toolOutputs[2].
+		switch len(toolOutputs) {
+		case 0:
+			writeS13ChatResponse(w, "read_review_scope", "call_scope", `{"cursor":0}`, "")
+		case 1:
+			writeS13ChatResponse(w, "read_review_file", "call_file_1", `{"path":"main.go","startLine":1,"endLine":2}`, "")
+		case 2:
+			var firstRead struct {
+				FileReadsUsed      int `json:"fileReadsUsed"`
+				MaxFileReads       int `json:"maxFileReads"`
+				RemainingFileReads int `json:"remainingFileReads"`
+			}
+			if err := json.Unmarshal([]byte(toolOutputs[1]), &firstRead); err != nil {
+				t.Errorf("first read_review_file output is not valid JSON: %v\n%s", err, toolOutputs[1])
+			} else if firstRead.MaxFileReads != 2 || firstRead.FileReadsUsed != 1 || firstRead.RemainingFileReads != 1 {
+				t.Errorf("first read_review_file budget metadata = %+v, want used 1 / max 2 / remaining 1", firstRead)
+			}
+			writeS13ChatResponse(w, "read_review_file", "call_file_2", `{"path":"main.go","startLine":3,"endLine":4}`, "")
+		case 3:
+			var secondRead struct {
+				FileReadsUsed      int    `json:"fileReadsUsed"`
+				MaxFileReads       int    `json:"maxFileReads"`
+				RemainingFileReads int    `json:"remainingFileReads"`
+				Note               string `json:"note"`
+			}
+			if err := json.Unmarshal([]byte(toolOutputs[2]), &secondRead); err != nil {
+				t.Errorf("second read_review_file output is not valid JSON: %v\n%s", err, toolOutputs[2])
+			} else {
+				if secondRead.MaxFileReads != 2 || secondRead.FileReadsUsed != 2 || secondRead.RemainingFileReads != 0 {
+					t.Errorf("second read_review_file budget metadata = %+v, want used 2 / max 2 / remaining 0", secondRead)
+				}
+				if !strings.Contains(secondRead.Note, "budget exhausted") {
+					t.Errorf("second read_review_file note = %q, want exhausted-budget guidance", secondRead.Note)
+				}
+			}
+			writeS13ChatResponse(w, "submit_review_findings", "call_submit",
+				`{"findings":[{"id":"S13-READS-1","severity":"WARNING","causality":"candidate","location":"main.go:3","claim":"bounded read budget telemetry"}]}`, "")
+		default:
+			writeS13ChatResponse(w, "", "", "", "lens complete")
+		}
+	}))
+	defer srv.Close()
+
+	repo := initMCPRepo(t)
+	if err := os.WriteFile(filepath.Join(repo, "main.go"), []byte("package main\n\nfunc main() { println(13) }\n// s13 tail\n"), 0o644); err != nil {
+		t.Fatalf("write main.go: %v", err)
+	}
+	configureS13ExternalProfile(t, repo, srv.URL)
+	h := newS13Harness(t, repo)
+
+	startRes := startAndGrantLineage(t, h.cli, "S13 temporary review file-read budget")
+
+	runOut, isErr := h.cli.callTool("odd_review_run_lenses", map[string]any{
+		"lineageId":          startRes.LineageID,
+		"waitSeconds":        30,
+		"maxReviewFileReads": 2,
+	})
+	if isErr {
+		t.Fatalf("odd_review_run_lenses(maxReviewFileReads=2) failed: %s", runOut)
+	}
+	var runRes struct {
+		Status         string               `json:"status"`
+		ExecutedLenses []s13ReviewTelemetry `json:"executedLenses"`
+		NextAction     string               `json:"nextAction"`
+	}
+	if err := json.Unmarshal([]byte(runOut), &runRes); err != nil {
+		t.Fatalf("unmarshal odd_review_run_lenses result: %v\n%s", err, runOut)
+	}
+	if runRes.Status != llm.TaskStatusCompleted {
+		t.Fatalf("status = %q, want %q: %s", runRes.Status, llm.TaskStatusCompleted, runOut)
+	}
+	if len(runRes.ExecutedLenses) != 1 {
+		t.Fatalf("executedLenses len = %d, want 1: %s", len(runRes.ExecutedLenses), runOut)
+	}
+	lens := runRes.ExecutedLenses[0]
+	if lens.Lens != "risk" || lens.Status != llm.TaskStatusCompleted || !lens.SubmittedToLineage {
+		t.Fatalf("unexpected executed lens result %+v (want completed risk lens that submitted): %s", lens, runOut)
+	}
+	if lens.ReviewFileReadsUsed != 2 {
+		t.Fatalf("reviewFileReadsUsed = %d, want 2: %s", lens.ReviewFileReadsUsed, runOut)
+	}
+	if lens.ReviewFileReadsLimit != 2 {
+		t.Fatalf("reviewFileReadsLimit = %d, want 2 (temporary override): %s", lens.ReviewFileReadsLimit, runOut)
+	}
+	if !lens.ReviewFileReadBudgetHit {
+		t.Fatalf("reviewFileReadBudgetHit = false, want true: %s", runOut)
+	}
+
+	// The same telemetry must be exposed on odd_external_run responses; use a fresh
+	// lineage so the first one's lens state cannot interfere.
+	if out, isErr := h.cli.callTool("odd_review_abandon", map[string]any{
+		"lineageId": startRes.LineageID,
+		"reason":    "S13 telemetry coverage complete",
+	}); isErr {
+		t.Fatalf("odd_review_abandon failed: %s", out)
+	}
+	secondRes := startAndGrantLineage(t, h.cli, "S13 external run telemetry")
+	extOut, isErr := h.cli.callTool("odd_external_run", map[string]any{
+		"role":               "review-risk",
+		"lineageId":          secondRes.LineageID,
+		"task":               "Review the frozen snapshot.",
+		"waitSeconds":        30,
+		"maxReviewFileReads": 2,
+	})
+	if isErr {
+		t.Fatalf("odd_external_run(maxReviewFileReads=2) failed: %s", extOut)
+	}
+	var extRes s13ReviewTelemetry
+	if err := json.Unmarshal([]byte(extOut), &extRes); err != nil {
+		t.Fatalf("unmarshal odd_external_run result: %v\n%s", err, extOut)
+	}
+	if extRes.Status != llm.TaskStatusCompleted || !extRes.SubmittedToLineage {
+		t.Fatalf("unexpected odd_external_run result %+v: %s", extRes, extOut)
+	}
+	if extRes.ReviewFileReadsUsed != 2 || extRes.ReviewFileReadsLimit != 2 || !extRes.ReviewFileReadBudgetHit {
+		t.Fatalf("odd_external_run telemetry = %+v, want used 2 / limit 2 / budgetHit true: %s", extRes, extOut)
+	}
+}
+
+func TestS13ReviewRunLensesMaxTurnsOverflowNextAction(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var payload map[string]any
+		if err := json.NewDecoder(r.Body).Decode(&payload); err != nil {
+			http.Error(w, err.Error(), http.StatusBadRequest)
+			return
+		}
+		toolOutputs := decodeS13ToolOutputs(payload)
+
+		// Burn the turn budget on frozen range reads without ever submitting.
+		switch len(toolOutputs) {
+		case 0:
+			writeS13ChatResponse(w, "read_review_file", "call_file_1", `{"path":"main.go","startLine":1,"endLine":2}`, "")
+		case 1:
+			writeS13ChatResponse(w, "read_review_file", "call_file_2", `{"path":"main.go","startLine":3,"endLine":4}`, "")
+		default:
+			writeS13ChatResponse(w, "", "", "", "still reviewing")
+		}
+	}))
+	defer srv.Close()
+
+	repo := initMCPRepo(t)
+	if err := os.WriteFile(filepath.Join(repo, "main.go"), []byte("package main\n\nfunc main() { println(14) }\n// s13 tail\n"), 0o644); err != nil {
+		t.Fatalf("write main.go: %v", err)
+	}
+	configureS13ExternalProfile(t, repo, srv.URL)
+	h := newS13Harness(t, repo)
+
+	startRes := startAndGrantLineage(t, h.cli, "S13 max_turns overflow guidance")
+
+	runOut, isErr := h.cli.callTool("odd_review_run_lenses", map[string]any{
+		"lineageId":   startRes.LineageID,
+		"waitSeconds": 30,
+		"maxTurns":    2,
+	})
+	if isErr {
+		t.Fatalf("odd_review_run_lenses(maxTurns=2) failed: %s", runOut)
+	}
+	var runRes struct {
+		Status              string               `json:"status"`
+		ExecutedLenses      []s13ReviewTelemetry `json:"executedLenses"`
+		NativeLensesPending []string             `json:"nativeLensesPending"`
+		NextAction          string               `json:"nextAction"`
+	}
+	if err := json.Unmarshal([]byte(runOut), &runRes); err != nil {
+		t.Fatalf("unmarshal odd_review_run_lenses result: %v\n%s", err, runOut)
+	}
+	if len(runRes.ExecutedLenses) != 1 {
+		t.Fatalf("executedLenses len = %d, want 1: %s", len(runRes.ExecutedLenses), runOut)
+	}
+	lens := runRes.ExecutedLenses[0]
+	if lens.Status != llm.TaskStatusMaxTurns {
+		t.Fatalf("executedLenses[0].status = %q, want %q: %s", lens.Status, llm.TaskStatusMaxTurns, runOut)
+	}
+	if lens.SubmittedToLineage {
+		t.Fatalf("executedLenses[0].submittedToLineage = true, want false: %s", runOut)
+	}
+	if lens.FallbackToNative {
+		t.Fatalf("executedLenses[0].fallbackToNative = true, want false: %s", runOut)
+	}
+	overflowRole := lens.Role
+	if overflowRole == "" {
+		overflowRole = "review-" + lens.Lens
+	}
+	for _, pending := range runRes.NativeLensesPending {
+		if pending == overflowRole {
+			t.Fatalf("nativeLensesPending = %v, must NOT contain max_turns lens role %q: %s", runRes.NativeLensesPending, overflowRole, runOut)
+		}
+	}
+	if !strings.HasPrefix(runRes.NextAction, "External review lens(es) ["+lens.Lens+"] hit max_turns") {
+		t.Fatalf("nextAction = %q, want it to lead with max_turns ask_question overflow gate", runRes.NextAction)
+	}
+	if strings.Contains(runRes.NextAction, "Include fallback_to_native") {
+		t.Fatalf("nextAction = %q, must NOT contain \"Include fallback_to_native\"", runRes.NextAction)
+	}
+	for _, want := range []string{"ask_question", "maxTurns", "maxReviewFileReads", "native"} {
+		if !strings.Contains(runRes.NextAction, want) {
+			t.Fatalf("nextAction = %q, want it to mention %q", runRes.NextAction, want)
+		}
+	}
+}
+
+func TestS13ReviewRunLensesRejectsTemporaryCapsOnAttach(t *testing.T) {
+	started := make(chan struct{})
+	release := make(chan struct{})
+	var startOnce, releaseOnce sync.Once
+	releaseServer := func() {
+		releaseOnce.Do(func() { close(release) })
+	}
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var payload map[string]any
+		if err := json.NewDecoder(r.Body).Decode(&payload); err != nil {
+			http.Error(w, err.Error(), http.StatusBadRequest)
+			return
+		}
+		toolOutputs := decodeS13ToolOutputs(payload)
+		switch len(toolOutputs) {
+		case 0:
+			startOnce.Do(func() { close(started) })
+			select {
+			case <-release:
+			case <-r.Context().Done():
+				return
+			}
+			writeS13ChatResponse(w, "read_review_scope", "call_scope", `{"cursor":0}`, "")
+		case 1:
+			writeS13ChatResponse(w, "submit_review_findings", "call_submit",
+				`{"findings":[{"id":"S13-ATTACH-1","severity":"WARNING","causality":"candidate","location":"main.go:1","claim":"attach without overrides completes cleanly"}]}`, "")
+		default:
+			writeS13ChatResponse(w, "", "", "", "lens complete")
+		}
+	}))
+	defer srv.Close()
+	defer releaseServer()
+
+	repo := initMCPRepo(t)
+	if err := os.WriteFile(filepath.Join(repo, "main.go"), []byte("package main\n\nfunc main() { println(15) }\n"), 0o644); err != nil {
+		t.Fatalf("write main.go: %v", err)
+	}
+	configureS13ExternalProfile(t, repo, srv.URL)
+	h := newS13Harness(t, repo)
+
+	startRes := startAndGrantLineage(t, h.cli, "S13 reject temporary caps on attach")
+
+	// Launch the batch non-blockingly so it remains running on the server.
+	initOut, isErr := h.cli.callTool("odd_review_run_lenses", map[string]any{
+		"lineageId":   startRes.LineageID,
+		"waitSeconds": 0,
+	})
+	if isErr {
+		t.Fatalf("initial odd_review_run_lenses(waitSeconds=0) failed: %s", initOut)
+	}
+	var initRes struct {
+		Status string `json:"status"`
+	}
+	if err := json.Unmarshal([]byte(initOut), &initRes); err != nil {
+		t.Fatalf("unmarshal initial odd_review_run_lenses result: %v\n%s", err, initOut)
+	}
+	if initRes.Status != llm.TaskStatusRunning {
+		t.Fatalf("initial status = %q, want %q: %s", initRes.Status, llm.TaskStatusRunning, initOut)
+	}
+	select {
+	case <-started:
+	case <-time.After(10 * time.Second):
+		t.Fatalf("timed out waiting for external lens HTTP request to reach mock server")
+	}
+
+	// Attaching to the in-flight batch with temporary caps must fail cleanly.
+	for _, tc := range []struct {
+		name string
+		args map[string]any
+	}{
+		{
+			name: "maxTurns override on attach",
+			args: map[string]any{
+				"lineageId":   startRes.LineageID,
+				"waitSeconds": 0,
+				"maxTurns":    10,
+			},
+		},
+		{
+			name: "maxReviewFileReads override on attach",
+			args: map[string]any{
+				"lineageId":          startRes.LineageID,
+				"waitSeconds":        0,
+				"maxReviewFileReads": 4,
+			},
+		},
+	} {
+		out, isErr := h.cli.callTool("odd_review_run_lenses", tc.args)
+		if !isErr {
+			t.Fatalf("%s: expected tool error, got success: %s", tc.name, out)
+		}
+		if !strings.Contains(out, "already-running") {
+			t.Fatalf("%s: error = %q, want it to mention \"already-running\"", tc.name, out)
+		}
+		if !strings.Contains(out, "omit overrides") {
+			t.Fatalf("%s: error = %q, want actionable \"omit overrides\" guidance", tc.name, out)
+		}
+	}
+
+	// Polling without overrides attaches cleanly while the batch is still running.
+	pollRunningOut, isErr := h.cli.callTool("odd_review_run_lenses", map[string]any{
+		"lineageId":   startRes.LineageID,
+		"waitSeconds": 0,
+	})
+	if isErr {
+		t.Fatalf("polling without overrides while running failed: %s", pollRunningOut)
+	}
+	var pollRunningRes struct {
+		Status string `json:"status"`
+	}
+	if err := json.Unmarshal([]byte(pollRunningOut), &pollRunningRes); err != nil {
+		t.Fatalf("unmarshal running poll result: %v\n%s", err, pollRunningOut)
+	}
+	if pollRunningRes.Status != llm.TaskStatusRunning {
+		t.Fatalf("running poll status = %q, want %q: %s", pollRunningRes.Status, llm.TaskStatusRunning, pollRunningOut)
+	}
+
+	// Unblock the running lens and confirm polling without overrides completes cleanly.
+	releaseServer()
+	doneOut, isErr := h.cli.callTool("odd_review_run_lenses", map[string]any{
+		"lineageId":   startRes.LineageID,
+		"waitSeconds": 30,
+	})
+	if isErr {
+		t.Fatalf("final poll without overrides failed: %s", doneOut)
+	}
+	var doneRes struct {
+		Status         string               `json:"status"`
+		ExecutedLenses []s13ReviewTelemetry `json:"executedLenses"`
+	}
+	if err := json.Unmarshal([]byte(doneOut), &doneRes); err != nil {
+		t.Fatalf("unmarshal completed poll result: %v\n%s", err, doneOut)
+	}
+	if doneRes.Status != llm.TaskStatusCompleted {
+		t.Fatalf("completed poll status = %q, want %q: %s", doneRes.Status, llm.TaskStatusCompleted, doneOut)
+	}
+	if len(doneRes.ExecutedLenses) != 1 || !doneRes.ExecutedLenses[0].SubmittedToLineage {
+		t.Fatalf("expected 1 submitted lens on completion, got %+v: %s", doneRes.ExecutedLenses, doneOut)
+	}
+}
