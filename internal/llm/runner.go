@@ -70,8 +70,12 @@ type TaskRecord struct {
 	NextAction         string          `json:"nextAction,omitempty"`
 	Attempts           []AttemptInfo   `json:"attempts,omitempty"`
 	Error              string          `json:"error,omitempty"`
-	CreatedAt          string          `json:"createdAt"`
-	UpdatedAt          string          `json:"updatedAt"`
+	// Review file-read telemetry (review roles only; omitted for other roles).
+	ReviewFileReadsUsed     int    `json:"reviewFileReadsUsed,omitempty"`
+	ReviewFileReadsLimit    int    `json:"reviewFileReadsLimit,omitempty"`
+	ReviewFileReadBudgetHit bool   `json:"reviewFileReadBudgetHit,omitempty"`
+	CreatedAt               string `json:"createdAt"`
+	UpdatedAt               string `json:"updatedAt"`
 }
 
 // RunRequest starts a new bounded external agentic task.
@@ -88,6 +92,10 @@ type RunRequest struct {
 	// activity-refreshed idle timeout bounded by RunnerConfig.MaxTaskDuration.
 	Timeout         time.Duration `json:"timeout,omitempty"`
 	AllowedSurfaces []string      `json:"allowedSurfaces,omitempty"`
+	// MaxReviewFileReads is a temporary per-call override for the read_review_file
+	// budget of review roles. It never mutates the Runner default; values above
+	// MaxTemporaryReviewFileReads are clamped, <= 0 falls back to the runner default.
+	MaxReviewFileReads int `json:"maxReviewFileReads,omitempty"`
 }
 
 // ContinueRequest resumes a persisted task with a follow-up prompt.
@@ -96,6 +104,9 @@ type ContinueRequest struct {
 	Prompt          string   `json:"prompt"`
 	AllowedSurfaces []string `json:"allowedSurfaces,omitempty"`
 	MaxTurns        int      `json:"maxTurns,omitempty"`
+	// MaxReviewFileReads is a temporary per-call override for the read_review_file
+	// budget of review roles (see RunRequest.MaxReviewFileReads).
+	MaxReviewFileReads int `json:"maxReviewFileReads,omitempty"`
 }
 
 // ProviderSummary exposes provider config & env key presence without revealing secrets.
@@ -141,12 +152,161 @@ type ReviewFileRangeHost interface {
 	ReadFileRange(lineageID, path string, startLine, endLine int) (any, error)
 }
 
+// defaultMaxReviewFileReads is the hard cap on read_review_file calls per review
+// attempt (configurable via RunnerConfig.MaxReviewFileReads). Live RDD runs proved
+// that soft prompt guidance alone lets external lenses loop on file reads until
+// maxTurns without ever submitting, so the budget is enforced by the executor.
+const defaultMaxReviewFileReads = 6
+
+const (
+	// MaxTemporaryReviewFileReads is the hard safety ceiling for a per-call
+	// temporary MaxReviewFileReads override (RunRequest/ContinueRequest). Larger
+	// override values are clamped to this ceiling so a single oversized diff can
+	// widen the read budget without letting a caller disable it entirely.
+	MaxTemporaryReviewFileReads = 24
+	// MaxTemporaryTurns is the hard safety ceiling for a per-call temporary
+	// maxTurns override shared by the MCP orchestration layer.
+	MaxTemporaryTurns = 40
+	// DefaultMaxReviewFileReads exposes the package default read_review_file cap
+	// so other packages can advertise the same number without duplicating it.
+	DefaultMaxReviewFileReads = defaultMaxReviewFileReads
+)
+
 // reviewScopeTracker tracks frozen-snapshot coverage for one review attempt so the
 // runner can refuse a submission while pages remain unread.
 type reviewScopeTracker struct {
 	readCount   int
 	coveredUpTo int
 	fullyRead   bool
+
+	// fileReadCount counts successful read_review_file calls in this attempt; it is
+	// hydrated from persisted tool messages on resume so the budget cannot be bypassed.
+	fileReadCount int
+	// maxFileReads is the effective per-attempt read_review_file cap.
+	maxFileReads int
+	// blockersRead records that review-refuter fetched the pending blockers.
+	blockersRead bool
+	// submitOnly marks the closing phase where only submit_review_findings is allowed.
+	submitOnly bool
+}
+
+// fileReadLimit resolves the effective per-attempt read_review_file budget.
+func (t *reviewScopeTracker) fileReadLimit() int {
+	if t == nil {
+		return defaultMaxReviewFileReads
+	}
+	if t.maxFileReads > 0 {
+		return t.maxFileReads
+	}
+	return defaultMaxReviewFileReads
+}
+
+// remainingFileReads returns how many read_review_file calls are still allowed.
+func (t *reviewScopeTracker) remainingFileReads() int {
+	if t == nil {
+		return 0
+	}
+	if remaining := t.fileReadLimit() - t.fileReadCount; remaining > 0 {
+		return remaining
+	}
+	return 0
+}
+
+// fileReadBudgetExhausted reports whether the read_review_file budget is used up.
+func (t *reviewScopeTracker) fileReadBudgetExhausted() bool {
+	return t.remainingFileReads() == 0
+}
+
+// isSuccessfulToolObject reports whether a persisted tool payload is a well-formed
+// JSON object without a top-level "error" key.
+func isSuccessfulToolObject(content string) bool {
+	trimmed := strings.TrimSpace(content)
+	if trimmed == "" {
+		return false
+	}
+	var probe map[string]json.RawMessage
+	if err := json.Unmarshal([]byte(trimmed), &probe); err != nil {
+		return false
+	}
+	if probe == nil {
+		return false
+	}
+	_, isErr := probe["error"]
+	return !isErr
+}
+
+// augmentReviewFileReadResult merges the read-budget metadata into a successful
+// read_review_file payload while preserving every host-provided field untouched.
+func augmentReviewFileReadResult(res any, tracker *reviewScopeTracker) any {
+	if tracker == nil {
+		return res
+	}
+	raw, err := json.Marshal(res)
+	if err != nil {
+		return res
+	}
+	var obj map[string]any
+	if err := json.Unmarshal(raw, &obj); err != nil || obj == nil {
+		return res
+	}
+	remaining := tracker.remainingFileReads()
+	obj["fileReadsUsed"] = tracker.fileReadCount
+	obj["maxFileReads"] = tracker.fileReadLimit()
+	obj["remainingFileReads"] = remaining
+	if remaining == 0 {
+		obj["note"] = "read_review_file budget exhausted; call submit_review_findings immediately."
+	}
+	return obj
+}
+
+// toolsNamed filters tools down to the named allow-list, preserving source order.
+func toolsNamed(tools []ToolDefinition, keep ...string) []ToolDefinition {
+	want := make(map[string]struct{}, len(keep))
+	for _, k := range keep {
+		want[k] = struct{}{}
+	}
+	out := make([]ToolDefinition, 0, len(keep))
+	for _, td := range tools {
+		if _, ok := want[td.Function.Name]; ok {
+			out = append(out, td)
+		}
+	}
+	return out
+}
+
+// reviewClosingRunway is how many turns before maxTurns the submit-only closing
+// phase begins. Small unit tests (maxTurns <= 5) keep normal turns before the final
+// turn, while real 20-turn reviews reserve two closing turns to submit.
+func reviewClosingRunway(maxTurns int) int {
+	if maxTurns >= 6 {
+		return 2
+	}
+	return 1
+}
+
+const (
+	submitOnlyNudgeContent = "Review read budget is complete: only submit_review_findings is available now. Call submit_review_findings immediately with your verified findings (or an empty findings array if you found none)."
+	submitOnlyPhaseErr     = "Review is in submit-only closing phase; call submit_review_findings now with your verified findings."
+	plainTextSubmitNudge   = "Plain-text responses are not recorded in the RDD lineage. You must call the submit_review_findings tool now with your findings (or empty findings array if none)."
+)
+
+// shouldEnterSubmitOnly decides whether this turn must be restricted strictly to
+// submit_review_findings for a review attempt.
+func (r *Runner) shouldEnterSubmitOnly(role string, tracker *reviewScopeTracker, turn, maxTurns int) bool {
+	if tracker == nil || !isReviewRole(role) || r == nil || r.reviewHost == nil {
+		return false
+	}
+	if !tracker.fullyRead {
+		return false
+	}
+	if strings.TrimSpace(role) == "review-refuter" {
+		if _, hasBlockers := r.reviewHost.(ReviewBlockerHost); hasBlockers && !tracker.blockersRead && maxTurns-turn > 1 {
+			// The refuter has not fetched the pending blockers yet, so keep the
+			// full tool set (blockers + scope + range reads) for now.
+			return false
+		}
+	}
+	return tracker.fileReadBudgetExhausted() || maxTurns-turn <= reviewClosingRunway(maxTurns)
 }
 
 // scopePageMeta is the generic-JSON fallback shape used when a ReviewHost returns a
@@ -172,7 +332,24 @@ func (t *reviewScopeTracker) hydrateFromMessages(msgs []Message) {
 		return
 	}
 	for _, m := range msgs {
-		if m.Role != "tool" || m.Name != "read_review_scope" {
+		if m.Role != "tool" {
+			continue
+		}
+		// S12: replay the read_review_file / read_review_blockers usage counters so a
+		// resumed StartContinue attempt cannot bypass the hard read budget.
+		if m.Name == "read_review_file" {
+			if isSuccessfulToolObject(m.Content) {
+				t.fileReadCount++
+			}
+			continue
+		}
+		if m.Name == "read_review_blockers" {
+			if isSuccessfulToolObject(m.Content) {
+				t.blockersRead = true
+			}
+			continue
+		}
+		if m.Name != "read_review_scope" {
 			continue
 		}
 		content := strings.TrimSpace(m.Content)
@@ -306,6 +483,9 @@ type RunnerConfig struct {
 	LookupEnv       func(string) (string, bool)
 	ReviewHost      ReviewHost
 	DefaultMaxTurns int
+	// MaxReviewFileReads caps read_review_file calls per review attempt (default
+	// defaultMaxReviewFileReads when <= 0).
+	MaxReviewFileReads int
 	// DefaultTimeout is the activity-refreshed idle timeout (reset on live
 	// chunks, turns, and tools) applied when RunRequest.Timeout <= 0 (default 5m).
 	DefaultTimeout time.Duration
@@ -320,17 +500,18 @@ type inFlightTask struct {
 
 // Runner executes sandboxed multi-turn agentic tasks against OpenAI-compatible providers.
 type Runner struct {
-	mu                sync.Mutex
-	inFlightMu        sync.Mutex
-	inFlight          map[string]*inFlightTask
-	repoRoot          string
-	client            *Client
-	lookupEnv         func(string) (string, bool)
-	usedDefaultLookup bool
-	reviewHost        ReviewHost
-	defaultMaxTurns   int
-	defaultTimeout    time.Duration
-	maxTaskDuration   time.Duration
+	mu                 sync.Mutex
+	inFlightMu         sync.Mutex
+	inFlight           map[string]*inFlightTask
+	repoRoot           string
+	client             *Client
+	lookupEnv          func(string) (string, bool)
+	usedDefaultLookup  bool
+	reviewHost         ReviewHost
+	defaultMaxTurns    int
+	maxReviewFileReads int
+	defaultTimeout     time.Duration
+	maxTaskDuration    time.Duration
 }
 
 // NewRunner constructs a Runner rooted at cfg.RepoRoot.
@@ -348,6 +529,10 @@ func NewRunner(cfg RunnerConfig) *Runner {
 	if maxTurns <= 0 {
 		maxTurns = defaultMaxTurns
 	}
+	maxReviewFileReads := cfg.MaxReviewFileReads
+	if maxReviewFileReads <= 0 {
+		maxReviewFileReads = defaultMaxReviewFileReads
+	}
 	timeout := cfg.DefaultTimeout
 	if timeout <= 0 {
 		timeout = defaultTaskTimeout
@@ -360,16 +545,33 @@ func NewRunner(cfg RunnerConfig) *Runner {
 		}
 	}
 	return &Runner{
-		inFlight:          make(map[string]*inFlightTask),
-		repoRoot:          cfg.RepoRoot,
-		client:            client,
-		lookupEnv:         lookupEnv,
-		usedDefaultLookup: usedDefaultLookup,
-		reviewHost:        cfg.ReviewHost,
-		defaultMaxTurns:   maxTurns,
-		defaultTimeout:    timeout,
-		maxTaskDuration:   maxDur,
+		inFlight:           make(map[string]*inFlightTask),
+		repoRoot:           cfg.RepoRoot,
+		client:             client,
+		lookupEnv:          lookupEnv,
+		usedDefaultLookup:  usedDefaultLookup,
+		reviewHost:         cfg.ReviewHost,
+		defaultMaxTurns:    maxTurns,
+		maxReviewFileReads: maxReviewFileReads,
+		defaultTimeout:     timeout,
+		maxTaskDuration:    maxDur,
 	}
+}
+
+// resolveMaxReviewFileReads returns the effective read_review_file budget for one
+// attempt. A positive override is a temporary per-call widening (clamped to
+// MaxTemporaryReviewFileReads) that never mutates the runner default.
+func (r *Runner) resolveMaxReviewFileReads(override int) int {
+	if override > 0 {
+		if override > MaxTemporaryReviewFileReads {
+			return MaxTemporaryReviewFileReads
+		}
+		return override
+	}
+	if r != nil && r.maxReviewFileReads > 0 {
+		return r.maxReviewFileReads
+	}
+	return defaultMaxReviewFileReads
 }
 
 // ProfilesSummary loads .agents/odd/profiles.json and returns redacted provider status.
@@ -465,13 +667,14 @@ func (r *Runner) StartRun(ctx context.Context, req RunRequest) (TaskRecord, <-ch
 	}
 
 	now := nowUTC()
+	maxFileReads := r.resolveMaxReviewFileReads(req.MaxReviewFileReads)
 	rec := TaskRecord{
 		TaskID:          taskID,
 		Role:            role,
 		AllowedSurfaces: surfaces,
 		LineageID:       lineageID,
 		Messages: []Message{
-			{Role: "system", Content: r.buildSystemPrompt(role, surfaces, lineageID)},
+			{Role: "system", Content: r.buildSystemPromptWithBudget(role, surfaces, lineageID, maxFileReads)},
 			{Role: "user", Content: req.Task},
 		},
 		Status:    TaskStatusRunning,
@@ -499,7 +702,7 @@ func (r *Runner) StartRun(ctx context.Context, req RunRequest) (TaskRecord, <-ch
 	r.inFlight[rec.TaskID] = handle
 	r.inFlightMu.Unlock()
 
-	r.launchTaskGoroutine(ctx, rec, handle, candidates, nativeFB, maxTurns, req.MaxTokens, req.Timeout)
+	r.launchTaskGoroutine(ctx, rec, handle, candidates, nativeFB, maxTurns, req.MaxTokens, req.Timeout, maxFileReads)
 	return rec, handle.done, nil
 }
 
@@ -545,7 +748,8 @@ func (r *Runner) StartContinue(ctx context.Context, req ContinueRequest) (TaskRe
 		return TaskRecord{}, nil, err
 	}
 
-	r.launchTaskGoroutine(ctx, rec, handle, candidates, nativeFB, maxTurns, 0, 0)
+	maxFileReads := r.resolveMaxReviewFileReads(req.MaxReviewFileReads)
+	r.launchTaskGoroutine(ctx, rec, handle, candidates, nativeFB, maxTurns, 0, 0, maxFileReads)
 	return rec, handle.done, nil
 }
 
@@ -743,6 +947,7 @@ func (r *Runner) launchTaskGoroutine(
 	maxTurns int,
 	maxTokens int,
 	reqTimeout time.Duration,
+	maxFileReads int,
 ) {
 	go func() {
 		runCtx := ctx
@@ -787,7 +992,7 @@ func (r *Runner) launchTaskGoroutine(
 			close(handle.done)
 		}()
 
-		if _, execErr := r.executeWithCandidates(runCtx, rec, candidates, nativeFB, maxTurns, maxTokens, touch); execErr != nil {
+		if _, execErr := r.executeWithCandidates(runCtx, rec, candidates, nativeFB, maxTurns, maxTokens, touch, maxFileReads); execErr != nil {
 			r.persistTaskFailure(rec, execErr.Error())
 		}
 	}()
@@ -810,6 +1015,18 @@ func (r *Runner) Status(taskID string) (TaskRecord, error) {
 	return rec, nil
 }
 
+// applyReviewFileReadTelemetry mirrors the per-attempt read_review_file budget
+// usage onto a TaskRecord so callers can detect when a lens exhausted its
+// context-read budget. Non-review tasks keep the zero/false defaults.
+func (r *Runner) applyReviewFileReadTelemetry(rec *TaskRecord, tracker *reviewScopeTracker) {
+	if rec == nil || tracker == nil || r == nil || r.reviewHost == nil {
+		return
+	}
+	rec.ReviewFileReadsUsed = tracker.fileReadCount
+	rec.ReviewFileReadsLimit = tracker.fileReadLimit()
+	rec.ReviewFileReadBudgetHit = tracker.fileReadBudgetExhausted()
+}
+
 func (r *Runner) executeWithCandidates(
 	ctx context.Context,
 	rec TaskRecord,
@@ -818,6 +1035,7 @@ func (r *Runner) executeWithCandidates(
 	maxTurns int,
 	maxTokens int,
 	touch func(),
+	maxFileReads int,
 ) (TaskRecord, error) {
 	tools := r.toolsForRole(rec.Role, rec.LineageID)
 	baseMsgsLen := len(rec.Messages)
@@ -845,19 +1063,33 @@ func (r *Runner) executeWithCandidates(
 		hitMaxTurns := false
 		var scopeTracker *reviewScopeTracker
 		if isReviewRole(rec.Role) && r.reviewHost != nil {
-			scopeTracker = &reviewScopeTracker{}
+			scopeTracker = &reviewScopeTracker{maxFileReads: maxFileReads}
 			// RES-3: a resumed review task (StartContinue) may already carry
 			// read_review_scope tool responses; replay them so submit is not
 			// falsely rejected for pages the lens already read.
+			// S12: the same replay restores the read_review_file budget and the
+			// review-refuter blockers flag so a resume cannot reset them.
 			scopeTracker.hydrateFromMessages(attemptMsgs)
 		}
 
+		submitNudgeInjected := false
+		plainTextNudged := false
+
 		for turn := 0; turn < maxTurns; turn++ {
 			turnsTaken++
+			turnTools := tools
+			if r.shouldEnterSubmitOnly(rec.Role, scopeTracker, turn, maxTurns) {
+				scopeTracker.submitOnly = true
+				turnTools = toolsNamed(tools, "submit_review_findings")
+				if !submitNudgeInjected {
+					submitNudgeInjected = true
+					attemptMsgs = append(attemptMsgs, Message{Role: "user", Content: submitOnlyNudgeContent})
+				}
+			}
 			resp, err := r.client.ChatCompletions(ctx, cand.Endpoint, ChatRequest{
 				Model:           cand.Target.Model,
 				Messages:        attemptMsgs,
-				Tools:           tools,
+				Tools:           turnTools,
 				MaxTokens:       maxTokens,
 				ReasoningEffort: cand.Effort,
 			})
@@ -885,6 +1117,18 @@ func (r *Runner) executeWithCandidates(
 			attemptMsgs = append(attemptMsgs, asstMsg)
 
 			if len(asstMsg.ToolCalls) == 0 {
+				// S12 plain-text safety net: once the lens has read the scope and
+				// either entered the submit-only closing phase or already spent at
+				// least one file read, a prose-only answer would silently lose its
+				// findings, so nudge it exactly once to call submit_review_findings.
+				if isReviewRole(rec.Role) && r.reviewHost != nil && !attemptSubmitted &&
+					scopeTracker != nil && scopeTracker.fullyRead &&
+					(scopeTracker.submitOnly || scopeTracker.fileReadCount > 0) &&
+					!plainTextNudged && turn < maxTurns-1 {
+					plainTextNudged = true
+					attemptMsgs = append(attemptMsgs, Message{Role: "user", Content: plainTextSubmitNudge})
+					continue
+				}
 				finalResp = asstMsg.Content
 				break
 			}
@@ -926,6 +1170,7 @@ func (r *Runner) executeWithCandidates(
 				progressRec.Usage.TotalTokens += attemptUsage.TotalTokens
 				progressRec.SubmittedToLineage = attemptSubmitted
 				progressRec.Status = TaskStatusRunning
+				r.applyReviewFileReadTelemetry(&progressRec, scopeTracker)
 				progressRec.UpdatedAt = nowUTC()
 				_ = r.saveTask(progressRec)
 			}
@@ -949,6 +1194,7 @@ func (r *Runner) executeWithCandidates(
 			rec.SubmittedToLineage = attemptSubmitted
 			rec.Status = TaskStatusFailed
 			rec.Error = redactError(loopErr, cand.Endpoint.APIKey)
+			r.applyReviewFileReadTelemetry(&rec, scopeTracker)
 			rec.UpdatedAt = nowUTC()
 			if err := r.saveTask(rec); err != nil {
 				return TaskRecord{}, err
@@ -972,6 +1218,7 @@ func (r *Runner) executeWithCandidates(
 		} else {
 			rec.Status = TaskStatusCompleted
 		}
+		r.applyReviewFileReadTelemetry(&rec, scopeTracker)
 		rec.UpdatedAt = nowUTC()
 		if err := r.saveTask(rec); err != nil {
 			return TaskRecord{}, err
@@ -1365,6 +1612,9 @@ func (r *Runner) executeToolCall(role string, allowedSurfaces []string, boundLin
 		if r.reviewHost == nil {
 			return toolErrJSON("read_review_scope is not available without ReviewHost"), false
 		}
+		if tracker != nil && tracker.submitOnly {
+			return toolErrJSON(submitOnlyPhaseErr), false
+		}
 		var args struct {
 			LineageID string `json:"lineageId"`
 			Cursor    int    `json:"cursor"`
@@ -1409,6 +1659,13 @@ func (r *Runner) executeToolCall(role string, allowedSurfaces []string, boundLin
 		if !ok {
 			return toolErrJSON("read_review_file is not available without ReviewFileRangeHost"), false
 		}
+		// S12 hard budget / S13 closing runway: reject before touching the host so
+		// a looping lens cannot keep burning turns (and tokens) on frozen reads.
+		if tracker != nil && tracker.submitOnly && !tracker.fileReadBudgetExhausted() {
+			return toolErrJSON(submitOnlyPhaseErr), false
+		} else if tracker != nil && tracker.fileReadBudgetExhausted() {
+			return toolErrJSON(fmt.Sprintf("read_review_file budget exhausted (%d/%d calls used). Do not read more files; call submit_review_findings now with your verified findings.", tracker.fileReadCount, tracker.fileReadLimit())), false
+		}
 		var args struct {
 			LineageID string `json:"lineageId"`
 			Path      string `json:"path"`
@@ -1435,9 +1692,16 @@ func (r *Runner) executeToolCall(role string, allowedSurfaces []string, boundLin
 		if err != nil {
 			return toolErrJSON(err.Error()), false
 		}
+		if tracker != nil {
+			tracker.fileReadCount++
+			return mustJSON(augmentReviewFileReadResult(res, tracker)), false
+		}
 		return mustJSON(res), false
 
 	case "read_review_blockers":
+		if tracker != nil && tracker.submitOnly {
+			return toolErrJSON(submitOnlyPhaseErr), false
+		}
 		bh, ok := r.reviewHost.(ReviewBlockerHost)
 		if !ok {
 			return toolErrJSON("read_review_blockers is not available without ReviewBlockerHost"), false
@@ -1460,6 +1724,9 @@ func (r *Runner) executeToolCall(role string, allowedSurfaces []string, boundLin
 		res, err := bh.Blockers(lineageID)
 		if err != nil {
 			return toolErrJSON(err.Error()), false
+		}
+		if tracker != nil {
+			tracker.blockersRead = true
 		}
 		return mustJSON(res), false
 
@@ -3218,6 +3485,12 @@ func isSensitiveResolvedPath(realRoot, resolved string) bool {
 }
 
 func (r *Runner) buildSystemPrompt(role string, surfaces []string, lineageID string) string {
+	return r.buildSystemPromptWithBudget(role, surfaces, lineageID, r.resolveMaxReviewFileReads(0))
+}
+
+// buildSystemPromptWithBudget renders the system prompt with an explicit effective
+// read_review_file budget so a per-call temporary override is advertised verbatim.
+func (r *Runner) buildSystemPromptWithBudget(role string, surfaces []string, lineageID string, maxFileReads int) string {
 	var b strings.Builder
 	fmt.Fprintf(&b, "You are the external %s agent for odd-agy.\n", role)
 	b.WriteString("Use only the provided tools within the repository sandbox. ")
@@ -3234,7 +3507,8 @@ func (r *Runner) buildSystemPrompt(role string, surfaces []string, lineageID str
 			}
 			if _, hasFileRange := r.reviewHost.(ReviewFileRangeHost); hasFileRange {
 				b.WriteString("Call read_review_file(path, startLine, endLine) whenever a diff hunk or blocker needs surrounding frozen snapshot context.\n")
-				b.WriteString("After reading all read_review_scope pages, batch at most 4-6 targeted read_review_file calls across 1-2 turns for critical surrounding context, then call submit_review_findings immediately.\n")
+				fileBudget := r.resolveMaxReviewFileReads(maxFileReads)
+				fmt.Fprintf(&b, "You have a hard budget of at most %d read_review_file calls for this review; once exhausted (or in the final closing turns), only submit_review_findings remains available. Batch your most critical range reads within that budget and call submit_review_findings promptly.\n", fileBudget)
 			}
 			if lineageID != "" {
 				fmt.Fprintf(&b, "Bound lineageId: %s\n", lineageID)

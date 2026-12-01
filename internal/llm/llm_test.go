@@ -4280,23 +4280,34 @@ func TestReviewStartContinueHydratesScopeCoverage(t *testing.T) {
 	}
 }
 
-func TestBuildSystemPromptIncludesReadReviewFileTurnBudget(t *testing.T) {
+// S12: the old soft "batch at most 4-6" guidance was replaced by the enforced
+// hard cap, which the executor actually rejects calls against.
+func TestBuildSystemPromptIncludesReadReviewFileHardBudget(t *testing.T) {
 	repo := initTestGitRepo(t)
 
-	const guidance = "batch at most 4-6 targeted read_review_file calls across 1-2 turns"
+	const guidance = "You have a hard budget of at most 6 read_review_file calls"
 
 	runner := NewRunner(RunnerConfig{RepoRoot: repo, ReviewHost: &diffRangeReviewHost{}})
 	prompt := runner.buildSystemPrompt("review-risk", nil, "review-abc123")
 	if !strings.Contains(prompt, guidance) {
-		t.Fatalf("system prompt missing read_review_file turn-budget guidance: %s", prompt)
+		t.Fatalf("system prompt missing enforced read_review_file hard budget: %s", prompt)
+	}
+	if strings.Contains(prompt, "batch at most 4-6 targeted read_review_file calls") {
+		t.Fatalf("system prompt must not keep the superseded soft read budget guidance: %s", prompt)
 	}
 	if contractIdx := strings.Index(prompt, "## Role Contract"); contractIdx >= 0 {
 		if strings.Index(prompt, guidance) > contractIdx {
-			t.Fatal("turn-budget guidance must be part of the capability preamble, before the Role Contract")
+			t.Fatal("hard-budget guidance must be part of the capability preamble, before the Role Contract")
 		}
 	}
-	if !strings.Contains(prompt, "submit_review_findings immediately") {
-		t.Fatalf("turn-budget guidance must tell the lens to submit immediately: %s", prompt)
+	if !strings.Contains(prompt, "submit_review_findings") {
+		t.Fatalf("hard-budget guidance must tell the lens to submit: %s", prompt)
+	}
+
+	// A custom cap is advertised verbatim.
+	tight := NewRunner(RunnerConfig{RepoRoot: repo, ReviewHost: &diffRangeReviewHost{}, MaxReviewFileReads: 2})
+	if tightPrompt := tight.buildSystemPrompt("review-risk", nil, "review-abc123"); !strings.Contains(tightPrompt, "at most 2 read_review_file calls") {
+		t.Fatalf("system prompt must advertise MaxReviewFileReads=2: %s", tightPrompt)
 	}
 
 	// Hosts without ReviewFileRangeHost must not advertise the range budget.
@@ -4305,3 +4316,1105 @@ func TestBuildSystemPromptIncludesReadReviewFileTurnBudget(t *testing.T) {
 		t.Fatalf("plain ReviewHost prompt must not mention the read_review_file budget: %s", plainPrompt)
 	}
 }
+
+// ---------------------------------------------------------------------------
+// S12 hardening tests (enforced read_review_file budget & submit_only phase)
+// ---------------------------------------------------------------------------
+
+// s12ReviewHost implements ReviewHost + ReviewBlockerHost + ReviewDiffScopeHost +
+// ReviewFileRangeHost and records every host-visible interaction.
+type s12ReviewHost struct {
+	mu           sync.Mutex
+	scopeCalls   int
+	rangeCalls   []string
+	blockerCalls int
+	submits      int
+	findings     []rdd.Finding
+}
+
+func (h *s12ReviewHost) Scope(lineageID string, cursor int) (any, error) {
+	h.mu.Lock()
+	h.scopeCalls++
+	h.mu.Unlock()
+	// A single fully-read page keeps the scope gate satisfied in one turn.
+	return rdd.ScopePage{
+		LineageID:  lineageID,
+		TotalFiles: 1,
+		Cursor:     cursor,
+		HasMore:    false,
+		Files: []rdd.FrozenFile{{
+			Path:       "src/app.go",
+			Diff:       "@@ -1 +1 @@\n-func Value() int { return 1 }\n+func Value() int { return 99 }",
+			TotalLines: 5,
+		}},
+	}, nil
+}
+
+func (h *s12ReviewHost) ScopeWithMode(lineageID string, cursor int, mode string) (any, error) {
+	return h.Scope(lineageID, cursor)
+}
+
+func (h *s12ReviewHost) ReadFileRange(lineageID, path string, startLine, endLine int) (any, error) {
+	h.mu.Lock()
+	h.rangeCalls = append(h.rangeCalls, path)
+	h.mu.Unlock()
+	return rdd.FrozenFileRange{
+		LineageID:  lineageID,
+		Revision:   1,
+		Path:       path,
+		StartLine:  startLine,
+		EndLine:    endLine,
+		TotalLines: 5,
+		Content:    "3: func Value() int {\n4: \treturn 99\n5: }",
+	}, nil
+}
+
+func (h *s12ReviewHost) Blockers(lineageID string) (any, error) {
+	h.mu.Lock()
+	h.blockerCalls++
+	h.mu.Unlock()
+	return map[string]any{
+		"lineageId": lineageID,
+		"blockers":  []rdd.Finding{{ID: "SEV-1", Severity: rdd.SeveritySEVERE}},
+	}, nil
+}
+
+func (h *s12ReviewHost) Submit(lineageID, role string, findings []rdd.Finding, verdicts []rdd.RefuterVerdict) (any, error) {
+	h.mu.Lock()
+	h.submits++
+	h.findings = findings
+	h.mu.Unlock()
+	return rdd.LineageStatus{
+		LineageID:     lineageID,
+		Status:        "collecting",
+		PendingLenses: []string{"reliability"},
+		NextAction:    "run reliability lens",
+	}, nil
+}
+
+func (h *s12ReviewHost) rangeCallCount() int {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	return len(h.rangeCalls)
+}
+
+func (h *s12ReviewHost) submitCount() int {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	return h.submits
+}
+
+func (h *s12ReviewHost) blockerCallCount() int {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	return h.blockerCalls
+}
+
+// s12TurnCapture records what each LLM turn actually saw on the wire.
+type s12TurnCapture struct {
+	toolNames    []string
+	nudges       int
+	lastUserMsgs []string
+}
+
+// s12ChatTurn is one scripted assistant reply. Exactly one of toolCalls/content
+// must be populated.
+type s12ChatTurn struct {
+	toolCalls []map[string]any
+	content   string
+}
+
+func s12ToolCallJSON(id, name, args string) map[string]any {
+	return map[string]any{
+		"id":       id,
+		"type":     "function",
+		"function": map[string]any{"name": name, "arguments": args},
+	}
+}
+
+// s12Server serves one scripted turn per request and captures the request view.
+func s12Server(t *testing.T, turns []s12ChatTurn) (*httptest.Server, *[]s12TurnCapture) {
+	t.Helper()
+	var mu sync.Mutex
+	var captures []s12TurnCapture
+	var idx atomic.Int32
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var payload map[string]any
+		if err := json.NewDecoder(r.Body).Decode(&payload); err != nil {
+			t.Errorf("decode request: %v", err)
+		}
+		capture := s12TurnCapture{}
+		if rawTools, ok := payload["tools"].([]any); ok {
+			for _, item := range rawTools {
+				fn, _ := item.(map[string]any)["function"].(map[string]any)
+				if name, ok := fn["name"].(string); ok {
+					capture.toolNames = append(capture.toolNames, name)
+				}
+			}
+		}
+		var lastUser string
+		if rawMsgs, ok := payload["messages"].([]any); ok {
+			for _, raw := range rawMsgs {
+				m, _ := raw.(map[string]any)
+				content, _ := m["content"].(string)
+				if content == submitOnlyNudgeContent || content == plainTextSubmitNudge {
+					capture.nudges++
+				}
+				if role, _ := m["role"].(string); role == "user" {
+					lastUser = content
+				}
+			}
+		}
+		capture.lastUserMsgs = []string{lastUser}
+		mu.Lock()
+		captures = append(captures, capture)
+		mu.Unlock()
+
+		turn := int(idx.Add(1)) - 1
+		if turn >= len(turns) {
+			t.Errorf("unexpected extra LLM call #%d", turn+1)
+			turn = len(turns) - 1
+		}
+		msg := map[string]any{"role": "assistant", "content": turns[turn].content}
+		finish := "stop"
+		if len(turns[turn].toolCalls) > 0 {
+			msg["tool_calls"] = turns[turn].toolCalls
+			finish = "tool_calls"
+		}
+		w.Header().Set("Content-Type", "application/json")
+		_ = json.NewEncoder(w).Encode(map[string]any{
+			"id":    fmt.Sprintf("r%d", turn+1),
+			"model": "deepseek-v4-pro",
+			"choices": []map[string]any{{
+				"index":         0,
+				"message":       msg,
+				"finish_reason": finish,
+			}},
+		})
+	}))
+	t.Cleanup(srv.Close)
+	return srv, &captures
+}
+
+// s12Runner wires a deepseek profile at the scripted server and returns the runner.
+func s12Runner(t *testing.T, repo, srvURL string, host ReviewHost, maxFileReads int) *Runner {
+	t.Helper()
+	profiles := config.DefaultProfilesConfig()
+	profiles.ActiveProfile = "deepseek-hybrid"
+	ds := profiles.Providers["deepseek"]
+	ds.BaseURL = srvURL + "/v1"
+	profiles.Providers["deepseek"] = ds
+	if err := config.SaveProfiles(repo, profiles); err != nil {
+		t.Fatalf("SaveProfiles: %v", err)
+	}
+	return NewRunner(RunnerConfig{
+		RepoRoot:           repo,
+		ReviewHost:         host,
+		MaxReviewFileReads: maxFileReads,
+		LookupEnv: func(k string) (string, bool) {
+			if k == "DEEPSEEK_API_KEY" {
+				return "ds-key", true
+			}
+			return "", false
+		},
+	})
+}
+
+// toolNamesSet is a small helper for assertions on captured tool lists.
+func toolNamesSet(names []string) map[string]bool {
+	out := make(map[string]bool, len(names))
+	for _, n := range names {
+		out[n] = true
+	}
+	return out
+}
+
+// TestExternalReviewHardFileReadBudgetAndSubmitOnly proves that (a) the
+// read_review_file budget is a hard host-level cap and (b) exhausting it forces
+// the submit_only closing phase.
+func TestExternalReviewHardFileReadBudgetAndSubmitOnly(t *testing.T) {
+	repo := initTestGitRepo(t)
+	host := &s12ReviewHost{}
+
+	srv, captures := s12Server(t, []s12ChatTurn{
+		// Turn 0: read the single scope page (fully read).
+		{toolCalls: []map[string]any{
+			s12ToolCallJSON("c_scope", "read_review_scope", `{"cursor":0}`),
+		}},
+		// Turn 1: batch 3 read_review_file calls; only 2 are within budget.
+		{toolCalls: []map[string]any{
+			s12ToolCallJSON("c_file_1", "read_review_file", `{"path":"src/a.go","startLine":1,"endLine":3}`),
+			s12ToolCallJSON("c_file_2", "read_review_file", `{"path":"src/b.go","startLine":1,"endLine":3}`),
+			s12ToolCallJSON("c_file_3", "read_review_file", `{"path":"src/c.go","startLine":1,"endLine":3}`),
+		}},
+		// Turn 2: submit_only phase, only submit_review_findings is exposed.
+		{toolCalls: []map[string]any{
+			s12ToolCallJSON("c_submit", "submit_review_findings",
+				`{"findings":[{"id":"RISK-1","severity":"BLOCKER","causality":"candidate","location":"src/app.go:4","claim":"returns magic 99"}]}`),
+		}},
+	})
+
+	runner := s12Runner(t, repo, srv.URL, host, 2)
+	rec, err := runner.Run(context.Background(), RunRequest{
+		Role:      "review-risk",
+		LineageID: "review-s12budget",
+		Task:      "Read the frozen snapshot and submit findings.",
+		MaxTurns:  6,
+	})
+	if err != nil {
+		t.Fatalf("Runner.Run(review-risk): %v", err)
+	}
+
+	caps := *captures
+	if len(caps) != 3 {
+		t.Fatalf("LLM calls = %d, want 3", len(caps))
+	}
+
+	// Turn 0: full tool set, no nudge yet.
+	turn0 := toolNamesSet(caps[0].toolNames)
+	for _, want := range []string{"read_review_scope", "read_review_file", "submit_review_findings"} {
+		if !turn0[want] {
+			t.Fatalf("turn 0 tools missing %q: %v", want, caps[0].toolNames)
+		}
+	}
+	if caps[0].nudges != 0 {
+		t.Fatalf("turn 0 must not inject a closing nudge, got %d", caps[0].nudges)
+	}
+
+	// Turn 1 (within budget, closing runway not reached): no nudge, full tool set.
+	if caps[1].nudges != 0 {
+		t.Fatalf("turn 1 must not inject a closing nudge, got %d", caps[1].nudges)
+	}
+
+	// Turn 2: strict submit_only — ONLY submit_review_findings and exactly one nudge.
+	if got := caps[2].toolNames; len(got) != 1 || got[0] != "submit_review_findings" {
+		t.Fatalf("turn 2 tools = %v, want [submit_review_findings]", got)
+	}
+	if caps[2].nudges != 1 {
+		t.Fatalf("turn 2 closing nudges = %d, want 1", caps[2].nudges)
+	}
+	if last := caps[2].lastUserMsgs[0]; last != submitOnlyNudgeContent {
+		t.Fatalf("turn 2 last user message = %q, want the submit-only nudge", last)
+	}
+
+	// Host was only touched twice: the third batched read never reached it.
+	if got := host.rangeCallCount(); got != 2 {
+		t.Fatalf("host ReadFileRange calls = %d, want 2 (budget is hard)", got)
+	}
+
+	// Budget metadata on the successful reads.
+	var fileOutputs []map[string]any
+	var rejectOutput string
+	for _, m := range rec.Messages {
+		if m.Role != "tool" || m.Name != "read_review_file" {
+			continue
+		}
+		var obj map[string]any
+		if err := json.Unmarshal([]byte(m.Content), &obj); err != nil {
+			continue
+		}
+		if _, isErr := obj["error"]; isErr {
+			rejectOutput = m.Content
+			continue
+		}
+		fileOutputs = append(fileOutputs, obj)
+	}
+	if len(fileOutputs) != 2 {
+		t.Fatalf("successful read_review_file outputs = %d, want 2", len(fileOutputs))
+	}
+	wantMeta := []struct {
+		used, remaining float64
+		note            bool
+	}{
+		{used: 1, remaining: 1},
+		{used: 2, remaining: 0, note: true},
+	}
+	for i, obj := range fileOutputs {
+		if obj["fileReadsUsed"] != wantMeta[i].used {
+			t.Fatalf("read #%d fileReadsUsed = %v, want %v", i+1, obj["fileReadsUsed"], wantMeta[i].used)
+		}
+		if obj["maxFileReads"] != float64(2) {
+			t.Fatalf("read #%d maxFileReads = %v, want 2", i+1, obj["maxFileReads"])
+		}
+		if obj["remainingFileReads"] != wantMeta[i].remaining {
+			t.Fatalf("read #%d remainingFileReads = %v, want %v", i+1, obj["remainingFileReads"], wantMeta[i].remaining)
+		}
+		if wantMeta[i].note && obj["note"] == nil {
+			t.Fatalf("final read must carry the closing note: %v", obj)
+		}
+		if !wantMeta[i].note && obj["note"] != nil {
+			t.Fatalf("read #%d must not carry a closing note: %v", i+1, obj)
+		}
+	}
+	if rejectOutput == "" {
+		t.Fatal("expected the third batched read_review_file to be rejected")
+	}
+	if !strings.Contains(rejectOutput, "budget exhausted") {
+		t.Fatalf("rejection must be actionable about the exhausted budget, got %s", rejectOutput)
+	}
+
+	// Completed immediately on submit.
+	if rec.Status != TaskStatusCompleted {
+		t.Fatalf("status = %q, want completed (%s)", rec.Status, rec.Error)
+	}
+	if !rec.SubmittedToLineage {
+		t.Fatal("expected SubmittedToLineage=true")
+	}
+	if got := host.submitCount(); got != 1 {
+		t.Fatalf("host Submit calls = %d, want 1", got)
+	}
+	if len(host.findings) != 1 || host.findings[0].ID != "RISK-1" {
+		t.Fatalf("submitted findings = %+v, want [RISK-1]", host.findings)
+	}
+}
+
+// TestExternalReviewTurnRunwayTriggersSubmitOnly proves the closing turn runway
+// (maxTurns-turn <= reviewClosingRunway(maxTurns)) forces submit_only even when
+// the file-read budget is NOT exhausted.
+func TestExternalReviewTurnRunwayTriggersSubmitOnly(t *testing.T) {
+	const maxTurns = 6
+	if reviewClosingRunway(maxTurns) != 2 {
+		t.Fatalf("reviewClosingRunway(%d) = %d, want 2", maxTurns, reviewClosingRunway(maxTurns))
+	}
+
+	repo := initTestGitRepo(t)
+	host := &s12ReviewHost{}
+
+	srv, captures := s12Server(t, []s12ChatTurn{
+		{toolCalls: []map[string]any{ // turn 0: scope
+			s12ToolCallJSON("c_scope", "read_review_scope", `{"cursor":0}`),
+		}},
+		{toolCalls: []map[string]any{ // turn 1
+			s12ToolCallJSON("c_file_1", "read_review_file", `{"path":"src/a.go","startLine":1,"endLine":3}`),
+		}},
+		{toolCalls: []map[string]any{ // turn 2
+			s12ToolCallJSON("c_file_2", "read_review_file", `{"path":"src/b.go","startLine":1,"endLine":3}`),
+		}},
+		{toolCalls: []map[string]any{ // turn 3
+			s12ToolCallJSON("c_file_3", "read_review_file", `{"path":"src/c.go","startLine":1,"endLine":3}`),
+		}},
+		{toolCalls: []map[string]any{ // turn 4: submit_only, maxTurns-turn == 2
+			s12ToolCallJSON("c_submit", "submit_review_findings",
+				`{"findings":[{"id":"REL-1","severity":"SEVERE","causality":"candidate","location":"src/app.go:4","claim":"no error path"}]}`),
+		}},
+	})
+
+	runner := s12Runner(t, repo, srv.URL, host, 6)
+	rec, err := runner.Run(context.Background(), RunRequest{
+		Role:      "review-reliability",
+		LineageID: "review-s12runway",
+		Task:      "Read the frozen snapshot and submit findings.",
+		MaxTurns:  maxTurns,
+	})
+	if err != nil {
+		t.Fatalf("Runner.Run(review-reliability): %v", err)
+	}
+
+	caps := *captures
+	if len(caps) != 5 {
+		t.Fatalf("LLM calls = %d, want 5", len(caps))
+	}
+	// Turns 0..3 keep the full tool set and never nudge.
+	for i := 0; i < 4; i++ {
+		if caps[i].nudges != 0 {
+			t.Fatalf("turn %d must not inject a closing nudge, got %d", i, caps[i].nudges)
+		}
+		if set := toolNamesSet(caps[i].toolNames); !set["read_review_file"] || !set["submit_review_findings"] {
+			t.Fatalf("turn %d tools = %v, want the full review tool set", i, caps[i].toolNames)
+		}
+	}
+	// Turn 4 == maxTurns - reviewClosingRunway(maxTurns): strict submit_only.
+	if got := caps[4].toolNames; len(got) != 1 || got[0] != "submit_review_findings" {
+		t.Fatalf("turn 4 tools = %v, want [submit_review_findings]", got)
+	}
+	if caps[4].nudges != 1 {
+		t.Fatalf("turn 4 closing nudges = %d, want exactly 1", caps[4].nudges)
+	}
+
+	// All three budgeted reads reached the host (3 < 6, budget not exhausted).
+	if got := host.rangeCallCount(); got != 3 {
+		t.Fatalf("host ReadFileRange calls = %d, want 3", got)
+	}
+
+	if rec.Status != TaskStatusCompleted {
+		t.Fatalf("status = %q, want completed (%s)", rec.Status, rec.Error)
+	}
+	if !rec.SubmittedToLineage {
+		t.Fatal("expected SubmittedToLineage=true")
+	}
+	if got := host.submitCount(); got != 1 {
+		t.Fatalf("host Submit calls = %d, want 1", got)
+	}
+}
+
+// TestExternalReviewSubmitOnlyPlainTextSafetyNet proves a prose-only reply in the
+// submit_only phase is nudged exactly once instead of silently ending the task.
+func TestExternalReviewSubmitOnlyPlainTextSafetyNet(t *testing.T) {
+	repo := initTestGitRepo(t)
+	host := &s12ReviewHost{}
+
+	srv, captures := s12Server(t, []s12ChatTurn{
+		{toolCalls: []map[string]any{ // turn 0: scope
+			s12ToolCallJSON("c_scope", "read_review_scope", `{"cursor":0}`),
+		}},
+		{toolCalls: []map[string]any{ // turn 1: exhausts the 1-call budget
+			s12ToolCallJSON("c_file_1", "read_review_file", `{"path":"src/a.go","startLine":1,"endLine":3}`),
+		}},
+		{content: "I reviewed the diff and it looks fine overall."}, // turn 2: prose in submit_only
+		{toolCalls: []map[string]any{ // turn 3: complies with the nudge
+			s12ToolCallJSON("c_submit", "submit_review_findings",
+				`{"findings":[]}`),
+		}},
+	})
+
+	runner := s12Runner(t, repo, srv.URL, host, 1)
+	rec, err := runner.Run(context.Background(), RunRequest{
+		Role:      "review-readability",
+		LineageID: "review-s12plain",
+		Task:      "Read the frozen snapshot and submit findings.",
+		MaxTurns:  6,
+	})
+	if err != nil {
+		t.Fatalf("Runner.Run(review-readability): %v", err)
+	}
+
+	caps := *captures
+	if len(caps) != 4 {
+		t.Fatalf("LLM calls = %d, want 4 (prose must be nudged, not accepted)", len(caps))
+	}
+	// Turn 2 already saw the submit-only nudge; the plain-text nudge appears after it.
+	if got := caps[2].toolNames; len(got) != 1 || got[0] != "submit_review_findings" {
+		t.Fatalf("turn 2 tools = %v, want [submit_review_findings]", got)
+	}
+	if last := caps[3].lastUserMsgs[0]; last != plainTextSubmitNudge {
+		t.Fatalf("turn 3 last user message = %q, want the plain-text submit nudge", last)
+	}
+
+	var plainNudges, submitOnlyNudges int
+	for _, m := range rec.Messages {
+		if m.Role != "user" {
+			continue
+		}
+		switch m.Content {
+		case plainTextSubmitNudge:
+			plainNudges++
+		case submitOnlyNudgeContent:
+			submitOnlyNudges++
+		}
+	}
+	if plainNudges != 1 {
+		t.Fatalf("plainTextSubmitNudge injections = %d, want exactly 1", plainNudges)
+	}
+	if submitOnlyNudges != 1 {
+		t.Fatalf("submitOnlyNudgeContent injections = %d, want exactly 1", submitOnlyNudges)
+	}
+
+	if rec.Status != TaskStatusCompleted {
+		t.Fatalf("status = %q, want completed (%s)", rec.Status, rec.Error)
+	}
+	if !rec.SubmittedToLineage {
+		t.Fatal("expected SubmittedToLineage=true after the plain-text safety net")
+	}
+	if got := host.submitCount(); got != 1 {
+		t.Fatalf("host Submit calls = %d, want 1", got)
+	}
+}
+
+// TestReviewScopeTrackerHydratePreservesFileReadsAndBlockers covers the resume
+// (StartContinue) budget replay, including a full end-to-end run that cannot
+// exceed MaxReviewFileReads.
+func TestReviewScopeTrackerHydratePreservesFileReadsAndBlockers(t *testing.T) {
+	t.Run("hydrateFromMessages", func(t *testing.T) {
+		tracker := &reviewScopeTracker{maxFileReads: 2}
+		tracker.hydrateFromMessages([]Message{
+			{Role: "assistant", Name: "read_review_file", Content: `{"path":"a.go"}`},          // wrong role -> ignored
+			{Role: "tool", Name: "read_review_file", Content: `{"path":"a.go"}`},               // counted
+			{Role: "tool", Name: "read_review_file", Content: `{"error":"range unavailable"}`}, // error payload -> ignored
+			{Role: "tool", Name: "read_review_file", Content: `not json`},                      // invalid -> ignored
+			{Role: "tool", Name: "read_review_file", Content: ``},                              // empty -> ignored
+			{Role: "tool", Name: "read_review_file", Content: `{"path":"b.go","startLine":1}`}, // counted
+			{Role: "tool", Name: "read_review_blockers", Content: `{"error":"no blockers host"}`},
+			{Role: "tool", Name: "read_review_blockers", Content: `{"blockers":[]}`}, // blockersRead
+		})
+		if tracker.fileReadCount != 2 {
+			t.Fatalf("fileReadCount = %d, want 2 (errors and non-tool messages ignored)", tracker.fileReadCount)
+		}
+		if !tracker.blockersRead {
+			t.Fatal("blockersRead = false, want true after a successful read_review_blockers")
+		}
+		if !tracker.fileReadBudgetExhausted() {
+			t.Fatalf("budget must be exhausted at %d/%d reads", tracker.fileReadCount, tracker.fileReadLimit())
+		}
+		if tracker.remainingFileReads() != 0 {
+			t.Fatalf("remainingFileReads = %d, want 0", tracker.remainingFileReads())
+		}
+
+		// Only error payloads must never flip blockersRead.
+		onlyErrors := &reviewScopeTracker{maxFileReads: 3}
+		onlyErrors.hydrateFromMessages([]Message{
+			{Role: "tool", Name: "read_review_file", Content: `{"error":"nope"}`},
+			{Role: "tool", Name: "read_review_blockers", Content: `{"error":"nope"}`},
+		})
+		if onlyErrors.fileReadCount != 0 {
+			t.Fatalf("fileReadCount = %d, want 0 for error-only payloads", onlyErrors.fileReadCount)
+		}
+		if onlyErrors.blockersRead {
+			t.Fatal("blockersRead must stay false for error-only payloads")
+		}
+		if onlyErrors.remainingFileReads() != 3 {
+			t.Fatalf("remainingFileReads = %d, want 3", onlyErrors.remainingFileReads())
+		}
+
+		// nil tracker is safe.
+		var nilTracker *reviewScopeTracker
+		nilTracker.hydrateFromMessages([]Message{{Role: "tool", Name: "read_review_file", Content: `{"path":"a.go"}`}})
+	})
+
+	t.Run("startContinueCannotExceedBudget", func(t *testing.T) {
+		repo := initTestGitRepo(t)
+		host := &s12ReviewHost{}
+
+		srv, captures := s12Server(t, []s12ChatTurn{
+			// Attempt 1 (MaxTurns=1): reads scope, then hits the turn limit.
+			{toolCalls: []map[string]any{
+				s12ToolCallJSON("c_scope", "read_review_scope", `{"cursor":0}`),
+			}},
+			// Attempt 2 turn 0: two reads allowed (2/2 budget on resume).
+			{toolCalls: []map[string]any{
+				s12ToolCallJSON("c_file_1", "read_review_file", `{"path":"src/a.go","startLine":1,"endLine":3}`),
+				s12ToolCallJSON("c_file_2", "read_review_file", `{"path":"src/b.go","startLine":1,"endLine":3}`),
+			}},
+			// Attempt 2 turn 1: submit_only (hydrated budget exhausted).
+			{toolCalls: []map[string]any{
+				s12ToolCallJSON("c_submit", "submit_review_findings", `{"findings":[]}`),
+			}},
+		})
+
+		runner := s12Runner(t, repo, srv.URL, host, 2)
+		rec, err := runner.Run(context.Background(), RunRequest{
+			Role:      "review-risk",
+			LineageID: "review-s12hydrate",
+			Task:      "Read the frozen snapshot, then submit findings.",
+			MaxTurns:  1,
+		})
+		if err != nil {
+			t.Fatalf("Runner.Run: %v", err)
+		}
+		if rec.Status != TaskStatusMaxTurns {
+			t.Fatalf("first attempt status = %q, want %q (%s)", rec.Status, TaskStatusMaxTurns, rec.Error)
+		}
+
+		resumed, err := runner.Continue(context.Background(), ContinueRequest{
+			TaskID:   rec.TaskID,
+			Prompt:   "Submit your findings now.",
+			MaxTurns: 3,
+		})
+		if err != nil {
+			t.Fatalf("Runner.Continue: %v", err)
+		}
+		if resumed.Status != TaskStatusCompleted {
+			t.Fatalf("resumed status = %q, want completed (%s)", resumed.Status, resumed.Error)
+		}
+		if !resumed.SubmittedToLineage {
+			t.Fatal("resumed review must submit")
+		}
+		if got := host.rangeCallCount(); got != 2 {
+			t.Fatalf("host ReadFileRange calls = %d, want 2 (MaxReviewFileReads)", got)
+		}
+
+		caps := *captures
+		if len(caps) != 3 {
+			t.Fatalf("LLM calls = %d, want 3", len(caps))
+		}
+		if got := caps[2].toolNames; len(got) != 1 || got[0] != "submit_review_findings" {
+			t.Fatalf("post-exhaustion tools = %v, want [submit_review_findings]", got)
+		}
+	})
+}
+
+// TestReviewRefuterKeepsBlockersToolUntilRead proves the refuter is not locked
+// into submit_only by the file-read budget while a blocker read is still owed.
+func TestReviewRefuterKeepsBlockersToolUntilRead(t *testing.T) {
+	const maxTurns = 6
+	repo := initTestGitRepo(t)
+	host := &s12ReviewHost{}
+
+	srv, captures := s12Server(t, []s12ChatTurn{
+		{toolCalls: []map[string]any{ // turn 0: scope
+			s12ToolCallJSON("c_scope", "read_review_scope", `{"cursor":0}`),
+		}},
+		{toolCalls: []map[string]any{ // turn 1: exhausts read_review_file (1/1), no blockers read yet
+			s12ToolCallJSON("c_file_1", "read_review_file", `{"path":"src/a.go","startLine":1,"endLine":3}`),
+		}},
+		{toolCalls: []map[string]any{ // turn 2: blockers still available, so it is read now
+			s12ToolCallJSON("c_blockers", "read_review_blockers", `{}`),
+		}},
+		{toolCalls: []map[string]any{ // turn 3: strictly submit_only
+			s12ToolCallJSON("c_submit", "submit_review_findings",
+				`{"verdicts":[{"findingId":"SEV-1","verdict":"upheld","rationale":"confirmed in diff"}]}`),
+		}},
+	})
+
+	runner := s12Runner(t, repo, srv.URL, host, 1)
+	rec, err := runner.Run(context.Background(), RunRequest{
+		Role:      "review-refuter",
+		LineageID: "review-s12refuter",
+		Task:      "Read the frozen snapshot and blockers, then decide verdicts.",
+		MaxTurns:  maxTurns,
+	})
+	if err != nil {
+		t.Fatalf("Runner.Run(review-refuter): %v", err)
+	}
+
+	caps := *captures
+	if len(caps) != 4 {
+		t.Fatalf("LLM calls = %d, want 4", len(caps))
+	}
+
+	// Turn 2: budget is exhausted (1/1) but blockers are still owed, and the
+	// closing runway (6-2=4 > 2) has not been reached -> full tool set retained.
+	if caps[2].nudges != 0 {
+		t.Fatalf("turn 2 must not inject a closing nudge, got %d", caps[2].nudges)
+	}
+	turn2 := toolNamesSet(caps[2].toolNames)
+	if !turn2["read_review_blockers"] {
+		t.Fatalf("turn 2 tools = %v, must still expose read_review_blockers", caps[2].toolNames)
+	}
+	if !turn2["submit_review_findings"] {
+		t.Fatalf("turn 2 tools = %v, must still expose submit_review_findings", caps[2].toolNames)
+	}
+
+	// Turn 3: blockers read -> submit_only with exactly one nudge.
+	if got := caps[3].toolNames; len(got) != 1 || got[0] != "submit_review_findings" {
+		t.Fatalf("turn 3 tools = %v, want [submit_review_findings]", got)
+	}
+	if caps[3].nudges != 1 {
+		t.Fatalf("turn 3 closing nudges = %d, want exactly 1", caps[3].nudges)
+	}
+
+	if got := host.blockerCallCount(); got != 1 {
+		t.Fatalf("host Blockers calls = %d, want 1", got)
+	}
+	if got := host.rangeCallCount(); got != 1 {
+		t.Fatalf("host ReadFileRange calls = %d, want 1", got)
+	}
+	if rec.Status != TaskStatusCompleted {
+		t.Fatalf("status = %q, want completed (%s)", rec.Status, rec.Error)
+	}
+	if !rec.SubmittedToLineage {
+		t.Fatal("expected SubmittedToLineage=true")
+	}
+	if got := host.submitCount(); got != 1 {
+		t.Fatalf("host Submit calls = %d, want 1", got)
+	}
+}
+
+// ---------------------------------------------------------------------------
+// S13 hardening tests (per-call temporary MaxReviewFileReads override + telemetry)
+// ---------------------------------------------------------------------------
+
+// TestRunRequestTemporaryMaxReviewFileReadsOverrideAndNoDefaultMutation proves a
+// per-call RunRequest.MaxReviewFileReads override is advertised and enforced for
+// that call only, that a zero override falls back to the runner default, and that
+// oversized overrides clamp to MaxTemporaryReviewFileReads.
+func TestRunRequestTemporaryMaxReviewFileReadsOverrideAndNoDefaultMutation(t *testing.T) {
+	if MaxTemporaryReviewFileReads != 24 {
+		t.Fatalf("MaxTemporaryReviewFileReads = %d, want 24", MaxTemporaryReviewFileReads)
+	}
+	if DefaultMaxReviewFileReads != 6 {
+		t.Fatalf("DefaultMaxReviewFileReads = %d, want 6", DefaultMaxReviewFileReads)
+	}
+
+	repo := initTestGitRepo(t)
+	host := &s12ReviewHost{}
+
+	srv, _ := s12Server(t, []s12ChatTurn{
+		// Run #1 (temporary override 4).
+		{toolCalls: []map[string]any{ // turn 0: scope
+			s12ToolCallJSON("c1_scope", "read_review_scope", `{"cursor":0}`),
+		}},
+		{toolCalls: []map[string]any{ // turn 1: 1/4 + 2/4
+			s12ToolCallJSON("c1_file_1", "read_review_file", `{"path":"src/a.go","startLine":1,"endLine":3}`),
+			s12ToolCallJSON("c1_file_2", "read_review_file", `{"path":"src/b.go","startLine":1,"endLine":3}`),
+		}},
+		{toolCalls: []map[string]any{ // turn 2: 3/4 + 4/4
+			s12ToolCallJSON("c1_file_3", "read_review_file", `{"path":"src/c.go","startLine":1,"endLine":3}`),
+			s12ToolCallJSON("c1_file_4", "read_review_file", `{"path":"src/d.go","startLine":1,"endLine":3}`),
+		}},
+		{toolCalls: []map[string]any{ // turn 3: submit_only (budget exhausted)
+			s12ToolCallJSON("c1_submit", "submit_review_findings", `{"findings":[]}`),
+		}},
+		// Run #2 (override 0 -> runner default 2 must still apply).
+		{toolCalls: []map[string]any{ // turn 0: scope
+			s12ToolCallJSON("c2_scope", "read_review_scope", `{"cursor":0}`),
+		}},
+		{toolCalls: []map[string]any{ // turn 1: 1/2 + 2/2
+			s12ToolCallJSON("c2_file_1", "read_review_file", `{"path":"src/e.go","startLine":1,"endLine":3}`),
+			s12ToolCallJSON("c2_file_2", "read_review_file", `{"path":"src/f.go","startLine":1,"endLine":3}`),
+		}},
+		{toolCalls: []map[string]any{ // turn 2: submit_only
+			s12ToolCallJSON("c2_submit", "submit_review_findings", `{"findings":[]}`),
+		}},
+	})
+
+	runner := s12Runner(t, repo, srv.URL, host, 2)
+	if runner.maxReviewFileReads != 2 {
+		t.Fatalf("runner.maxReviewFileReads = %d, want 2", runner.maxReviewFileReads)
+	}
+
+	// Run #1: temporary override widens the budget to 4 for this call only.
+	first, err := runner.Run(context.Background(), RunRequest{
+		Role:               "review-risk",
+		LineageID:          "review-s13run",
+		Task:               "Read the frozen snapshot and submit findings.",
+		MaxTurns:           6,
+		MaxReviewFileReads: 4,
+	})
+	if err != nil {
+		t.Fatalf("Runner.Run #1: %v", err)
+	}
+	if first.Status != TaskStatusCompleted {
+		t.Fatalf("run #1 status = %q, want completed (%s)", first.Status, first.Error)
+	}
+	if !first.SubmittedToLineage {
+		t.Fatal("run #1 must submit")
+	}
+	if len(first.Messages) == 0 || !strings.Contains(first.Messages[0].Content, "at most 4 read_review_file calls") {
+		t.Fatalf("run #1 system prompt must advertise the temporary budget of 4: %q", first.Messages[0].Content)
+	}
+	if first.ReviewFileReadsUsed != 4 {
+		t.Fatalf("run #1 ReviewFileReadsUsed = %d, want 4", first.ReviewFileReadsUsed)
+	}
+	if first.ReviewFileReadsLimit != 4 {
+		t.Fatalf("run #1 ReviewFileReadsLimit = %d, want 4", first.ReviewFileReadsLimit)
+	}
+	if !first.ReviewFileReadBudgetHit {
+		t.Fatal("run #1 ReviewFileReadBudgetHit = false, want true after 4/4 reads")
+	}
+
+	// Run #2: zero override must fall back to the runner default (2), proving the
+	// temporary widening never mutated Runner.maxReviewFileReads.
+	second, err := runner.Run(context.Background(), RunRequest{
+		Role:      "review-risk",
+		LineageID: "review-s13run-default",
+		Task:      "Read the frozen snapshot and submit findings.",
+		MaxTurns:  6,
+	})
+	if err != nil {
+		t.Fatalf("Runner.Run #2: %v", err)
+	}
+	if second.Status != TaskStatusCompleted {
+		t.Fatalf("run #2 status = %q, want completed (%s)", second.Status, second.Error)
+	}
+	if second.TaskID == first.TaskID {
+		t.Fatal("expected two distinct task records")
+	}
+	if len(second.Messages) == 0 || !strings.Contains(second.Messages[0].Content, "at most 2 read_review_file calls") {
+		t.Fatalf("run #2 system prompt must advertise the runner default of 2: %q", second.Messages[0].Content)
+	}
+	if second.ReviewFileReadsUsed != 2 {
+		t.Fatalf("run #2 ReviewFileReadsUsed = %d, want 2 (default cap must survive the override)", second.ReviewFileReadsUsed)
+	}
+	if second.ReviewFileReadsLimit != 2 {
+		t.Fatalf("run #2 ReviewFileReadsLimit = %d, want 2", second.ReviewFileReadsLimit)
+	}
+	if !second.ReviewFileReadBudgetHit {
+		t.Fatal("run #2 ReviewFileReadBudgetHit = false, want true after 2/2 reads")
+	}
+
+	// No permanent mutation of the runner default.
+	if runner.maxReviewFileReads != 2 {
+		t.Fatalf("runner.maxReviewFileReads = %d after runs, want 2 (zero permanent mutation)", runner.maxReviewFileReads)
+	}
+
+	// Host saw exactly the successful reads (4 + 2).
+	if got := host.rangeCallCount(); got != 6 {
+		t.Fatalf("host ReadFileRange calls = %d, want 6", got)
+	}
+
+	// resolveMaxReviewFileReads clamps to the shared safety ceiling.
+	if got := runner.resolveMaxReviewFileReads(0); got != 2 {
+		t.Fatalf("resolveMaxReviewFileReads(0) = %d, want 2", got)
+	}
+	if got := runner.resolveMaxReviewFileReads(-5); got != 2 {
+		t.Fatalf("resolveMaxReviewFileReads(-5) = %d, want 2", got)
+	}
+	if got := runner.resolveMaxReviewFileReads(4); got != 4 {
+		t.Fatalf("resolveMaxReviewFileReads(4) = %d, want 4", got)
+	}
+	if got := runner.resolveMaxReviewFileReads(99); got != MaxTemporaryReviewFileReads {
+		t.Fatalf("resolveMaxReviewFileReads(99) = %d, want clamp to %d", got, MaxTemporaryReviewFileReads)
+	}
+	if runner.maxReviewFileReads != 2 {
+		t.Fatalf("resolveMaxReviewFileReads mutated the runner default: %d", runner.maxReviewFileReads)
+	}
+	// The clamped value is also what the prompt would advertise.
+	if clamped := runner.buildSystemPromptWithBudget("review-risk", nil, "review-x", runner.resolveMaxReviewFileReads(99)); !strings.Contains(clamped, "at most 24 read_review_file calls") {
+		t.Fatalf("clamped budget must be advertised as 24: %q", clamped)
+	}
+}
+
+// TestContinueRequestTemporaryMaxReviewFileReadsRaisesCapForResume proves a
+// per-call ContinueRequest.MaxReviewFileReads override hydrates the persisted
+// read count and raises the remaining budget for the resumed attempt.
+func TestContinueRequestTemporaryMaxReviewFileReadsRaisesCapForResume(t *testing.T) {
+	repo := initTestGitRepo(t)
+	host := &s12ReviewHost{}
+
+	srv, captures := s12Server(t, []s12ChatTurn{
+		// Run #1 (default cap 2, MaxTurns 4): exhausts the budget then hits max_turns.
+		{toolCalls: []map[string]any{ // turn 0: scope
+			s12ToolCallJSON("c1_scope", "read_review_scope", `{"cursor":0}`),
+		}},
+		{toolCalls: []map[string]any{ // turn 1: 1/2
+			s12ToolCallJSON("c1_file_1", "read_review_file", `{"path":"src/a.go","startLine":1,"endLine":3}`),
+		}},
+		{toolCalls: []map[string]any{ // turn 2: 2/2
+			s12ToolCallJSON("c1_file_2", "read_review_file", `{"path":"src/b.go","startLine":1,"endLine":3}`),
+		}},
+		{toolCalls: []map[string]any{ // turn 3 (last): submit_only rejects the read -> max_turns
+			s12ToolCallJSON("c1_file_3", "read_review_file", `{"path":"src/c.go","startLine":1,"endLine":3}`),
+		}},
+		// Continue (temporary cap 4, MaxTurns 6): 2 more reads then submit.
+		{toolCalls: []map[string]any{ // resume turn 0: 3/4
+			s12ToolCallJSON("c2_file_3", "read_review_file", `{"path":"src/c.go","startLine":1,"endLine":3}`),
+		}},
+		{toolCalls: []map[string]any{ // resume turn 1: 4/4
+			s12ToolCallJSON("c2_file_4", "read_review_file", `{"path":"src/d.go","startLine":1,"endLine":3}`),
+		}},
+		{toolCalls: []map[string]any{ // resume turn 2: submit_only (exhausted)
+			s12ToolCallJSON("c2_submit", "submit_review_findings", `{"findings":[]}`),
+		}},
+	})
+
+	runner := s12Runner(t, repo, srv.URL, host, 2)
+
+	first, err := runner.Run(context.Background(), RunRequest{
+		Role:      "review-risk",
+		LineageID: "review-s13continue",
+		Task:      "Read the frozen snapshot, then submit findings.",
+		MaxTurns:  4,
+	})
+	if err != nil {
+		t.Fatalf("Runner.Run: %v", err)
+	}
+	if first.Status != TaskStatusMaxTurns {
+		t.Fatalf("first attempt status = %q, want %q (%s)", first.Status, TaskStatusMaxTurns, first.Error)
+	}
+	if first.ReviewFileReadsUsed != 2 || first.ReviewFileReadsLimit != 2 || !first.ReviewFileReadBudgetHit {
+		t.Fatalf("first attempt telemetry = (%d/%d, hit=%v), want (2/2, hit=true)",
+			first.ReviewFileReadsUsed, first.ReviewFileReadsLimit, first.ReviewFileReadBudgetHit)
+	}
+	if got := host.rangeCallCount(); got != 2 {
+		t.Fatalf("host ReadFileRange calls after run #1 = %d, want 2", got)
+	}
+
+	resumed, err := runner.Continue(context.Background(), ContinueRequest{
+		TaskID:             first.TaskID,
+		Prompt:             "Use the raised read budget to finish and submit.",
+		MaxTurns:           6,
+		MaxReviewFileReads: 4,
+	})
+	if err != nil {
+		t.Fatalf("Runner.Continue: %v", err)
+	}
+	if resumed.Status != TaskStatusCompleted {
+		t.Fatalf("resumed status = %q, want completed (%s)", resumed.Status, resumed.Error)
+	}
+	if !resumed.SubmittedToLineage {
+		t.Fatal("resumed review must submit")
+	}
+	if resumed.ReviewFileReadsUsed != 4 {
+		t.Fatalf("resumed ReviewFileReadsUsed = %d, want 4 (2 hydrated + 2 new)", resumed.ReviewFileReadsUsed)
+	}
+	if resumed.ReviewFileReadsLimit != 4 {
+		t.Fatalf("resumed ReviewFileReadsLimit = %d, want 4 (temporary override)", resumed.ReviewFileReadsLimit)
+	}
+	if !resumed.ReviewFileReadBudgetHit {
+		t.Fatal("resumed ReviewFileReadBudgetHit = false, want true after 4/4 reads")
+	}
+	// The resumed attempt only performed the 2 remaining reads (budget was hydrated).
+	if got := host.rangeCallCount(); got != 4 {
+		t.Fatalf("host ReadFileRange calls after resume = %d, want 4", got)
+	}
+
+	caps := *captures
+	if len(caps) != 7 {
+		t.Fatalf("LLM calls = %d, want 7", len(caps))
+	}
+	// The raised cap keeps the full tool set available on the first resume turn.
+	if set := toolNamesSet(caps[4].toolNames); !set["read_review_file"] || !set["submit_review_findings"] {
+		t.Fatalf("resume turn 0 tools = %v, must still expose read_review_file", caps[4].toolNames)
+	}
+	// Once the (raised) budget is exhausted the resume re-enters submit_only.
+	if got := caps[6].toolNames; len(got) != 1 || got[0] != "submit_review_findings" {
+		t.Fatalf("resume turn 2 tools = %v, want [submit_review_findings]", got)
+	}
+
+	// The temporary override never permanently mutated the runner default.
+	if runner.maxReviewFileReads != 2 {
+		t.Fatalf("runner.maxReviewFileReads = %d after continue, want 2", runner.maxReviewFileReads)
+	}
+}
+
+// TestExternalReviewFileReadPlainTextSafetyNetBeforeSubmitOnly proves a review
+// lens that reads the full scope plus at least one read_review_file (without
+// exhausting budget or hitting the closing turn runway) and replies in prose
+// gets nudged once with plainTextSubmitNudge and succeeds on the next turn.
+func TestExternalReviewFileReadPlainTextSafetyNetBeforeSubmitOnly(t *testing.T) {
+	repo := initTestGitRepo(t)
+	host := &s12ReviewHost{}
+
+	srv, captures := s12Server(t, []s12ChatTurn{
+		{toolCalls: []map[string]any{ // turn 0: scope
+			s12ToolCallJSON("c_scope", "read_review_scope", `{"cursor":0}`),
+		}},
+		{toolCalls: []map[string]any{ // turn 1: 1/6 reads (not exhausted, not in closing runway)
+			s12ToolCallJSON("c_file_1", "read_review_file", `{"path":"src/a.go","startLine":1,"endLine":3}`),
+		}},
+		{content: "I reviewed the diff and src/a.go; no severe issues found."}, // turn 2: prose before submit_only
+		{toolCalls: []map[string]any{ // turn 3: complies with plain-text nudge
+			s12ToolCallJSON("c_submit", "submit_review_findings", `{"findings":[]}`),
+		}},
+	})
+
+	runner := s12Runner(t, repo, srv.URL, host, 6)
+	rec, err := runner.Run(context.Background(), RunRequest{
+		Role:      "review-readability",
+		LineageID: "review-s13plain-prereq",
+		Task:      "Read the frozen snapshot and submit findings.",
+		MaxTurns:  6,
+	})
+	if err != nil {
+		t.Fatalf("Runner.Run(review-readability): %v", err)
+	}
+
+	caps := *captures
+	if len(caps) != 4 {
+		t.Fatalf("LLM calls = %d, want 4 (prose after file read must be nudged once)", len(caps))
+	}
+	// Turn 2 was NOT in submit_only: full tool set, no closing nudge.
+	if set := toolNamesSet(caps[2].toolNames); !set["read_review_file"] || !set["submit_review_findings"] {
+		t.Fatalf("turn 2 tools = %v, want full review tool set (not in submit_only)", caps[2].toolNames)
+	}
+	if caps[2].nudges != 0 {
+		t.Fatalf("turn 2 closing nudges = %d, want 0", caps[2].nudges)
+	}
+	// Turn 3 received plainTextSubmitNudge.
+	if len(caps[3].lastUserMsgs) == 0 || caps[3].lastUserMsgs[0] != plainTextSubmitNudge {
+		t.Fatalf("turn 3 last user messages = %v, want plainTextSubmitNudge", caps[3].lastUserMsgs)
+	}
+
+	var plainNudges, submitOnlyNudges int
+	for _, m := range rec.Messages {
+		if m.Role != "user" {
+			continue
+		}
+		switch m.Content {
+		case plainTextSubmitNudge:
+			plainNudges++
+		case submitOnlyNudgeContent:
+			submitOnlyNudges++
+		}
+	}
+	if plainNudges != 1 {
+		t.Fatalf("plainTextSubmitNudge injections = %d, want exactly 1", plainNudges)
+	}
+	if submitOnlyNudges != 0 {
+		t.Fatalf("submitOnlyNudgeContent injections = %d, want 0 (never entered submit_only)", submitOnlyNudges)
+	}
+	if rec.Status != TaskStatusCompleted {
+		t.Fatalf("status = %q, want completed (%s)", rec.Status, rec.Error)
+	}
+	if !rec.SubmittedToLineage {
+		t.Fatal("expected SubmittedToLineage=true after plain-text safety net")
+	}
+	if got := host.submitCount(); got != 1 {
+		t.Fatalf("host Submit calls = %d, want 1", got)
+	}
+}
+
+// TestExternalReviewTurnRunwayReadRejectedWithSubmitOnlyErr proves that when
+// submit_only is triggered by the closing turn runway with remaining file-read
+// budget (e.g., 3/6 reads used), a stray read_review_file call is rejected with
+// submitOnlyPhaseErr rather than claiming the file-read budget is exhausted.
+func TestExternalReviewTurnRunwayReadRejectedWithSubmitOnlyErr(t *testing.T) {
+	const maxTurns = 6
+	repo := initTestGitRepo(t)
+	host := &s12ReviewHost{}
+
+	srv, captures := s12Server(t, []s12ChatTurn{
+		{toolCalls: []map[string]any{ // turn 0: scope
+			s12ToolCallJSON("c_scope", "read_review_scope", `{"cursor":0}`),
+		}},
+		{toolCalls: []map[string]any{ // turn 1: 1/6
+			s12ToolCallJSON("c_file_1", "read_review_file", `{"path":"src/a.go","startLine":1,"endLine":3}`),
+		}},
+		{toolCalls: []map[string]any{ // turn 2: 2/6
+			s12ToolCallJSON("c_file_2", "read_review_file", `{"path":"src/b.go","startLine":1,"endLine":3}`),
+		}},
+		{toolCalls: []map[string]any{ // turn 3: 3/6
+			s12ToolCallJSON("c_file_3", "read_review_file", `{"path":"src/c.go","startLine":1,"endLine":3}`),
+		}},
+		{toolCalls: []map[string]any{ // turn 4: submit_only via turn runway (3/6 used); stray read
+			s12ToolCallJSON("c_file_4", "read_review_file", `{"path":"src/d.go","startLine":1,"endLine":3}`),
+		}},
+		{toolCalls: []map[string]any{ // turn 5: submit
+			s12ToolCallJSON("c_submit", "submit_review_findings", `{"findings":[]}`),
+		}},
+	})
+
+	runner := s12Runner(t, repo, srv.URL, host, 6)
+	rec, err := runner.Run(context.Background(), RunRequest{
+		Role:      "review-reliability",
+		LineageID: "review-s13runway-err",
+		Task:      "Read the frozen snapshot and submit findings.",
+		MaxTurns:  maxTurns,
+	})
+	if err != nil {
+		t.Fatalf("Runner.Run(review-reliability): %v", err)
+	}
+
+	caps := *captures
+	if len(caps) != 6 {
+		t.Fatalf("LLM calls = %d, want 6", len(caps))
+	}
+	if got := caps[4].toolNames; len(got) != 1 || got[0] != "submit_review_findings" {
+		t.Fatalf("turn 4 tools = %v, want [submit_review_findings]", got)
+	}
+
+	var rejectOutput string
+	for _, m := range rec.Messages {
+		if m.Role != "tool" || m.Name != "read_review_file" {
+			continue
+		}
+		var obj map[string]any
+		if err := json.Unmarshal([]byte(m.Content), &obj); err != nil {
+			continue
+		}
+		if _, isErr := obj["error"]; isErr {
+			rejectOutput = m.Content
+		}
+	}
+	if rejectOutput == "" {
+		t.Fatal("expected turn 4 read_review_file call to be rejected")
+	}
+	if !strings.Contains(rejectOutput, submitOnlyPhaseErr) {
+		t.Fatalf("rejection = %s, want %q", rejectOutput, submitOnlyPhaseErr)
+	}
+	if strings.Contains(rejectOutput, "budget exhausted") {
+		t.Fatalf("rejection = %s, must not claim budget exhausted when 3/6 reads used", rejectOutput)
+	}
+
+	if got := host.rangeCallCount(); got != 3 {
+		t.Fatalf("host ReadFileRange calls = %d, want 3", got)
+	}
+	if rec.ReviewFileReadsUsed != 3 || rec.ReviewFileReadsLimit != 6 || rec.ReviewFileReadBudgetHit {
+		t.Fatalf("telemetry = (%d/%d, hit=%v), want (3/6, hit=false)",
+			rec.ReviewFileReadsUsed, rec.ReviewFileReadsLimit, rec.ReviewFileReadBudgetHit)
+	}
+	if rec.Status != TaskStatusCompleted || !rec.SubmittedToLineage {
+		t.Fatalf("status=%q submitted=%v err=%q, want completed & submitted", rec.Status, rec.SubmittedToLineage, rec.Error)
+	}
+}
+
