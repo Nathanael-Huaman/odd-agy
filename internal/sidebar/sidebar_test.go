@@ -1,6 +1,7 @@
 package sidebar
 
 import (
+	"context"
 	"encoding/json"
 	"fmt"
 	"math"
@@ -1117,3 +1118,74 @@ func TestCollectLiveSessionFallbackSymmetryAndIntermediateDirSymlinks(t *testing
 		}
 	})
 }
+
+func TestCollectIncludeUsageOptIn(t *testing.T) {
+	t.Run("default_and_false_IncludeUsage_never_calls_fetcher", func(t *testing.T) {
+		opts := DefaultCollectOptions()
+		if opts.IncludeUsage {
+			t.Fatal("DefaultCollectOptions().IncludeUsage must be false")
+		}
+
+		called := false
+		opts.HomeDir = t.TempDir()
+		opts.IncludeGitDiff = false
+		opts.UsageFetcher = func(ctx context.Context) UsageSection {
+			called = true
+			return UsageSection{Available: true}
+		}
+
+		snap := Collect(t.TempDir(), opts)
+		if called {
+			t.Fatal("UsageFetcher must not be called when IncludeUsage is false")
+		}
+		if snap.Usage.Available || snap.Usage.Loading || snap.Usage.Error != "" || len(snap.Usage.Groups) != 0 {
+			t.Fatalf("expected zero-valued UsageSection when IncludeUsage=false, got %+v", snap.Usage)
+		}
+	})
+
+	t.Run("IncludeUsage_true_invokes_UsageFetcher_with_bounded_ctx", func(t *testing.T) {
+		var hasDeadline bool
+		frac := 0.75
+		snap := Collect(t.TempDir(), CollectOptions{
+			HomeDir:      t.TempDir(),
+			IncludeUsage: true,
+			UsageFetcher: func(ctx context.Context) UsageSection {
+				_, hasDeadline = ctx.Deadline()
+				return UsageSection{
+					Available:        true,
+					CreditsAvailable: true,
+					RemainingCredits: 42,
+					Groups: []UsageGroup{
+						{
+							Name: "Gemini Models",
+							Buckets: []UsageBucket{
+								{ID: "gemini-5h", Name: "5h", Window: "5h", RemainingFraction: &frac},
+							},
+						},
+					},
+				}
+			},
+		})
+		if !hasDeadline {
+			t.Fatal("expected Collect to pass a bounded context with deadline to UsageFetcher")
+		}
+		if !snap.Usage.Available || !snap.Usage.CreditsAvailable || snap.Usage.RemainingCredits != 42 {
+			t.Fatalf("unexpected snap.Usage: %+v", snap.Usage)
+		}
+		if len(snap.Usage.Groups) != 1 || len(snap.Usage.Groups[0].Buckets) != 1 {
+			t.Fatalf("unexpected snap.Usage.Groups: %+v", snap.Usage.Groups)
+		}
+	})
+
+	t.Run("IncludeUsage_true_nil_fetcher_uses_default_and_handles_missing_agy", func(t *testing.T) {
+		t.Setenv("PATH", t.TempDir())
+		snap := Collect(t.TempDir(), CollectOptions{
+			HomeDir:      t.TempDir(),
+			IncludeUsage: true,
+		})
+		if snap.Usage.Available || snap.Usage.Error != "agy CLI not found" {
+			t.Fatalf("expected default fetcher missing binary error, got %+v", snap.Usage)
+		}
+	})
+}
+

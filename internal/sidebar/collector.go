@@ -198,6 +198,16 @@ func Collect(workspace string, opts CollectOptions) Snapshot {
 	snap.Stats = stats
 	snap.Integrations = collectIntegrations(workspaceRoot, oddRoot, profCfg)
 
+	if opts.IncludeUsage {
+		fetcher := opts.UsageFetcher
+		if fetcher == nil {
+			fetcher = DefaultFetchAgyUsage
+		}
+		usageCtx, cancel := context.WithTimeout(context.Background(), usageCommandTimeout)
+		snap.Usage = fetcher(usageCtx)
+		cancel()
+	}
+
 	return snap
 }
 

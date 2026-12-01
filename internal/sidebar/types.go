@@ -1,16 +1,25 @@
 package sidebar
 
-import "time"
+import (
+	"context"
+	"time"
+)
+
+// UsageFetcher retrieves active agy CLI account quota and credits usage.
+type UsageFetcher func(ctx context.Context) UsageSection
 
 // CollectOptions configures sidebar snapshot collection.
 type CollectOptions struct {
 	HomeDir         string
 	SessionID       string
 	IncludeGitDiff  bool
+	IncludeUsage    bool
+	UsageFetcher    UsageFetcher
 	TranscriptCache *TranscriptCache
 }
 
-// DefaultCollectOptions returns CollectOptions with git diff collection enabled.
+// DefaultCollectOptions returns CollectOptions with git diff collection enabled
+// and slow subprocess usage polling disabled by default.
 func DefaultCollectOptions() CollectOptions {
 	return CollectOptions{
 		IncludeGitDiff: true,
@@ -32,6 +41,7 @@ type Snapshot struct {
 	Tasks          TasksSection        `json:"tasks"`
 	Stats          StatsSection        `json:"stats"`
 	Integrations   IntegrationsSection `json:"integrations"`
+	Usage          UsageSection        `json:"usage"`
 }
 
 // AgentsSection summarizes live orchestrator state, native subagents, and external runner tasks.
@@ -138,4 +148,33 @@ type IntegrationStatus struct {
 	Detail string `json:"detail"`
 	Ready  bool   `json:"ready"`
 	Kind   string `json:"kind"`
+}
+
+// UsageSection summarizes active agy CLI account model quotas and AI credits.
+type UsageSection struct {
+	Available        bool         `json:"available"`
+	Loading          bool         `json:"loading,omitempty"`
+	Error            string       `json:"error,omitempty"`
+	AuthRequired     bool         `json:"authRequired,omitempty"`
+	Groups           []UsageGroup `json:"groups,omitempty"`
+	RemainingCredits float64      `json:"remainingCredits,omitempty"`
+	CreditsAvailable bool         `json:"creditsAvailable"`
+	FetchedAt        time.Time    `json:"fetchedAt,omitzero"`
+}
+
+// UsageGroup represents a model quota group returned by `agy -p /usage --output-format json`.
+type UsageGroup struct {
+	Name        string        `json:"name"`
+	Description string        `json:"description,omitempty"`
+	Buckets     []UsageBucket `json:"buckets,omitempty"`
+}
+
+// UsageBucket represents a single time-windowed quota bucket within a UsageGroup.
+type UsageBucket struct {
+	ID                string    `json:"id"`
+	Name              string    `json:"name"`
+	Window            string    `json:"window,omitempty"`
+	RemainingFraction *float64  `json:"remainingFraction,omitempty"`
+	ResetTime         time.Time `json:"resetTime,omitzero"`
+	Disabled          bool      `json:"disabled,omitempty"`
 }
