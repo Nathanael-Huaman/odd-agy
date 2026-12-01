@@ -1,6 +1,7 @@
 package sidebar
 
 import (
+	"context"
 	"fmt"
 	"math"
 	"os"
@@ -20,6 +21,7 @@ const (
 	minSidebarWidth        = 28
 	defaultSidebarInterval = 1 * time.Second
 	minSidebarInterval     = 250 * time.Millisecond
+	minUsageInterval       = 60 * time.Second
 	maxVisibleChanges      = 8
 	maxVisibleModels       = 6
 	maxVisibleTasks        = 5
@@ -31,7 +33,7 @@ const (
 	// cause huge allocations or unusable layouts.
 	maxSidebarWidth = 200
 
-	footerHintPlain = "↑↓ · ⏎ fold · 1-5 · a/t · r · q"
+	footerHintPlain = "↑↓ · ⏎ fold · 1-6 · a/t · r · q"
 )
 
 const (
@@ -40,6 +42,7 @@ const (
 	secTasks
 	secStats
 	secIntegrations
+	secUsage
 	sectionCount
 )
 
@@ -49,18 +52,32 @@ var sectionTitles = [sectionCount]string{
 	"TASKS & RDD",
 	"STATS",
 	"INTEGRATIONS",
+	"AGY USAGE",
 }
 
 // TUIOptions configures the Bubbletea sidebar TUI and static renderer.
 type TUIOptions struct {
-	Workspace string
-	HomeDir   string
-	SessionID string
-	Interval  time.Duration
-	NoColor   bool
+	Workspace     string
+	HomeDir       string
+	SessionID     string
+	Interval      time.Duration
+	UsageInterval time.Duration
+	DisableUsage  bool
+	UsageFetcher  UsageFetcher
+	Now           func() time.Time
+	NoColor       bool
+	Context       context.Context
 }
 
 type tickMsg time.Time
+
+type usageStartMsg struct{}
+
+type usageTickMsg time.Time
+
+type usageMsg struct {
+	usage UsageSection
+}
 
 type snapshotMsg struct {
 	snap            Snapshot
@@ -77,18 +94,21 @@ type sectionRange struct {
 
 // Model is the Bubble Tea model for the live odd-agy sidebar.
 type Model struct {
-	opts          TUIOptions
-	snap          Snapshot
-	cache         *TranscriptCache
-	cursor        int
-	collapsed     [sectionCount]bool
-	width         int
-	height        int
-	tickCount     int
-	collecting    bool
-	showAllAgents bool
-	showAllTasks  bool
-	scrollOffset  int
+	opts             TUIOptions
+	snap             Snapshot
+	cache            *TranscriptCache
+	cursor           int
+	collapsed        [sectionCount]bool
+	width            int
+	height           int
+	tickCount        int
+	collecting       bool
+	fetchingUsage    bool
+	usageAuthPaused  bool
+	usageTickStopped bool
+	showAllAgents    bool
+	showAllTasks     bool
+	scrollOffset     int
 }
 
 type sidebarPalette struct {
@@ -136,6 +156,20 @@ func normalizeTUIOptions(opts TUIOptions) TUIOptions {
 	} else if opts.Interval < minSidebarInterval {
 		opts.Interval = minSidebarInterval
 	}
+	if opts.UsageInterval <= 0 {
+		opts.UsageInterval = 0
+	} else if opts.UsageInterval < minUsageInterval {
+		opts.UsageInterval = minUsageInterval
+	}
+	if opts.UsageFetcher == nil {
+		opts.UsageFetcher = DefaultFetchAgyUsage
+	}
+	if opts.Now == nil {
+		opts.Now = time.Now
+	}
+	if opts.Context == nil {
+		opts.Context = context.Background()
+	}
 	return opts
 }
 
@@ -149,6 +183,9 @@ func NewModel(opts TUIOptions) Model {
 		IncludeGitDiff:  true,
 		TranscriptCache: cache,
 	})
+	if !opts.DisableUsage {
+		snap.Usage.Loading = true
+	}
 	return Model{
 		opts:  opts,
 		snap:  snap,
@@ -160,6 +197,13 @@ func NewModel(opts TUIOptions) Model {
 // Run launches the interactive Bubble Tea sidebar in alt-screen mode with
 // mouse cell-motion events enabled (wheel scroll + click to fold/focus).
 func Run(opts TUIOptions) error {
+	parentCtx := opts.Context
+	if parentCtx == nil {
+		parentCtx = context.Background()
+	}
+	ctx, cancel := context.WithCancel(parentCtx)
+	defer cancel()
+	opts.Context = ctx
 	p := tea.NewProgram(NewModel(opts), tea.WithAltScreen(), tea.WithMouseCellMotion())
 	_, err := p.Run()
 	return err
@@ -174,18 +218,65 @@ func RenderOnce(workspace string, opts TUIOptions, width int) string {
 	if width > 0 {
 		m.width = width
 	}
+	if !m.opts.DisableUsage {
+		usageCtx, cancel := context.WithTimeout(m.opts.Context, usageCommandTimeout)
+		u := m.opts.UsageFetcher(usageCtx)
+		cancel()
+		u.Loading = false
+		m.snap.Usage = u
+	}
 	return m.View()
 }
 
 // Init implements tea.Model.
 func (m Model) Init() tea.Cmd {
-	return scheduleTick(m.opts.Interval)
+	if m.opts.DisableUsage {
+		return scheduleTick(m.opts.Interval)
+	}
+	cmds := []tea.Cmd{
+		scheduleTick(m.opts.Interval),
+		func() tea.Msg { return usageStartMsg{} },
+	}
+	if m.opts.UsageInterval > 0 {
+		cmds = append(cmds, scheduleUsageTick(m.opts.UsageInterval))
+	}
+	return tea.Batch(cmds...)
 }
+
+var usageTickFn = tea.Tick
 
 func scheduleTick(interval time.Duration) tea.Cmd {
 	return tea.Tick(interval, func(t time.Time) tea.Msg {
 		return tickMsg(t)
 	})
+}
+
+func scheduleUsageTick(interval time.Duration) tea.Cmd {
+	if interval <= 0 {
+		return nil
+	}
+	if interval < minUsageInterval {
+		interval = minUsageInterval
+	}
+	return usageTickFn(interval, func(t time.Time) tea.Msg {
+		return usageTickMsg(t)
+	})
+}
+
+func fetchUsageCmd(parentCtx context.Context, fetcher UsageFetcher) tea.Cmd {
+	if parentCtx == nil {
+		parentCtx = context.Background()
+	}
+	if fetcher == nil {
+		fetcher = DefaultFetchAgyUsage
+	}
+	return func() tea.Msg {
+		ctx, cancel := context.WithTimeout(parentCtx, usageCommandTimeout)
+		defer cancel()
+		u := fetcher(ctx)
+		u.Loading = false
+		return usageMsg{usage: u}
+	}
 }
 
 func collectCmd(workspace, homeDir, sessionID string, cache *TranscriptCache, includeGitDiff bool) tea.Cmd {
@@ -260,7 +351,7 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 				m.cursor++
 			}
 			m.ensureCursorVisible()
-		case "1", "2", "3", "4", "5":
+		case "1", "2", "3", "4", "5", "6":
 			idx := int(msg.String()[0] - '1')
 			m.cursor = idx
 			m.collapsed[idx] = !m.collapsed[idx]
@@ -278,9 +369,21 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			m.showAllTasks = !m.showAllTasks
 			m.clampScrollOffset()
 		case "r":
+			var cmds []tea.Cmd
 			if !m.collecting {
 				m.collecting = true
-				return m, collectCmd(m.opts.Workspace, m.opts.HomeDir, m.opts.SessionID, m.cache, true)
+				cmds = append(cmds, collectCmd(m.opts.Workspace, m.opts.HomeDir, m.opts.SessionID, m.cache, true))
+			}
+			if !m.opts.DisableUsage && !m.fetchingUsage {
+				m.usageAuthPaused = false
+				m.fetchingUsage = true
+				cmds = append(cmds, fetchUsageCmd(m.opts.Context, m.opts.UsageFetcher))
+			}
+			if len(cmds) == 1 {
+				return m, cmds[0]
+			}
+			if len(cmds) > 1 {
+				return m, tea.Batch(cmds...)
 			}
 		}
 		return m, nil
@@ -300,12 +403,64 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 
 	case snapshotMsg:
 		m.collecting = false
+		prevUsage := m.snap.Usage
 		if !msg.includedGitDiff {
 			msg.snap.Changes = m.snap.Changes
 		}
+		msg.snap.Usage = prevUsage
 		m.snap = msg.snap
 		m.clampScrollOffset()
 		return m, nil
+
+	case usageStartMsg:
+		if !m.opts.DisableUsage && !m.fetchingUsage {
+			m.fetchingUsage = true
+			return m, fetchUsageCmd(m.opts.Context, m.opts.UsageFetcher)
+		}
+		return m, nil
+
+	case usageTickMsg:
+		if m.opts.DisableUsage || m.opts.UsageInterval <= 0 {
+			return m, nil
+		}
+		if m.usageAuthPaused {
+			m.usageTickStopped = true
+			return m, nil
+		}
+		nextTick := scheduleUsageTick(m.opts.UsageInterval)
+		if m.fetchingUsage {
+			return m, nextTick
+		}
+		m.fetchingUsage = true
+		return m, tea.Batch(fetchUsageCmd(m.opts.Context, m.opts.UsageFetcher), nextTick)
+
+	case usageMsg:
+		m.fetchingUsage = false
+		var cmd tea.Cmd
+		if msg.usage.Available {
+			msg.usage.Loading = false
+			msg.usage.AuthRequired = false
+			m.usageAuthPaused = false
+			m.snap.Usage = msg.usage
+			if m.usageTickStopped && !m.opts.DisableUsage && m.opts.UsageInterval > 0 {
+				m.usageTickStopped = false
+				cmd = scheduleUsageTick(m.opts.UsageInterval)
+			}
+		} else {
+			if msg.usage.AuthRequired {
+				m.usageAuthPaused = true
+			}
+			if m.snap.Usage.Available {
+				m.snap.Usage.Loading = false
+				m.snap.Usage.Error = msg.usage.Error
+				m.snap.Usage.AuthRequired = msg.usage.AuthRequired
+			} else {
+				msg.usage.Loading = false
+				m.snap.Usage = msg.usage
+			}
+		}
+		m.clampScrollOffset()
+		return m, cmd
 	}
 
 	return m, nil
@@ -505,6 +660,7 @@ func (m Model) renderLayout(w, innerW int) (topBar string, bodyLines []string, r
 		m.renderTasksSection(w, innerW),
 		m.renderStatsSection(w, innerW),
 		m.renderIntegrationsSection(w, innerW),
+		m.renderUsageSection(w, innerW),
 	}
 
 	cursor := len(bodyLines)
@@ -1141,6 +1297,265 @@ func (m Model) renderIntegrationsSection(w, innerW int) string {
 	}
 
 	return m.renderSectionBlock(secIntegrations, badge, badgeStyle, rows, w, innerW)
+}
+
+func (m Model) usageNow() time.Time {
+	if m.opts.Now != nil {
+		return m.opts.Now()
+	}
+	return time.Now()
+}
+
+func (m Model) renderUsageSection(w, innerW int) string {
+	u := m.snap.Usage
+
+	if m.opts.DisableUsage {
+		rows := []string{
+			m.style(gentlePalette.muted, truncatePlainCells("Disabled (--no-usage)", innerW)),
+		}
+		return m.renderSectionBlock(secUsage, "off", gentlePalette.muted, rows, w, innerW)
+	}
+
+	if u.Loading && !u.Available {
+		rows := []string{
+			m.style(gentlePalette.muted, truncatePlainCells("Fetching agy quota…", innerW)),
+		}
+		return m.renderSectionBlock(secUsage, "loading…", gentlePalette.muted, rows, w, innerW)
+	}
+
+	if !u.Available {
+		if errMsg := statusline.SanitizeText(u.Error); errMsg != "" {
+			rows := []string{
+				m.style(gentlePalette.yellow, truncatePlainCells(errMsg, innerW)),
+			}
+			return m.renderSectionBlock(secUsage, "err", gentlePalette.yellow, rows, w, innerW)
+		}
+		rows := []string{
+			m.style(gentlePalette.muted, truncatePlainCells("No account quota data", innerW)),
+		}
+		return m.renderSectionBlock(secUsage, "n/a", gentlePalette.muted, rows, w, innerW)
+	}
+
+	lowestPct := -1
+	for _, g := range u.Groups {
+		for _, b := range g.Buckets {
+			if b.Disabled || b.RemainingFraction == nil {
+				continue
+			}
+			pct := int(math.Round(clamp01(*b.RemainingFraction) * 100))
+			if lowestPct < 0 || pct < lowestPct {
+				lowestPct = pct
+			}
+		}
+	}
+
+	badge := "ok"
+	badgeStyle := gentlePalette.green
+	if lowestPct >= 0 {
+		badge = fmt.Sprintf("%d%%", lowestPct)
+		badgeStyle = usagePctStyle(lowestPct)
+	}
+
+	now := m.usageNow()
+
+	// Pre-scan active buckets across all groups to compute aligned bar width.
+	maxLeftW := 0
+	maxMetaW := 0
+	for _, g := range u.Groups {
+		for _, b := range g.Buckets {
+			if b.Disabled || b.RemainingFraction == nil {
+				continue
+			}
+			leftPlain := "  " + compactUsageWindowLabel(b)
+			if lw := lipgloss.Width(leftPlain); lw > maxLeftW {
+				maxLeftW = lw
+			}
+			pct := int(math.Round(clamp01(*b.RemainingFraction) * 100))
+			pctPart := fmt.Sprintf("%d%%", pct)
+			metaPlain := pctPart
+			if cd := formatResetCountdown(b.ResetTime, now); cd != "" {
+				metaPlain = pctPart + " · " + cd
+			}
+			if mw := lipgloss.Width(metaPlain); mw > maxMetaW {
+				maxMetaW = mw
+			}
+		}
+	}
+
+	sharedBarW := innerW - maxLeftW - maxMetaW - 3
+	if sharedBarW < 4 {
+		sharedBarW = innerW - maxLeftW - maxMetaW - 2
+	}
+
+	var rows []string
+
+	for _, g := range u.Groups {
+		groupName := firstNonEmptyClean(g.Name, "Quota")
+		rows = append(rows, m.style(gentlePalette.cyan, truncatePlainCells(groupName, innerW)))
+
+		for _, b := range g.Buckets {
+			label := compactUsageWindowLabel(b)
+			if b.Disabled || b.RemainingFraction == nil {
+				rowText := truncatePlainCells("  "+label+"  disabled", innerW)
+				rows = append(rows, m.style(gentlePalette.muted, rowText))
+				continue
+			}
+
+			pct := int(math.Round(clamp01(*b.RemainingFraction) * 100))
+			pctStyle := usagePctStyle(pct)
+			cd := formatResetCountdown(b.ResetTime, now)
+
+			pctPart := fmt.Sprintf("%d%%", pct)
+			metaPlain := pctPart
+			if cd != "" {
+				metaPlain = pctPart + " · " + cd
+			}
+
+			leftPlain := "  " + label
+
+			if sharedBarW >= 4 {
+				leftPadded := padRightCells(leftPlain, maxLeftW)
+				filled := int(math.Round(float64(pct) / 100.0 * float64(sharedBarW)))
+				if filled < 0 {
+					filled = 0
+				} else if filled > sharedBarW {
+					filled = sharedBarW
+				}
+				empty := sharedBarW - filled
+
+				var barRendered strings.Builder
+				if filled > 0 {
+					barRendered.WriteString(m.style(pctStyle, strings.Repeat("━", filled)))
+				}
+				if empty > 0 {
+					barRendered.WriteString(m.style(gentlePalette.muted, strings.Repeat("─", empty)))
+				}
+
+				gap := innerW - lipgloss.Width(leftPadded) - 1 - sharedBarW - lipgloss.Width(metaPlain)
+				if gap < 1 {
+					gap = 1
+				}
+
+				metaRendered := m.style(pctStyle, pctPart)
+				if cd != "" {
+					metaRendered += m.style(gentlePalette.muted, " · "+cd)
+				}
+
+				rows = append(rows, m.style(gentlePalette.text, leftPadded)+" "+barRendered.String()+strings.Repeat(" ", gap)+metaRendered)
+			} else {
+				rows = append(rows, alignLeftRight(
+					leftPlain,
+					metaPlain,
+					innerW,
+					func(s string) string { return m.style(gentlePalette.text, s) },
+					func(s string) string {
+						if cd != "" && s == metaPlain {
+							return m.style(pctStyle, pctPart) + m.style(gentlePalette.muted, " · "+cd)
+						}
+						return m.style(pctStyle, s)
+					},
+				))
+			}
+		}
+	}
+
+	if u.CreditsAvailable && u.RemainingCredits > 0 {
+		if len(u.Groups) > 0 {
+			rows = append(rows, m.style(gentlePalette.border, strings.Repeat("─", innerW)))
+		}
+		creditsStr := formatCredits(u.RemainingCredits)
+		rows = append(rows, alignLeftRight(
+			"AI credits",
+			creditsStr,
+			innerW,
+			func(s string) string { return m.style(gentlePalette.muted, s) },
+			func(s string) string { return m.style(gentlePalette.green, s) },
+		))
+	}
+
+	if errMsg := statusline.SanitizeText(u.Error); errMsg != "" {
+		rows = append(rows, m.style(gentlePalette.yellow, truncatePlainCells("! stale: "+errMsg, innerW)))
+	}
+
+	if len(rows) == 0 {
+		rows = append(rows, m.style(gentlePalette.muted, truncatePlainCells("No active quota buckets", innerW)))
+	}
+
+	return m.renderSectionBlock(secUsage, badge, badgeStyle, rows, w, innerW)
+}
+
+func clamp01(f float64) float64 {
+	if math.IsNaN(f) || math.IsInf(f, -1) || f <= 0 {
+		return 0
+	}
+	if math.IsInf(f, 1) || f >= 1 {
+		return 1
+	}
+	return f
+}
+
+func usagePctStyle(pct int) lipgloss.Style {
+	switch {
+	case pct >= 50:
+		return gentlePalette.green
+	case pct >= 20:
+		return gentlePalette.yellow
+	default:
+		return gentlePalette.red
+	}
+}
+
+func compactUsageWindowLabel(b UsageBucket) string {
+	raw := firstNonEmptyClean(b.Window, b.Name, b.ID, "quota")
+	switch strings.ToLower(strings.TrimSpace(raw)) {
+	case "weekly", "week", "7d", "1w":
+		return "wk"
+	case "5h":
+		return "5h"
+	case "daily", "day", "1d", "24h":
+		return "1d"
+	default:
+		return raw
+	}
+}
+
+func formatResetCountdown(resetTime, now time.Time) string {
+	if resetTime.IsZero() || resetTime.Unix() <= 0 {
+		return ""
+	}
+	diff := resetTime.Sub(now)
+	if diff <= 0 {
+		return "now"
+	}
+	if diff >= 24*time.Hour {
+		days := int(diff / (24 * time.Hour))
+		hours := int((diff % (24 * time.Hour)) / time.Hour)
+		return fmt.Sprintf("%dd%dh", days, hours)
+	}
+	if diff >= time.Hour {
+		hours := int(diff / time.Hour)
+		mins := int((diff % time.Hour) / time.Minute)
+		return fmt.Sprintf("%dh%dm", hours, mins)
+	}
+	if diff >= time.Minute {
+		mins := int(diff / time.Minute)
+		return fmt.Sprintf("%dm", mins)
+	}
+	return "<1m"
+}
+
+func formatCredits(v float64) string {
+	if math.IsNaN(v) || math.IsInf(v, 0) || v <= 0 {
+		return "0"
+	}
+	rounded := math.Round(v*100) / 100
+	if math.Abs(rounded-math.Round(rounded)) < 1e-9 {
+		return fmt.Sprintf("%.0f", rounded)
+	}
+	s := fmt.Sprintf("%.2f", rounded)
+	s = strings.TrimRight(s, "0")
+	s = strings.TrimRight(s, ".")
+	return s
 }
 
 func (m Model) renderKeyValRow(key, val string, valStyle lipgloss.Style, innerW int) string {

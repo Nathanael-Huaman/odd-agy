@@ -2,6 +2,7 @@ package main
 
 import (
 	"bytes"
+	"context"
 	"encoding/json"
 	"errors"
 	"io"
@@ -2335,6 +2336,30 @@ func TestSidebarCommand(t *testing.T) {
 	t.Setenv("HOME", fakeHome)
 	t.Setenv("NO_COLOR", "")
 
+	origFetchUsage := fetchSidebarUsage
+	defer func() { fetchSidebarUsage = origFetchUsage }()
+
+	fetchCalls := 0
+	frac80 := 0.80
+	frac45 := 0.45
+	fetchSidebarUsage = func(_ context.Context) sidebar.UsageSection {
+		fetchCalls++
+		return sidebar.UsageSection{
+			Available: true,
+			Groups: []sidebar.UsageGroup{
+				{
+					Name: "Gemini",
+					Buckets: []sidebar.UsageBucket{
+						{ID: "g-5h", Name: "5h", Window: "5h", RemainingFraction: &frac80},
+						{ID: "g-wk", Name: "weekly", Window: "weekly", RemainingFraction: &frac45},
+					},
+				},
+			},
+			CreditsAvailable: true,
+			RemainingCredits: 125.5,
+		}
+	}
+
 	code, _, errOut := runCLI(t, dir, "init", "--profile=agy-oauth")
 	if code != 0 || errOut != "" {
 		t.Fatalf("init => code=%d err=%q", code, errOut)
@@ -2342,18 +2367,21 @@ func TestSidebarCommand(t *testing.T) {
 
 	sessionUUID := "11111111-2222-3333-4444-555555555555"
 
-	// 1. --once --no-color renders clean frame with zero ANSI escapes
-	code, out, errOut := runCLI(t, dir, "sidebar", "--once", "--no-color", "--width", "40", "--session", sessionUUID, "--interval", "500ms")
+	// 1. --once --no-color renders clean frame with zero ANSI escapes including AGY USAGE
+	code, out, errOut := runCLI(t, dir, "sidebar", "--once", "--no-color", "--width", "44", "--session", sessionUUID, "--interval", "500ms")
 	if code != 0 || errOut != "" {
 		t.Fatalf("sidebar --once => code=%d out=%q err=%q", code, out, errOut)
 	}
 	if strings.Contains(out, "\x1b[") {
 		t.Fatalf("sidebar --once --no-color emitted ANSI escapes:\n%q", out)
 	}
-	for _, want := range []string{"AGENTS", "CHANGES", "TASKS & RDD", "STATS", "INTEGRATIONS", "agy-oauth"} {
+	for _, want := range []string{"AGENTS", "CHANGES", "TASKS & RDD", "STATS", "INTEGRATIONS", "AGY USAGE", "Gemini", "80%", "45%", "AI credits", "125.5", "agy-oauth"} {
 		if !strings.Contains(out, want) {
 			t.Fatalf("sidebar --once missing %q:\n%s", want, out)
 		}
+	}
+	if fetchCalls != 1 {
+		t.Fatalf("fetchCalls after --once = %d, want 1", fetchCalls)
 	}
 
 	// 2. NO_COLOR env var honored by --once
@@ -2367,7 +2395,7 @@ func TestSidebarCommand(t *testing.T) {
 	}
 	t.Setenv("NO_COLOR", "")
 
-	// 3. --json outputs valid pretty JSON Snapshot
+	// 3. --json outputs valid pretty JSON Snapshot including usage groups, buckets, credits
 	code, out, errOut = runCLI(t, dir, "sidebar", "--json", "--session="+sessionUUID)
 	if code != 0 || errOut != "" {
 		t.Fatalf("sidebar --json => code=%d out=%q err=%q", code, out, errOut)
@@ -2378,6 +2406,37 @@ func TestSidebarCommand(t *testing.T) {
 	}
 	if !snap.IsODDWorkspace || snap.ActiveProfile != "agy-oauth" || snap.Stats.SessionID != sessionUUID {
 		t.Fatalf("unexpected sidebar --json snapshot: %+v", snap)
+	}
+	if !snap.Usage.Available || len(snap.Usage.Groups) != 1 || len(snap.Usage.Groups[0].Buckets) != 2 || snap.Usage.RemainingCredits != 125.5 {
+		t.Fatalf("unexpected sidebar --json usage: %+v", snap.Usage)
+	}
+
+	// 3b. --no-usage skips fetcher in --once and --json
+	callsBeforeNoUsage := fetchCalls
+	code, out, errOut = runCLI(t, dir, "sidebar", "--once", "--no-usage", "--no-color")
+	if code != 0 || errOut != "" {
+		t.Fatalf("sidebar --once --no-usage => code=%d out=%q err=%q", code, out, errOut)
+	}
+	if fetchCalls != callsBeforeNoUsage {
+		t.Fatalf("--once --no-usage invoked usage fetcher (%d -> %d)", callsBeforeNoUsage, fetchCalls)
+	}
+	if !strings.Contains(out, "AGY USAGE") || !strings.Contains(out, "Disabled (--no-usage)") {
+		t.Fatalf("--once --no-usage missing disabled usage section:\n%s", out)
+	}
+
+	code, out, errOut = runCLI(t, dir, "sidebar", "--json", "--no-usage", "--session="+sessionUUID)
+	if code != 0 || errOut != "" {
+		t.Fatalf("sidebar --json --no-usage => code=%d out=%q err=%q", code, out, errOut)
+	}
+	if fetchCalls != callsBeforeNoUsage {
+		t.Fatalf("--json --no-usage invoked usage fetcher (%d -> %d)", callsBeforeNoUsage, fetchCalls)
+	}
+	var noUsageSnap sidebar.Snapshot
+	if err := json.Unmarshal([]byte(out), &noUsageSnap); err != nil {
+		t.Fatalf("sidebar --json --no-usage invalid JSON: %v\n%s", err, out)
+	}
+	if noUsageSnap.Usage.Available || len(noUsageSnap.Usage.Groups) != 0 {
+		t.Fatalf("expected empty usage in --json --no-usage, got %+v", noUsageSnap.Usage)
 	}
 
 	// 4. Invalid --session UUID rejected with exitUsage
@@ -2420,7 +2479,7 @@ func TestSidebarCommand(t *testing.T) {
 		}
 	}
 
-	// 7. Interactive mode calls runSidebarTUI with parsed options
+	// 7. Interactive mode calls runSidebarTUI with parsed options (and UsageFetcher wired)
 	origSidebar := runSidebarTUI
 	defer func() { runSidebarTUI = origSidebar }()
 	var gotOpts sidebar.TUIOptions
@@ -2434,14 +2493,25 @@ func TestSidebarCommand(t *testing.T) {
 	if code != 0 || errOut != "" || !called {
 		t.Fatalf("interactive sidebar => code=%d err=%q called=%t", code, errOut, called)
 	}
-	if gotOpts.Workspace != dir || gotOpts.SessionID != sessionUUID || gotOpts.Interval.Milliseconds() != 750 || !gotOpts.NoColor {
+	if gotOpts.Workspace != dir || gotOpts.SessionID != sessionUUID || gotOpts.Interval.Milliseconds() != 750 || !gotOpts.NoColor || gotOpts.DisableUsage || gotOpts.UsageFetcher == nil {
 		t.Fatalf("unexpected TUIOptions passed to runSidebarTUI: %+v", gotOpts)
 	}
 
-	// 8. --help contains sidebar
+	// 7b. Interactive mode with --no-usage sets DisableUsage=true and omits UsageFetcher
+	called = false
+	gotOpts = sidebar.TUIOptions{}
+	code, _, errOut = runCLI(t, dir, "sidebar", "--no-usage")
+	if code != 0 || errOut != "" || !called {
+		t.Fatalf("interactive sidebar --no-usage => code=%d err=%q called=%t", code, errOut, called)
+	}
+	if !gotOpts.DisableUsage || gotOpts.UsageFetcher != nil {
+		t.Fatalf("expected DisableUsage=true and nil UsageFetcher, got %+v", gotOpts)
+	}
+
+	// 8. --help contains sidebar and --no-usage
 	code, helpOut, _ := runCLI(t, dir, "--help")
-	if code != 0 || !strings.Contains(helpOut, "sidebar") {
-		t.Fatalf("help output missing sidebar:\n%s", helpOut)
+	if code != 0 || !strings.Contains(helpOut, "sidebar") || !strings.Contains(helpOut, "--no-usage") {
+		t.Fatalf("help output missing sidebar or --no-usage:\n%s", helpOut)
 	}
 }
 

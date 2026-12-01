@@ -1,6 +1,7 @@
 package sidebar
 
 import (
+	"context"
 	"fmt"
 	"os"
 	"os/exec"
@@ -127,10 +128,11 @@ func setupSidebarTestRepo(t *testing.T) (repo string, home string, sessionUUID s
 func TestSidebarAllSectionsExpandedByDefault(t *testing.T) {
 	repo, home, sessionUUID := setupSidebarTestRepo(t)
 	m := NewModel(TUIOptions{
-		Workspace: repo,
-		HomeDir:   home,
-		SessionID: sessionUUID,
-		NoColor:   true,
+		Workspace:    repo,
+		HomeDir:      home,
+		SessionID:    sessionUUID,
+		DisableUsage: true,
+		NoColor:      true,
 	})
 
 	for i, c := range m.collapsed {
@@ -146,6 +148,7 @@ func TestSidebarAllSectionsExpandedByDefault(t *testing.T) {
 		"▾ TASKS & RDD",
 		"▾ STATS",
 		"▾ INTEGRATIONS",
+		"▾ AGY USAGE",
 	} {
 		if !strings.Contains(view, want) {
 			t.Fatalf("expected expanded header %q in view:\n%s", want, view)
@@ -156,11 +159,12 @@ func TestSidebarAllSectionsExpandedByDefault(t *testing.T) {
 func TestSidebarNavigationCollapseRefreshQuitAndResize(t *testing.T) {
 	repo, home, sessionUUID := setupSidebarTestRepo(t)
 	m := NewModel(TUIOptions{
-		Workspace: repo,
-		HomeDir:   home,
-		SessionID: sessionUUID,
-		Interval:  50 * time.Millisecond, // should clamp to >= 250ms
-		NoColor:   true,
+		Workspace:    repo,
+		HomeDir:      home,
+		SessionID:    sessionUUID,
+		Interval:     50 * time.Millisecond, // should clamp to >= 250ms
+		DisableUsage: true,
+		NoColor:      true,
 	})
 
 	if m.opts.Interval < 250*time.Millisecond {
@@ -255,10 +259,11 @@ func TestSidebarNavigationCollapseRefreshQuitAndResize(t *testing.T) {
 func TestSidebarNoColorZeroANSIEscapes(t *testing.T) {
 	repo, home, sessionUUID := setupSidebarTestRepo(t)
 	out := RenderOnce(repo, TUIOptions{
-		Workspace: repo,
-		HomeDir:   home,
-		SessionID: sessionUUID,
-		NoColor:   true,
+		Workspace:    repo,
+		HomeDir:      home,
+		SessionID:    sessionUUID,
+		DisableUsage: true,
+		NoColor:      true,
 	}, 42)
 	if strings.Contains(out, "\x1b[") {
 		t.Fatalf("NoColor RenderOnce emitted ANSI escapes:\n%q", out)
@@ -271,10 +276,11 @@ func TestSidebarNoColorZeroANSIEscapes(t *testing.T) {
 func TestSidebarStatsAndChangesRenderAccurately(t *testing.T) {
 	repo, home, sessionUUID := setupSidebarTestRepo(t)
 	out := RenderOnce(repo, TUIOptions{
-		Workspace: repo,
-		HomeDir:   home,
-		SessionID: sessionUUID,
-		NoColor:   true,
+		Workspace:    repo,
+		HomeDir:      home,
+		SessionID:    sessionUUID,
+		DisableUsage: true,
+		NoColor:      true,
 	}, 44)
 
 	for _, want := range []string{
@@ -316,10 +322,11 @@ func TestSidebarStatsAndChangesRenderAccurately(t *testing.T) {
 func TestSidebarMoreFilesAndSanitizationAndInit(t *testing.T) {
 	repo, home, sessionUUID := setupSidebarTestRepo(t)
 	m := NewModel(TUIOptions{
-		Workspace: repo,
-		HomeDir:   home,
-		SessionID: sessionUUID,
-		NoColor:   true,
+		Workspace:    repo,
+		HomeDir:      home,
+		SessionID:    sessionUUID,
+		DisableUsage: true,
+		NoColor:      true,
 	})
 	if m.Init() == nil {
 		t.Fatal("expected Init() to return non-nil tick cmd")
@@ -364,10 +371,11 @@ func TestSidebarMoreFilesAndSanitizationAndInit(t *testing.T) {
 func TestSidebarFastTickPreservesPreviousChanges(t *testing.T) {
 	repo, home, sessionUUID := setupSidebarTestRepo(t)
 	m := NewModel(TUIOptions{
-		Workspace: repo,
-		HomeDir:   home,
-		SessionID: sessionUUID,
-		NoColor:   true,
+		Workspace:    repo,
+		HomeDir:      home,
+		SessionID:    sessionUUID,
+		DisableUsage: true,
+		NoColor:      true,
 	})
 
 	// Seed known Changes on m.snap so test does not even depend on git binary.
@@ -546,10 +554,11 @@ func TestSidebarAgentsCappingAndToggleAll(t *testing.T) {
 func TestSidebarPinnedViewportScrollingAndAutoScroll(t *testing.T) {
 	repo, home, sessionUUID := setupSidebarTestRepo(t)
 	m := NewModel(TUIOptions{
-		Workspace: repo,
-		HomeDir:   home,
-		SessionID: sessionUUID,
-		NoColor:   true,
+		Workspace:    repo,
+		HomeDir:      home,
+		SessionID:    sessionUUID,
+		DisableUsage: true,
+		NoColor:      true,
 	})
 	next, _ := m.Update(tea.WindowSizeMsg{Width: 42, Height: 16})
 	m = next.(Model)
@@ -674,10 +683,11 @@ func TestSidebarPinnedViewportScrollingAndAutoScroll(t *testing.T) {
 func TestSidebarMouseClickFoldAndFocus(t *testing.T) {
 	repo, home, sessionUUID := setupSidebarTestRepo(t)
 	m := NewModel(TUIOptions{
-		Workspace: repo,
-		HomeDir:   home,
-		SessionID: sessionUUID,
-		NoColor:   true,
+		Workspace:    repo,
+		HomeDir:      home,
+		SessionID:    sessionUUID,
+		DisableUsage: true,
+		NoColor:      true,
 	})
 	next, _ := m.Update(tea.WindowSizeMsg{Width: 42, Height: 16})
 	m = next.(Model)
@@ -969,10 +979,11 @@ func TestSidebarTrackedZeroStatAlignment(t *testing.T) {
 func TestSidebarMouseClickOutsideWidthIgnored(t *testing.T) {
 	repo, home, sessionUUID := setupSidebarTestRepo(t)
 	m := NewModel(TUIOptions{
-		Workspace: repo,
-		HomeDir:   home,
-		SessionID: sessionUUID,
-		NoColor:   true,
+		Workspace:    repo,
+		HomeDir:      home,
+		SessionID:    sessionUUID,
+		DisableUsage: true,
+		NoColor:      true,
 	})
 	next, _ := m.Update(tea.WindowSizeMsg{Width: 42, Height: 16})
 	m = next.(Model)
@@ -1446,3 +1457,976 @@ func TestSidebarMouseMotionIsNoOp(t *testing.T) {
 		}
 	}
 }
+
+func ptrFloat(v float64) *float64 {
+	return &v
+}
+
+func TestSidebarUsageSectionCollapseKey6AndMouseAndFooter(t *testing.T) {
+	repo, home, sessionUUID := setupSidebarTestRepo(t)
+	m := NewModel(TUIOptions{
+		Workspace:    repo,
+		HomeDir:      home,
+		SessionID:    sessionUUID,
+		DisableUsage: true,
+		NoColor:      true,
+	})
+
+	if sectionCount != 6 {
+		t.Fatalf("sectionCount = %d, want 6", sectionCount)
+	}
+	if !strings.Contains(footerHintPlain, "1-6") {
+		t.Fatalf("footerHintPlain = %q, want 1-6", footerHintPlain)
+	}
+	view := m.View()
+	if !strings.Contains(view, "▾ AGY USAGE") {
+		t.Fatalf("expected expanded AGY USAGE section:\n%s", view)
+	}
+	if !strings.Contains(view, "1-6") {
+		t.Fatalf("expected footer hint 1-6 in view:\n%s", view)
+	}
+
+	// Keys 1..5 regression preserved
+	for i := 0; i < 5; i++ {
+		r := rune('1' + i)
+		m, _ = sendSidebarKey(t, m, sidebarKeyRune(r))
+		if m.cursor != i || !m.collapsed[i] {
+			t.Fatalf("after key %c: cursor=%d collapsed=%v", r, m.cursor, m.collapsed)
+		}
+		m, _ = sendSidebarKey(t, m, sidebarKeyRune(r))
+		if m.collapsed[i] {
+			t.Fatalf("after second key %c: expected expanded", r)
+		}
+	}
+
+	// Key 6 toggles secUsage
+	m, _ = sendSidebarKey(t, m, sidebarKeyRune('6'))
+	if m.cursor != secUsage || !m.collapsed[secUsage] {
+		t.Fatalf("after key 6: cursor=%d collapsed=%v", m.cursor, m.collapsed)
+	}
+	if !strings.Contains(m.View(), "▸ AGY USAGE") {
+		t.Fatalf("expected collapsed ▸ AGY USAGE:\n%s", m.View())
+	}
+	m, _ = sendSidebarKey(t, m, sidebarKeyRune('6'))
+	if m.collapsed[secUsage] {
+		t.Fatal("expected secUsage expanded on second key 6")
+	}
+
+	// Mouse click on AGY USAGE header collapses & focuses
+	next, _ := m.Update(tea.WindowSizeMsg{Width: 42, Height: 60})
+	m = next.(Model)
+	_, ranges := sidebarBodyLayout(t, m)
+	r := ranges[secUsage]
+	headerY := r.start + 1 + 1 // header line + top bar
+	m.cursor = secAgents
+	next, _ = m.Update(tea.MouseMsg{
+		X:      4,
+		Y:      headerY,
+		Button: tea.MouseButtonLeft,
+		Action: tea.MouseActionPress,
+	})
+	m = next.(Model)
+	if m.cursor != secUsage || !m.collapsed[secUsage] {
+		t.Fatalf("mouse click on AGY USAGE header: cursor=%d collapsed=%v", m.cursor, m.collapsed)
+	}
+}
+
+func TestSidebarUsageAsyncNonBlockingInitAndRefresh(t *testing.T) {
+	repo, home, sessionUUID := setupSidebarTestRepo(t)
+	now := time.Date(2026, 4, 20, 12, 0, 0, 0, time.UTC)
+
+	origUsageTickFn := usageTickFn
+	var scheduledUsageTicks []time.Duration
+	usageTickFn = func(d time.Duration, fn func(time.Time) tea.Msg) tea.Cmd {
+		scheduledUsageTicks = append(scheduledUsageTicks, d)
+		return func() tea.Msg {
+			return fn(now)
+		}
+	}
+	defer func() { usageTickFn = origUsageTickFn }()
+
+	fetcherCalls := 0
+	fetcher := func(ctx context.Context) UsageSection {
+		fetcherCalls++
+		return UsageSection{
+			Available: true,
+			Groups: []UsageGroup{
+				{
+					Name: "Claude",
+					Buckets: []UsageBucket{
+						{ID: "b1", Name: "5h", Window: "5h", RemainingFraction: ptrFloat(0.75), ResetTime: now.Add(2*time.Hour + 3*time.Minute)},
+					},
+				},
+			},
+			CreditsAvailable: true,
+			RemainingCredits: 125,
+			FetchedAt:        now,
+		}
+	}
+
+	// Default UsageInterval stays 0 (no automatic periodic timer in Init).
+	mDefault := NewModel(TUIOptions{Workspace: repo, HomeDir: home, SessionID: sessionUUID, UsageFetcher: fetcher})
+	if mDefault.opts.UsageInterval != 0 {
+		t.Fatalf("default UsageInterval = %v, want 0", mDefault.opts.UsageInterval)
+	}
+	defaultInit := mDefault.Init()
+	if defaultInit == nil {
+		t.Fatal("default Init() returned nil")
+	}
+	defaultBatch, ok := defaultInit().(tea.BatchMsg)
+	if !ok {
+		t.Fatalf("default Init()() returned %T, want tea.BatchMsg", defaultInit())
+	}
+	if len(defaultBatch) != 2 {
+		t.Fatalf("default Init() batch len = %d, want 2 (scheduleTick + usageStartMsg only)", len(defaultBatch))
+	}
+	if len(scheduledUsageTicks) != 0 {
+		t.Fatalf("default Init() must not schedule periodic usageTickMsg, got %v", scheduledUsageTicks)
+	}
+
+	// Explicit positive UsageInterval clamps to minUsageInterval (60s) and schedules usageTickMsg in Init.
+	mClamped := NewModel(TUIOptions{Workspace: repo, HomeDir: home, SessionID: sessionUUID, UsageInterval: 5 * time.Second, UsageFetcher: fetcher})
+	if mClamped.opts.UsageInterval != minUsageInterval || minUsageInterval != 60*time.Second {
+		t.Fatalf("clamped UsageInterval = %v, want minUsageInterval=%v (60s)", mClamped.opts.UsageInterval, minUsageInterval)
+	}
+	clampedInit := mClamped.Init()
+	clampedBatch, ok := clampedInit().(tea.BatchMsg)
+	if !ok || len(clampedBatch) != 3 {
+		t.Fatalf("explicit UsageInterval Init() batch = %T len=%d, want 3", clampedInit(), len(clampedBatch))
+	}
+	if len(scheduledUsageTicks) != 1 || scheduledUsageTicks[0] != 60*time.Second {
+		t.Fatalf("explicit UsageInterval Init() scheduled ticks = %v, want [60s]", scheduledUsageTicks)
+	}
+	scheduledUsageTicks = nil
+
+	m := NewModel(TUIOptions{
+		Workspace:    repo,
+		HomeDir:      home,
+		SessionID:    sessionUUID,
+		UsageFetcher: fetcher,
+		Now:          func() time.Time { return now },
+		NoColor:      true,
+	})
+
+	// NewModel must be non-blocking and never call UsageFetcher synchronously.
+	if fetcherCalls != 0 {
+		t.Fatalf("NewModel called UsageFetcher %d times, want 0", fetcherCalls)
+	}
+	if !m.snap.Usage.Loading {
+		t.Fatal("expected NewModel to set snap.Usage.Loading = true")
+	}
+	initView := m.View()
+	if !strings.Contains(initView, "loading…") || !strings.Contains(initView, "Fetching agy quota…") {
+		t.Fatalf("expected loading state in initial view:\n%s", initView)
+	}
+
+	// Init() returns a batch containing usageStartMsg{} and no periodic usage tick.
+	initCmd := m.Init()
+	if initCmd == nil {
+		t.Fatal("Init() returned nil")
+	}
+	batchMsg, ok := initCmd().(tea.BatchMsg)
+	if !ok {
+		t.Fatalf("Init()() returned %T, want tea.BatchMsg", initCmd())
+	}
+	if len(scheduledUsageTicks) != 0 {
+		t.Fatalf("Init() scheduled unexpected usage ticks: %v", scheduledUsageTicks)
+	}
+	var gotStart bool
+	for _, c := range batchMsg {
+		if c == nil {
+			continue
+		}
+		// Only invoke non-timer immediate cmd or check; note tea.Tick blocks until interval,
+		// so run with a short timeout to find usageStartMsg without waiting.
+		ch := make(chan tea.Msg, 1)
+		go func(cmd tea.Cmd) { ch <- cmd() }(c)
+		select {
+		case msg := <-ch:
+			if start, isStart := msg.(usageStartMsg); isStart {
+				gotStart = true
+				next, startCmd := m.Update(start)
+				m = next.(Model)
+				if !m.fetchingUsage || startCmd == nil {
+					t.Fatalf("usageStartMsg: fetchingUsage=%v startCmd=%v", m.fetchingUsage, startCmd)
+				}
+				uMsg := startCmd()
+				um, isUsage := uMsg.(usageMsg)
+				if !isUsage {
+					t.Fatalf("startCmd() returned %T, want usageMsg", uMsg)
+				}
+				next, _ = m.Update(um)
+				m = next.(Model)
+			}
+		case <-time.After(30 * time.Millisecond):
+		}
+	}
+	if !gotStart {
+		t.Fatal("Init() batch did not emit usageStartMsg")
+	}
+	if fetcherCalls != 1 {
+		t.Fatalf("fetcherCalls = %d, want 1", fetcherCalls)
+	}
+	if m.fetchingUsage || m.snap.Usage.Loading || !m.snap.Usage.Available {
+		t.Fatalf("unexpected state after usageMsg: fetchingUsage=%v usage=%+v", m.fetchingUsage, m.snap.Usage)
+	}
+	updatedView := m.View()
+	for _, want := range []string{"Claude", "75%", "2h3m", "AI credits", "125"} {
+		if !strings.Contains(updatedView, want) {
+			t.Fatalf("expected %q in updated view:\n%s", want, updatedView)
+		}
+	}
+}
+
+func TestSidebarFastSnapshotTickPreservesUsage(t *testing.T) {
+	repo, home, sessionUUID := setupSidebarTestRepo(t)
+	m := NewModel(TUIOptions{
+		Workspace: repo,
+		HomeDir:   home,
+		SessionID: sessionUUID,
+		NoColor:   true,
+	})
+	m.snap.Usage = UsageSection{
+		Available: true,
+		Groups: []UsageGroup{
+			{Name: "Gemini", Buckets: []UsageBucket{{Window: "5h", RemainingFraction: ptrFloat(0.6)}}},
+		},
+		CreditsAvailable: true,
+		RemainingCredits: 42,
+	}
+
+	next, _ := m.Update(tickMsg(time.Now()))
+	m = next.(Model)
+	next, _ = m.Update(snapshotMsg{
+		includedGitDiff: false,
+		snap:            Snapshot{ProjectName: "proj"},
+	})
+	m = next.(Model)
+
+	if !m.snap.Usage.Available || len(m.snap.Usage.Groups) != 1 || m.snap.Usage.RemainingCredits != 42 {
+		t.Fatalf("snapshotMsg wiped Usage: %+v", m.snap.Usage)
+	}
+}
+
+func TestSidebarUsageTickAndOverlapGuard(t *testing.T) {
+	origUsageTickFn := usageTickFn
+	var tickIntervals []time.Duration
+	usageTickFn = func(d time.Duration, fn func(time.Time) tea.Msg) tea.Cmd {
+		tickIntervals = append(tickIntervals, d)
+		return func() tea.Msg {
+			return fn(time.Now())
+		}
+	}
+	defer func() { usageTickFn = origUsageTickFn }()
+
+	var calls int
+	fetcher := func(ctx context.Context) UsageSection {
+		calls++
+		return UsageSection{Available: true}
+	}
+
+	m := Model{
+		opts: TUIOptions{
+			UsageInterval: 60 * time.Second,
+			UsageFetcher:  fetcher,
+			NoColor:       true,
+		},
+		width: defaultSidebarWidth,
+	}
+
+	// When not fetching, usageTickMsg triggers fetchUsageCmd + nextTick
+	next, cmd := m.Update(usageTickMsg(time.Now()))
+	m = next.(Model)
+	if !m.fetchingUsage || cmd == nil {
+		t.Fatalf("expected fetchingUsage=true and batch cmd on usageTickMsg, got fetching=%v cmd=%v", m.fetchingUsage, cmd)
+	}
+	batch, ok := cmd().(tea.BatchMsg)
+	if !ok || len(batch) != 2 {
+		t.Fatalf("expected 2-cmd batch on usageTickMsg, got %#v", cmd())
+	}
+
+	// When already fetching, usageTickMsg must NOT start an overlapping fetch
+	next, cmd = m.Update(usageTickMsg(time.Now()))
+	m = next.(Model)
+	if !m.fetchingUsage || cmd == nil {
+		t.Fatalf("expected fetchingUsage=true and single nextTick cmd")
+	}
+	tickRes := cmd()
+	if _, isBatch := tickRes.(tea.BatchMsg); isBatch {
+		t.Fatalf("expected single tick cmd (not batch) while fetchingUsage is true")
+	}
+	if _, isTick := tickRes.(usageTickMsg); !isTick {
+		t.Fatalf("expected single usageTickMsg while fetchingUsage is true, got %T", tickRes)
+	}
+
+	// When UsageInterval <= 0, usageTickMsg returns nil cmd
+	m.opts.UsageInterval = 0
+	m.fetchingUsage = false
+	next, cmd = m.Update(usageTickMsg(time.Now()))
+	m = next.(Model)
+	if cmd != nil || m.fetchingUsage {
+		t.Fatalf("expected no-op on usageTickMsg when UsageInterval=0, got cmd=%v fetching=%v", cmd, m.fetchingUsage)
+	}
+
+	// When DisableUsage is true, usageTickMsg returns nil cmd
+	m.opts.UsageInterval = 60 * time.Second
+	m.opts.DisableUsage = true
+	m.fetchingUsage = false
+	next, cmd = m.Update(usageTickMsg(time.Now()))
+	m = next.(Model)
+	if cmd != nil || m.fetchingUsage {
+		t.Fatalf("expected no-op on usageTickMsg when DisableUsage=true, got cmd=%v fetching=%v", cmd, m.fetchingUsage)
+	}
+
+	if len(tickIntervals) != 2 {
+		t.Fatalf("scheduled tick count = %d, want 2 (%v)", len(tickIntervals), tickIntervals)
+	}
+	for i, d := range tickIntervals {
+		if d != 60*time.Second {
+			t.Fatalf("tickIntervals[%d] = %v, want 60s", i, d)
+		}
+	}
+}
+
+func TestSidebarUsageAuthCircuitBreaker(t *testing.T) {
+	origUsageTickFn := usageTickFn
+	var tickCount int
+	usageTickFn = func(d time.Duration, fn func(time.Time) tea.Msg) tea.Cmd {
+		tickCount++
+		return func() tea.Msg {
+			return fn(time.Now())
+		}
+	}
+	defer func() { usageTickFn = origUsageTickFn }()
+
+	repo, home, sessionUUID := setupSidebarTestRepo(t)
+	var fetcherCalls int
+	fetcher := func(ctx context.Context) UsageSection {
+		fetcherCalls++
+		return UsageSection{
+			Available: true,
+			Groups: []UsageGroup{
+				{Name: "Gemini", Buckets: []UsageBucket{{Window: "5h", RemainingFraction: ptrFloat(0.9)}}},
+			},
+		}
+	}
+
+	m := NewModel(TUIOptions{
+		Workspace:     repo,
+		HomeDir:       home,
+		SessionID:     sessionUUID,
+		UsageInterval: 60 * time.Second,
+		UsageFetcher:  fetcher,
+		NoColor:       true,
+	})
+
+	// AuthRequired usageMsg trips the circuit breaker.
+	m.fetchingUsage = true
+	next, _ := m.Update(usageMsg{usage: UsageSection{
+		Available:    false,
+		Error:        "agy sign-in required (press r)",
+		AuthRequired: true,
+	}})
+	m = next.(Model)
+
+	if !m.usageAuthPaused || m.fetchingUsage {
+		t.Fatalf("expected usageAuthPaused=true and fetchingUsage=false, got paused=%v fetching=%v", m.usageAuthPaused, m.fetchingUsage)
+	}
+	if !m.snap.Usage.AuthRequired || m.snap.Usage.Error != "agy sign-in required (press r)" {
+		t.Fatalf("unexpected snap.Usage after auth error: %+v", m.snap.Usage)
+	}
+
+	// Subsequent usageTickMsg becomes a complete no-op while paused.
+	next, tickCmd := m.Update(usageTickMsg(time.Now()))
+	m = next.(Model)
+	if tickCmd != nil || m.fetchingUsage || tickCount != 0 {
+		t.Fatalf("expected usageTickMsg no-op while usageAuthPaused, got cmd=%v fetching=%v tickCount=%d", tickCmd, m.fetchingUsage, tickCount)
+	}
+
+	// Pressing 'r' clears usageAuthPaused and retries once.
+	m, rCmd := sendSidebarKey(t, m, sidebarKeyRune('r'))
+	if m.usageAuthPaused {
+		t.Fatal("expected pressing 'r' to clear usageAuthPaused")
+	}
+	if !m.fetchingUsage || rCmd == nil {
+		t.Fatalf("expected pressing 'r' to start fetch, got fetching=%v cmd=%v", m.fetchingUsage, rCmd)
+	}
+	batch, ok := rCmd().(tea.BatchMsg)
+	if !ok || len(batch) != 2 {
+		t.Fatalf("expected 2-cmd batch on 'r', got %T", rCmd())
+	}
+	var gotUsageMsg usageMsg
+	var foundUsage bool
+	for _, c := range batch {
+		msg := c()
+		if um, ok := msg.(usageMsg); ok {
+			gotUsageMsg = um
+			foundUsage = true
+		}
+	}
+	if !foundUsage || fetcherCalls != 1 {
+		t.Fatalf("expected 1 usage fetch from 'r' retry, foundUsage=%v fetcherCalls=%d", foundUsage, fetcherCalls)
+	}
+
+	// Successful retry keeps usageAuthPaused=false and clears snap.Usage.AuthRequired.
+	next, _ = m.Update(gotUsageMsg)
+	m = next.(Model)
+	if m.usageAuthPaused || m.snap.Usage.AuthRequired || !m.snap.Usage.Available {
+		t.Fatalf("expected cleared auth pause after successful retry: paused=%v usage=%+v", m.usageAuthPaused, m.snap.Usage)
+	}
+
+	// Stale-on-error mode also propagates AuthRequired=true and pauses ticks.
+	m.fetchingUsage = true
+	next, _ = m.Update(usageMsg{usage: UsageSection{
+		Available:    false,
+		Error:        "agy sign-in required (press r)",
+		AuthRequired: true,
+	}})
+	m = next.(Model)
+	if !m.usageAuthPaused || !m.snap.Usage.Available || !m.snap.Usage.AuthRequired {
+		t.Fatalf("expected stale-on-error to preserve Available and propagate AuthRequired=true, got paused=%v usage=%+v", m.usageAuthPaused, m.snap.Usage)
+	}
+	next, tickCmd = m.Update(usageTickMsg(time.Now()))
+	m = next.(Model)
+	if tickCmd != nil || m.fetchingUsage {
+		t.Fatalf("expected usageTickMsg no-op in stale auth-paused mode, got cmd=%v fetching=%v", tickCmd, m.fetchingUsage)
+	}
+}
+
+func TestSidebarUsageAuthRecoveryResumesUsageTick(t *testing.T) {
+	origUsageTickFn := usageTickFn
+	var scheduledIntervals []time.Duration
+	usageTickFn = func(d time.Duration, fn func(time.Time) tea.Msg) tea.Cmd {
+		scheduledIntervals = append(scheduledIntervals, d)
+		return func() tea.Msg {
+			return fn(time.Now())
+		}
+	}
+	defer func() { usageTickFn = origUsageTickFn }()
+
+	repo, home, sessionUUID := setupSidebarTestRepo(t)
+	fetcher := func(ctx context.Context) UsageSection {
+		return UsageSection{
+			Available: true,
+			Groups: []UsageGroup{
+				{Name: "Gemini", Buckets: []UsageBucket{{Window: "5h", RemainingFraction: ptrFloat(0.8)}}},
+			},
+		}
+	}
+
+	// Explicit UsageInterval: dropping usageTickMsg under auth pause sets usageTickStopped,
+	// and a subsequent successful usageMsg after 'r' resumes scheduleUsageTick.
+	m := NewModel(TUIOptions{
+		Workspace:     repo,
+		HomeDir:       home,
+		SessionID:     sessionUUID,
+		UsageInterval: 60 * time.Second,
+		UsageFetcher:  fetcher,
+		NoColor:       true,
+	})
+
+	// 1. AuthRequired pauses polling.
+	m.fetchingUsage = true
+	next, cmd := m.Update(usageMsg{usage: UsageSection{
+		Available:    false,
+		Error:        "agy sign-in required (press r)",
+		AuthRequired: true,
+	}})
+	m = next.(Model)
+	if cmd != nil || !m.usageAuthPaused || m.usageTickStopped {
+		t.Fatalf("after AuthRequired: cmd=%v paused=%v stopped=%v", cmd, m.usageAuthPaused, m.usageTickStopped)
+	}
+
+	// 2. usageTickMsg arrives while paused -> drops timer chain and sets usageTickStopped.
+	next, cmd = m.Update(usageTickMsg(time.Now()))
+	m = next.(Model)
+	if cmd != nil || !m.usageTickStopped || len(scheduledIntervals) != 0 {
+		t.Fatalf("after dropped usageTickMsg: cmd=%v stopped=%v intervals=%v", cmd, m.usageTickStopped, scheduledIntervals)
+	}
+
+	// 3. Pressing 'r' clears pause and starts fetch; successful usageMsg resumes scheduleUsageTick.
+	m, rCmd := sendSidebarKey(t, m, sidebarKeyRune('r'))
+	if m.usageAuthPaused || !m.fetchingUsage || rCmd == nil {
+		t.Fatalf("after 'r': paused=%v fetching=%v cmd=%v", m.usageAuthPaused, m.fetchingUsage, rCmd)
+	}
+	batch, ok := rCmd().(tea.BatchMsg)
+	if !ok {
+		t.Fatalf("expected tea.BatchMsg from 'r', got %T", rCmd())
+	}
+	var gotUsageMsg usageMsg
+	var found bool
+	for _, c := range batch {
+		if um, isUsage := c().(usageMsg); isUsage {
+			gotUsageMsg = um
+			found = true
+		}
+	}
+	if !found || !gotUsageMsg.usage.Available {
+		t.Fatalf("expected successful usageMsg from 'r', found=%v msg=%+v", found, gotUsageMsg)
+	}
+
+	next, resumeCmd := m.Update(gotUsageMsg)
+	m = next.(Model)
+	if m.usageTickStopped || m.usageAuthPaused {
+		t.Fatalf("expected usageTickStopped=false and usageAuthPaused=false after recovery, got stopped=%v paused=%v", m.usageTickStopped, m.usageAuthPaused)
+	}
+	if resumeCmd == nil {
+		t.Fatal("expected non-nil rescheduled scheduleUsageTick cmd after recovery")
+	}
+	if len(scheduledIntervals) != 1 || scheduledIntervals[0] != 60*time.Second {
+		t.Fatalf("scheduledIntervals = %v, want [60s]", scheduledIntervals)
+	}
+	if _, isTick := resumeCmd().(usageTickMsg); !isTick {
+		t.Fatalf("expected resumed cmd to emit usageTickMsg, got %T", resumeCmd())
+	}
+
+	// Default UsageInterval == 0 still returns nil (zero periodic polling by default).
+	scheduledIntervals = nil
+	mZero := NewModel(TUIOptions{
+		Workspace:    repo,
+		HomeDir:      home,
+		SessionID:    sessionUUID,
+		UsageFetcher: fetcher,
+		NoColor:      true,
+	})
+	mZero.usageAuthPaused = true
+	next, cmd = mZero.Update(usageTickMsg(time.Now()))
+	mZero = next.(Model)
+	if cmd != nil || mZero.usageTickStopped {
+		t.Fatalf("UsageInterval=0 usageTickMsg: cmd=%v stopped=%v", cmd, mZero.usageTickStopped)
+	}
+	mZero.fetchingUsage = true
+	next, cmd = mZero.Update(usageMsg{usage: UsageSection{Available: true}})
+	mZero = next.(Model)
+	if cmd != nil || len(scheduledIntervals) != 0 {
+		t.Fatalf("UsageInterval=0 recovery must return nil cmd and schedule no ticks, got cmd=%v intervals=%v", cmd, scheduledIntervals)
+	}
+}
+
+func TestSidebarKeyRRefreshesSnapshotAndUsageWithGuard(t *testing.T) {
+	repo, home, sessionUUID := setupSidebarTestRepo(t)
+	fetcher := func(ctx context.Context) UsageSection {
+		return UsageSection{Available: true}
+	}
+	m := NewModel(TUIOptions{
+		Workspace:    repo,
+		HomeDir:      home,
+		SessionID:    sessionUUID,
+		UsageFetcher: fetcher,
+		NoColor:      true,
+	})
+
+	// Both idle -> 'r' triggers batch of collectCmd + fetchUsageCmd
+	m, cmd := sendSidebarKey(t, m, sidebarKeyRune('r'))
+	if !m.collecting || !m.fetchingUsage || cmd == nil {
+		t.Fatalf("expected both collecting and fetchingUsage true, got collecting=%v fetching=%v cmd=%v", m.collecting, m.fetchingUsage, cmd)
+	}
+	batch, ok := cmd().(tea.BatchMsg)
+	if !ok || len(batch) != 2 {
+		t.Fatalf("expected 2-cmd batch on 'r', got %T", cmd())
+	}
+
+	// If fetchingUsage is still true, 'r' only runs collectCmd
+	m.collecting = false
+	m, cmd = sendSidebarKey(t, m, sidebarKeyRune('r'))
+	if !m.collecting || !m.fetchingUsage || cmd == nil {
+		t.Fatalf("expected collecting=true while fetchingUsage guarded")
+	}
+	if _, isSnap := cmd().(snapshotMsg); !isSnap {
+		t.Fatalf("expected single snapshotMsg cmd when fetchingUsage already in progress")
+	}
+}
+
+func TestSidebarUsageStaleOnError(t *testing.T) {
+	now := time.Date(2026, 4, 20, 12, 0, 0, 0, time.UTC)
+	m := Model{
+		opts:          TUIOptions{NoColor: true, Now: func() time.Time { return now }},
+		width:         44,
+		fetchingUsage: true,
+		snap: Snapshot{
+			ProjectName: "proj",
+			Usage: UsageSection{
+				Available: true,
+				Groups: []UsageGroup{
+					{Name: "Gemini", Buckets: []UsageBucket{{Window: "5h", RemainingFraction: ptrFloat(0.8)}}},
+				},
+				CreditsAvailable: true,
+				RemainingCredits: 50,
+				FetchedAt:        now.Add(-time.Minute),
+			},
+		},
+	}
+
+	next, _ := m.Update(usageMsg{usage: UsageSection{
+		Available: false,
+		Error:     "network timeout\x1b[31m",
+	}})
+	m = next.(Model)
+
+	if m.fetchingUsage || !m.snap.Usage.Available || m.snap.Usage.Loading {
+		t.Fatalf("unexpected stale state: fetching=%v usage=%+v", m.fetchingUsage, m.snap.Usage)
+	}
+	if len(m.snap.Usage.Groups) != 1 || m.snap.Usage.RemainingCredits != 50 {
+		t.Fatalf("expected cached groups and credits preserved: %+v", m.snap.Usage)
+	}
+	view := m.View()
+	if strings.Contains(view, "\x1b[") {
+		t.Fatalf("leaked ANSI escape in NoColor stale view:\n%q", view)
+	}
+	for _, want := range []string{"Gemini", "80%", "50", "! stale: network timeout"} {
+		if !strings.Contains(view, want) {
+			t.Fatalf("expected %q in stale view:\n%s", want, view)
+		}
+	}
+}
+
+func TestSidebarUsageRenderingModesCountdownsCreditsAndWidths(t *testing.T) {
+	now := time.Date(2026, 4, 20, 12, 0, 0, 0, time.UTC)
+
+	t.Run("disabled_and_error_and_na_states", func(t *testing.T) {
+		mOff := Model{opts: TUIOptions{DisableUsage: true, NoColor: true}, width: 40}
+		if v := mOff.View(); !strings.Contains(v, "off") || !strings.Contains(v, "Disabled (--no-usage)") {
+			t.Fatalf("unexpected disabled view:\n%s", v)
+		}
+
+		mErr := Model{opts: TUIOptions{NoColor: true}, width: 40, snap: Snapshot{Usage: UsageSection{Error: "API key mode"}}}
+		if v := mErr.View(); !strings.Contains(v, "err") || !strings.Contains(v, "API key mode") {
+			t.Fatalf("unexpected error view:\n%s", v)
+		}
+
+		mNA := Model{opts: TUIOptions{NoColor: true}, width: 40}
+		if v := mNA.View(); !strings.Contains(v, "n/a") || !strings.Contains(v, "No account quota data") {
+			t.Fatalf("unexpected n/a view:\n%s", v)
+		}
+	})
+
+	t.Run("countdown_formats_epoch_disabled_and_credits", func(t *testing.T) {
+		cases := []struct {
+			reset time.Time
+			want  string
+		}{
+			{time.Time{}, ""},
+			{time.Unix(0, 0), ""},
+			{now.Add(-5 * time.Second), "now"},
+			{now.Add(30 * time.Second), "<1m"},
+			{now.Add(45 * time.Minute), "45m"},
+			{now.Add(2*time.Hour + 3*time.Minute), "2h3m"},
+			{now.Add(6*24*time.Hour + 13*time.Hour), "6d13h"},
+		}
+		for _, tc := range cases {
+			if got := formatResetCountdown(tc.reset, now); got != tc.want {
+				t.Fatalf("formatResetCountdown(%v) = %q, want %q", tc.reset, got, tc.want)
+			}
+		}
+
+		m := Model{
+			opts:  TUIOptions{NoColor: true, Now: func() time.Time { return now }},
+			width: 44,
+			snap: Snapshot{
+				ProjectName: "proj",
+				Usage: UsageSection{
+					Available: true,
+					Groups: []UsageGroup{
+						{
+							Name: "Claude",
+							Buckets: []UsageBucket{
+								{Window: "weekly", RemainingFraction: ptrFloat(0.15), ResetTime: now.Add(6*24*time.Hour + 13*time.Hour)},
+								{Window: "5h", RemainingFraction: ptrFloat(0.65), ResetTime: now.Add(2*time.Hour + 3*time.Minute)},
+								{Window: "daily", RemainingFraction: ptrFloat(0.90), ResetTime: time.Unix(0, 0)},
+								{Window: "extra", Disabled: true},
+							},
+						},
+					},
+					CreditsAvailable: true,
+					RemainingCredits: 12.50,
+				},
+			},
+		}
+		v := m.View()
+		for _, want := range []string{"15%", "wk", "6d13h", "5h", "2h3m", "1d", "90%", "extra  disabled", "AI credits", "12.5"} {
+			if !strings.Contains(v, want) {
+				t.Fatalf("expected %q in view:\n%s", want, v)
+			}
+		}
+		// Epoch reset time on 1d bucket must omit countdown separator
+		for _, line := range strings.Split(v, "\n") {
+			if strings.Contains(line, "1d") && strings.Contains(line, "·") {
+				t.Fatalf("epoch reset time should omit countdown on line: %q", line)
+			}
+		}
+
+		// Zero AI credits must be hidden
+		m.snap.Usage.RemainingCredits = 0
+		if v2 := m.View(); strings.Contains(v2, "AI credits") {
+			t.Fatalf("expected zero AI credits to be hidden:\n%s", v2)
+		}
+	})
+
+	t.Run("narrow_28_and_wide_120_width_bounds_and_color", func(t *testing.T) {
+		for _, noColor := range []bool{true, false} {
+			for _, w := range []int{28, 40, 42, 120} {
+				m := Model{
+					opts:  TUIOptions{NoColor: noColor, Now: func() time.Time { return now }},
+					width: w,
+					snap: Snapshot{
+						ProjectName: "proj",
+						Branch:      "feat/usage",
+						Usage: UsageSection{
+							Available: true,
+							Groups: []UsageGroup{
+								{
+									Name: "VeryLongModelQuotaGroupNameForBoundsCheck",
+									Buckets: []UsageBucket{
+										{Window: "weekly", RemainingFraction: ptrFloat(0.85), ResetTime: now.Add(6*24*time.Hour + 13*time.Hour)},
+										{Window: "5h", RemainingFraction: ptrFloat(0.35), ResetTime: now.Add(45 * time.Minute)},
+										{Window: "daily", RemainingFraction: ptrFloat(0.10), ResetTime: now.Add(20 * time.Second)},
+									},
+								},
+							},
+							CreditsAvailable: true,
+							RemainingCredits: 125,
+							Error:            "stale warning",
+						},
+					},
+				}
+				v := m.View()
+				if noColor && strings.Contains(v, "\x1b[") {
+					t.Fatalf("width=%d NoColor emitted ANSI escapes:\n%q", w, v)
+				}
+				if strings.Contains(v, "█") || strings.Contains(v, "░") {
+					t.Fatalf("noColor=%v width=%d emitted legacy block glyphs █/░:\n%s", noColor, w, v)
+				}
+				for i, line := range strings.Split(strings.TrimSuffix(v, "\n"), "\n") {
+					lw := lipgloss.Width(line)
+					if lw > w {
+						t.Fatalf("noColor=%v width=%d line %d exceeds width (%d > %d): %q", noColor, w, i, lw, w, line)
+					}
+					if strings.Contains(line, "│") || strings.Contains(line, "╭") || strings.Contains(line, "╰") {
+						if lw != w {
+							t.Fatalf("noColor=%v width=%d boxed line %d misaligned (%d != %d): %q", noColor, w, i, lw, w, line)
+						}
+						if noColor && strings.HasPrefix(line, "│") && !strings.HasSuffix(line, "│") {
+							t.Fatalf("width=%d NoColor line %d missing aligned right border: %q", w, i, line)
+						}
+					}
+				}
+			}
+		}
+	})
+
+	t.Run("style_a_full_width_aligned_line_bars", func(t *testing.T) {
+		m := Model{
+			opts:  TUIOptions{NoColor: true, Now: func() time.Time { return now }},
+			width: 42,
+			snap: Snapshot{
+				ProjectName: "proj",
+				Branch:      "main",
+				Usage: UsageSection{
+					Available: true,
+					Groups: []UsageGroup{
+						{
+							Name: "Gemini Models",
+							Buckets: []UsageBucket{
+								{Window: "weekly", RemainingFraction: ptrFloat(0.98), ResetTime: now.Add(6*24*time.Hour + 12*time.Hour)},
+								{Window: "5h", RemainingFraction: ptrFloat(1.00), ResetTime: time.Time{}},
+							},
+						},
+						{
+							Name: "Claude",
+							Buckets: []UsageBucket{
+								{Window: "5h", RemainingFraction: ptrFloat(0.50), ResetTime: now.Add(1*time.Hour + 5*time.Minute)},
+							},
+						},
+					},
+				},
+			},
+		}
+
+		sect := m.renderUsageSection(42, 38)
+		if strings.Contains(sect, "█") || strings.Contains(sect, "░") {
+			t.Fatalf("expected Style A ━/─ bars, not █/░:\n%s", sect)
+		}
+
+		var bucketRows []string
+		for _, line := range strings.Split(sect, "\n") {
+			if strings.Contains(line, "  wk ") || strings.Contains(line, "  5h ") {
+				bucketRows = append(bucketRows, line)
+			}
+		}
+		if len(bucketRows) != 3 {
+			t.Fatalf("expected 3 active bucket rows, got %d:\n%s", len(bucketRows), sect)
+		}
+
+		for i, row := range bucketRows {
+			if lw := lipgloss.Width(row); lw != 42 {
+				t.Fatalf("row %d width = %d, want 42: %q", i, lw, row)
+			}
+			filledCount := strings.Count(row, "━")
+			emptyCount := strings.Count(row, "─")
+			totalBar := filledCount + emptyCount
+			if totalBar != 20 {
+				t.Fatalf("row %d bar width = %d (filled=%d, empty=%d), want 20: %q", i, totalBar, filledCount, emptyCount, row)
+			}
+			barStart := strings.IndexAny(row, "━─")
+			if barStart < 0 {
+				t.Fatalf("row %d missing ━/─ bar: %q", i, row)
+			}
+			if i == 0 && barStart != strings.IndexAny(bucketRows[0], "━─") {
+				t.Fatalf("unexpected barStart mismatch")
+			}
+			if barStart != strings.IndexAny(bucketRows[0], "━─") {
+				t.Fatalf("row %d bar start byte offset %d != row 0 (%d): %q vs %q", i, barStart, strings.IndexAny(bucketRows[0], "━─"), row, bucketRows[0])
+			}
+		}
+
+		// Verify mixed filled/empty glyphs on the 50% row
+		if strings.Count(bucketRows[2], "━") != 10 || strings.Count(bucketRows[2], "─") != 10 {
+			t.Fatalf("expected 10 filled (━) and 10 empty (─) cells for 50%% at barW=20, got %q", bucketRows[2])
+		}
+
+		// Verify mixed label lengths still align bar start and end columns.
+		mMixed := Model{
+			opts:  TUIOptions{NoColor: true, Now: func() time.Time { return now }},
+			width: 42,
+			snap: Snapshot{
+				Usage: UsageSection{
+					Available: true,
+					Groups: []UsageGroup{
+						{
+							Name: "Mixed",
+							Buckets: []UsageBucket{
+								{Window: "wk", RemainingFraction: ptrFloat(0.75), ResetTime: now.Add(2 * time.Hour)},
+								{Window: "custom", RemainingFraction: ptrFloat(0.25)},
+							},
+						},
+					},
+				},
+			},
+		}
+		sectMixed := mMixed.renderUsageSection(42, 38)
+		var wkRow, customRow string
+		for _, line := range strings.Split(sectMixed, "\n") {
+			if strings.Contains(line, "  wk ") {
+				wkRow = line
+			}
+			if strings.Contains(line, "  custom ") {
+				customRow = line
+			}
+		}
+		if wkRow == "" || customRow == "" {
+			t.Fatalf("expected both wk and custom rows:\n%s", sectMixed)
+		}
+		barStartRune := func(line string) int {
+			idx := strings.IndexAny(line, "━─")
+			if idx < 0 {
+				return -1
+			}
+			return lipgloss.Width(line[:idx])
+		}
+		barEndRune := func(line string) int {
+			idx := strings.LastIndexAny(line, "━─")
+			if idx < 0 {
+				return -1
+			}
+			// Advance past the 3-byte UTF-8 box drawing rune.
+			return lipgloss.Width(line[:idx+len("━")])
+		}
+		if barStartRune(wkRow) != barStartRune(customRow) {
+			t.Fatalf("bar start columns differ: wk=%d custom=%d\n%s", barStartRune(wkRow), barStartRune(customRow), sectMixed)
+		}
+		if barEndRune(wkRow) != barEndRune(customRow) {
+			t.Fatalf("bar end columns differ: wk=%d custom=%d\n%s", barEndRune(wkRow), barEndRune(customRow), sectMixed)
+		}
+
+		// Narrow width + extremely long custom label triggers clean fallback without bar.
+		mNarrowLong := Model{
+			opts:  TUIOptions{NoColor: true, Now: func() time.Time { return now }},
+			width: 28,
+			snap: Snapshot{
+				Usage: UsageSection{
+					Available: true,
+					Groups: []UsageGroup{
+						{
+							Name: "Quota",
+							Buckets: []UsageBucket{
+								{Window: "very-long-custom-window-label", RemainingFraction: ptrFloat(0.80), ResetTime: now.Add(2 * time.Hour)},
+							},
+						},
+					},
+				},
+			},
+		}
+		for _, noColor := range []bool{true, false} {
+			mNarrowLong.opts.NoColor = noColor
+			v := mNarrowLong.renderUsageSection(28, 24)
+			if strings.Contains(v, "━") {
+				t.Fatalf("noColor=%v expected bar fallback when sharedBarW < 4:\n%s", noColor, v)
+			}
+			for i, line := range strings.Split(v, "\n") {
+				if lw := lipgloss.Width(line); lw != 28 {
+					t.Fatalf("noColor=%v fallback line %d width = %d, want 28: %q", noColor, i, lw, line)
+				}
+			}
+		}
+	})
+}
+
+func TestSidebarUsageFetchCanceledWithProgramContext(t *testing.T) {
+	parentCtx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	started := make(chan struct{})
+	fetcherCanceled := make(chan struct{})
+
+	m := NewModel(TUIOptions{
+		Workspace: t.TempDir(),
+		HomeDir:   t.TempDir(),
+		Context:   parentCtx,
+		NoColor:   true,
+		UsageFetcher: func(ctx context.Context) UsageSection {
+			close(started)
+			<-ctx.Done()
+			close(fetcherCanceled)
+			return UsageSection{Error: ctx.Err().Error()}
+		},
+	})
+
+	next, cmd := m.Update(usageStartMsg{})
+	m = next.(Model)
+	if !m.fetchingUsage || cmd == nil {
+		t.Fatalf("expected fetchingUsage=true and non-nil cmd, got fetching=%v cmd=%v", m.fetchingUsage, cmd)
+	}
+
+	done := make(chan tea.Msg, 1)
+	go func() {
+		done <- cmd()
+	}()
+
+	select {
+	case <-started:
+	case <-time.After(500 * time.Millisecond):
+		t.Fatal("timed out waiting for UsageFetcher to start")
+	}
+
+	cancel()
+
+	select {
+	case <-fetcherCanceled:
+	case <-time.After(500 * time.Millisecond):
+		t.Fatal("canceling TUIOptions.Context did not cancel UsageFetcher context")
+	}
+
+	select {
+	case msg := <-done:
+		um, ok := msg.(usageMsg)
+		if !ok {
+			t.Fatalf("cmd() returned %T, want usageMsg", msg)
+		}
+		if um.usage.Loading {
+			t.Fatal("expected usageMsg.usage.Loading = false")
+		}
+	case <-time.After(500 * time.Millisecond):
+		t.Fatal("timed out waiting for fetchUsageCmd to return after cancel")
+	}
+}
+

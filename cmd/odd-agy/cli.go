@@ -34,9 +34,10 @@ const (
 )
 
 var (
-	runTUI         = tui.Run
-	runSidebarTUI  = sidebar.Run
-	lookPath       = exec.LookPath
+	runTUI            = tui.Run
+	runSidebarTUI     = sidebar.Run
+	fetchSidebarUsage = sidebar.DefaultFetchAgyUsage
+	lookPath          = exec.LookPath
 	runExternalCmd = func(dir string, stdin io.Reader, stdout, stderr io.Writer, name string, args ...string) int {
 		cmd := exec.Command(name, args...)
 		cmd.Dir = dir
@@ -1281,6 +1282,9 @@ func runSidebar(args []string, stdout, stderr io.Writer, cwd string) int {
 		case "--no-color":
 			opts.NoColor = true
 			continue
+		case "--no-usage":
+			opts.DisableUsage = true
+			continue
 		}
 		if val, nextIdx, matched, err := parseValueFlag(args, i, "--session"); matched {
 			if err != nil {
@@ -1332,10 +1336,16 @@ func runSidebar(args []string, stdout, stderr io.Writer, cwd string) int {
 		return exitUsage
 	}
 
+	if !opts.DisableUsage {
+		opts.UsageFetcher = fetchSidebarUsage
+	}
+
 	if jsonMode {
 		snap := sidebar.Collect(cwd, sidebar.CollectOptions{
 			SessionID:      opts.SessionID,
 			IncludeGitDiff: true,
+			IncludeUsage:   !opts.DisableUsage,
+			UsageFetcher:   opts.UsageFetcher,
 		})
 		enc := json.NewEncoder(stdout)
 		enc.SetIndent("", "  ")
@@ -1412,7 +1422,7 @@ Commands:
                                             Sync model pricing catalog into odd-agy-prices.json (preserves user overrides)
   statusline check-price <model>            Inspect exact pricing tariff resolution for a model name or ID
   statusline [--title] [--no-color]         Render compact statusline (or plain-text window title) from agy stdin JSON
-  sidebar [--session=<uuid>] [--interval=<dur>] [--once] [--json] [--width=<n>] [--no-color]
+  sidebar [--session=<uuid>] [--interval=<dur>] [--once] [--json] [--width=<n>] [--no-color] [--no-usage]
                                             Launch live Bubbletea workspace sidebar TUI (or render single frame / JSON)
   upstream check [--lock=...] [--source-dir=...] [--ref=...]
                                             Check tracked Gentle Shell/AI upstream drift
