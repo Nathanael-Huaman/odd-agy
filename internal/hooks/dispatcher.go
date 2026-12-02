@@ -10,6 +10,7 @@ import (
 	"path/filepath"
 	"sort"
 	"strings"
+	"time"
 
 	"github.com/Nathanael-Huaman/odd-agy/internal/config"
 	"github.com/Nathanael-Huaman/odd-agy/internal/todo"
@@ -169,9 +170,20 @@ func handlePostToolUse(in PostToolUseInput) (PostToolUseOutput, error) {
 		}
 	}
 
+	var isConsentAsk bool
+	var consentAskLineages []string
+	if toolName == "ask_question" && !errored {
+		isConsentAsk, consentAskLineages = extractConsentAskQuestion(in.ToolCall.Args)
+	}
+
 	if _, err := updateHookState(workspace, func(st *HookState) error {
 		if isMutating && !errored {
 			st.DirtyMutations = true
+		}
+		if isConsentAsk {
+			st.LastConsentAskAt = time.Now().UTC().Format(time.RFC3339Nano)
+			st.LastConsentAskLineages = consentAskLineages
+			st.LastConsentAskConversationID = strings.TrimSpace(in.ConversationID)
 		}
 		if toolName == "invoke_subagent" {
 			key := admissionKey(in.ConversationID, in.StepIdx)
@@ -408,4 +420,110 @@ func computeTodoReminderHash(openTasks []todo.Task) string {
 	raw, _ := json.Marshal(sorted)
 	sum := sha256.Sum256(raw)
 	return hex.EncodeToString(sum[:])
+}
+
+func extractConsentAskQuestion(args map[string]any) (bool, []string) {
+	rawQuestions, ok := lookupArg(args, "questions")
+	if !ok || rawQuestions == nil {
+		return false, nil
+	}
+
+	var questionMaps []map[string]any
+	switch qs := rawQuestions.(type) {
+	case []any:
+		for _, item := range qs {
+			if m, ok := item.(map[string]any); ok {
+				questionMaps = append(questionMaps, m)
+			}
+		}
+	case []map[string]any:
+		questionMaps = qs
+	default:
+		return false, nil
+	}
+
+	isConsentAsk := false
+	var lineages []string
+	seen := make(map[string]bool)
+
+	for _, qMap := range questionMaps {
+		opts := extractStringSliceArg(qMap, "options")
+		if !hasGrantedAndDeclinedOptions(opts) {
+			continue
+		}
+		isConsentAsk = true
+		qText := getStringArg(qMap, "question")
+		for _, match := range reReviewLineageID.FindAllString(qText, -1) {
+			if !seen[match] {
+				seen[match] = true
+				lineages = append(lineages, match)
+			}
+		}
+	}
+
+	return isConsentAsk, lineages
+}
+
+func extractStringSliceArg(m map[string]any, key string) []string {
+	raw, ok := lookupArg(m, key)
+	if !ok || raw == nil {
+		return nil
+	}
+	switch v := raw.(type) {
+	case []string:
+		return v
+	case []any:
+		out := make([]string, 0, len(v))
+		for _, item := range v {
+			switch it := item.(type) {
+			case string:
+				out = append(out, it)
+			case map[string]any:
+				if label, ok := extractOptionLabel(it); ok {
+					out = append(out, label)
+				}
+			}
+		}
+		return out
+	case []map[string]any:
+		out := make([]string, 0, len(v))
+		for _, item := range v {
+			if label, ok := extractOptionLabel(item); ok {
+				out = append(out, label)
+			}
+		}
+		return out
+	default:
+		return nil
+	}
+}
+
+func extractOptionLabel(m map[string]any) (string, bool) {
+	for _, key := range []string{"label", "value", "text", "Label", "Value", "Text"} {
+		if raw, exists := m[key]; exists {
+			if s, ok := raw.(string); ok && strings.TrimSpace(s) != "" {
+				return s, true
+			}
+		}
+	}
+	return "", false
+}
+
+func hasGrantedAndDeclinedOptions(opts []string) bool {
+	hasGranted := false
+	hasDeclined := false
+	bothInOne := 0
+	for _, opt := range opts {
+		low := strings.ToLower(opt)
+		g := strings.Contains(low, "granted")
+		d := strings.Contains(low, "declined")
+		if g && d {
+			bothInOne++
+		} else if g {
+			hasGranted = true
+		} else if d {
+			hasDeclined = true
+		}
+	}
+	return (hasGranted && hasDeclined) || (bothInOne >= 1 && (hasGranted || hasDeclined || bothInOne >= 2))
 }

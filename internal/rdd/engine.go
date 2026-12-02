@@ -278,7 +278,7 @@ func (e *Engine) Start(req StartRequest) (StartResult, error) {
 		ManifestSHA256:  manifest.ManifestSHA256,
 		CandidateDigest: snap.CandidateDigest,
 		ConsentRequired: true,
-		ConsentPrompt:   fmt.Sprintf("Review lineage %s frozen (%d files, sha256=%s). Answer consent with \"granted\" or \"declined\".", lineageID, len(manifest.Files), manifest.ManifestSHA256),
+		ConsentPrompt:   fmt.Sprintf("Review lineage %s frozen (%d files, sha256=%s). Explain the risk tier, trigger reason, lenses/forecast, and granted vs declined effect to the human, ask via ask_question with choices \"granted\" and \"declined\", then call odd_review_consent with their literal answer and consentBinding.", lineageID, len(manifest.Files), manifest.ManifestSHA256),
 		ConsentBinding:  consentBinding,
 		Forecast:        cloneForecast(&forecast),
 		NextAction:      "answer_consent",

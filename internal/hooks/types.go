@@ -110,11 +110,14 @@ type StopOutput struct {
 
 // HookState stores persisted per-workspace hook runtime state.
 type HookState struct {
-	DirtyMutations          bool                `json:"dirtyMutations"`
-	LastAssessedDigest      string              `json:"lastAssessedDigest,omitempty"`
-	StopPreflightSentDigest string              `json:"stopPreflightSentDigest,omitempty"`
-	ActiveWriterSurfaces    map[string][]string `json:"activeWriterSurfaces,omitempty"`
-	LastTodoReminderHash    string              `json:"lastTodoReminderHash,omitempty"`
+	DirtyMutations               bool                `json:"dirtyMutations"`
+	LastAssessedDigest           string              `json:"lastAssessedDigest,omitempty"`
+	StopPreflightSentDigest      string              `json:"stopPreflightSentDigest,omitempty"`
+	ActiveWriterSurfaces         map[string][]string `json:"activeWriterSurfaces,omitempty"`
+	LastTodoReminderHash         string              `json:"lastTodoReminderHash,omitempty"`
+	LastConsentAskAt             string              `json:"lastConsentAskAt,omitempty"`
+	LastConsentAskLineages       []string            `json:"lastConsentAskLineages,omitempty"`
+	LastConsentAskConversationID string              `json:"lastConsentAskConversationId,omitempty"`
 }
 
 var hookStateMu sync.Mutex

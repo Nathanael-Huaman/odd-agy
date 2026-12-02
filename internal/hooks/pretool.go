@@ -4,10 +4,13 @@ import (
 	"bytes"
 	"encoding/json"
 	"fmt"
+	"io"
 	"os"
 	"os/exec"
 	"path/filepath"
+	"slices"
 	"strings"
+	"time"
 
 	"github.com/Nathanael-Huaman/odd-agy/internal/config"
 	"github.com/Nathanael-Huaman/odd-agy/internal/rdd"
@@ -30,6 +33,12 @@ func handlePreToolUse(in PreToolUseInput) (PreToolUseOutput, error) {
 	if mcpTool, isCallMCP, ok := resolveOddAgyMCPTool(in.ToolCall.Name, in.ToolCall.Args); ok {
 		switch mcpTool {
 		case "odd_review_consent":
+			if denyReason := checkConsentAskQuestionGate(workspace, in.ConversationID, in.ToolCall.Args, isCallMCP); denyReason != "" {
+				return PreToolUseOutput{
+					Decision: DecisionDeny,
+					Reason:   denyReason,
+				}, nil
+			}
 			return PreToolUseOutput{
 				Decision: DecisionForceAsk,
 				Reason:   "RDD review consent requires explicit human approval (granted or declined).",
@@ -1350,4 +1359,214 @@ func getStringArg(args map[string]any, key string) string {
 		return ""
 	}
 	return s
+}
+
+const maxHooksJSONBytes = 512 * 1024
+
+func canonicalizeRepoRoot(dir string) string {
+	if strings.TrimSpace(dir) == "" {
+		return ""
+	}
+	cleanDir := filepath.Clean(dir)
+	if topLevel, ok := runGitRevParse(cleanDir, "--show-toplevel"); ok {
+		return filepath.Clean(topLevel)
+	}
+	if absGitDir, ok := runGitRevParse(cleanDir, "--absolute-git-dir"); ok {
+		cleanGitDir := filepath.Clean(absGitDir)
+		if filepath.Base(cleanGitDir) == ".git" {
+			return filepath.Dir(cleanGitDir)
+		}
+	} else if gitDir, ok := runGitRevParse(cleanDir, "--git-dir"); ok {
+		if !filepath.IsAbs(gitDir) {
+			gitDir = filepath.Join(cleanDir, gitDir)
+		}
+		cleanGitDir := filepath.Clean(gitDir)
+		if resolved, err := evalSymlinksBestEffort(cleanGitDir); err == nil {
+			cleanGitDir = resolved
+		}
+		if filepath.Base(cleanGitDir) == ".git" {
+			return filepath.Dir(cleanGitDir)
+		}
+	}
+	return cleanDir
+}
+
+func runGitRevParse(dir, arg string) (string, bool) {
+	cmd := exec.Command("git", "rev-parse", arg)
+	cmd.Dir = dir
+	var stdout bytes.Buffer
+	cmd.Stdout = &stdout
+	if err := cmd.Run(); err != nil {
+		return "", false
+	}
+	out := strings.TrimSpace(stdout.String())
+	if out == "" {
+		return "", false
+	}
+	return out, true
+}
+
+func resolveConsentTargetWorkspace(workspace string, mcpArgs map[string]any) string {
+	rawRoot := strings.TrimSpace(getStringArg(mcpArgs, "workspaceRoot"))
+	if rawRoot == "" || strings.ContainsRune(rawRoot, 0) {
+		return canonicalizeRepoRoot(workspace)
+	}
+	candidate := rawRoot
+	if !filepath.IsAbs(candidate) {
+		candidate = filepath.Join(workspace, candidate)
+	}
+	absRoot, err := filepath.Abs(candidate)
+	if err != nil {
+		return canonicalizeRepoRoot(workspace)
+	}
+	info, err := os.Stat(absRoot)
+	if err != nil || !info.IsDir() {
+		return canonicalizeRepoRoot(workspace)
+	}
+	return canonicalizeRepoRoot(absRoot)
+}
+
+func checkConsentAskQuestionGate(workspace, conversationID string, args map[string]any, isCallMCP bool) string {
+	mcpArgs, argsOK := extractMCPToolArgs(args, isCallMCP)
+	if !argsOK {
+		return ""
+	}
+	lineageID := strings.TrimSpace(getStringArg(mcpArgs, "lineageId"))
+	if lineageID == "" {
+		return ""
+	}
+	canonicalWorkspace := canonicalizeRepoRoot(workspace)
+	targetWorkspace := resolveConsentTargetWorkspace(workspace, mcpArgs)
+	if !workspaceHasAskQuestionPostHook(targetWorkspace) {
+		return ""
+	}
+	status, err := rdd.NewEngine(targetWorkspace).Status(lineageID)
+	if err != nil || status.Status != rdd.StatusConsentRequired {
+		return ""
+	}
+	st, err := loadHookState(targetWorkspace)
+	if err != nil {
+		return ""
+	}
+	if consentAskSatisfied(st, lineageID, status.CreatedAt, conversationID) {
+		return ""
+	}
+	if targetWorkspace != canonicalWorkspace {
+		if callerSt, callerErr := loadHookState(canonicalWorkspace); callerErr == nil && consentAskSatisfied(callerSt, lineageID, status.CreatedAt, conversationID) {
+			return ""
+		}
+	}
+	return fmt.Sprintf("RDD consent for lineage %s must be requested interactively via ask_question (with \"granted\" and \"declined\" options) before calling odd_review_consent. Explain the risk tier, trigger reason, lenses/forecast, and granted vs declined effect, then call ask_question first.", lineageID)
+}
+
+func workspaceHasAskQuestionPostHook(workspace string) bool {
+	agentsDir := filepath.Join(workspace, ".agents")
+	dirInfo, err := os.Lstat(agentsDir)
+	if err != nil || dirInfo.Mode()&os.ModeSymlink != 0 || !dirInfo.IsDir() {
+		return false
+	}
+
+	hooksPath := filepath.Join(agentsDir, "hooks.json")
+	fileInfo, err := os.Lstat(hooksPath)
+	if err != nil || !fileInfo.Mode().IsRegular() || fileInfo.Size() > maxHooksJSONBytes {
+		return false
+	}
+
+	f, err := os.Open(hooksPath)
+	if err != nil {
+		return false
+	}
+	defer f.Close()
+
+	if openInfo, err := f.Stat(); err != nil || !openInfo.Mode().IsRegular() || openInfo.Size() > maxHooksJSONBytes || !os.SameFile(fileInfo, openInfo) {
+		return false
+	}
+
+	data, err := io.ReadAll(io.LimitReader(f, maxHooksJSONBytes+1))
+	if err != nil || len(data) > maxHooksJSONBytes {
+		return false
+	}
+
+	var doc map[string]any
+	if err := json.Unmarshal(data, &doc); err != nil || doc == nil {
+		return false
+	}
+	oddAgy, ok := doc["odd-agy"].(map[string]any)
+	if !ok {
+		return false
+	}
+	postHooks, ok := oddAgy["PostToolUse"].([]any)
+	if !ok {
+		return false
+	}
+	for _, entry := range postHooks {
+		m, ok := entry.(map[string]any)
+		if !ok {
+			continue
+		}
+		matcher, _ := m["matcher"].(string)
+		if strings.Contains(matcher, "ask_question") && postHookEntryHasCommand(m) {
+			return true
+		}
+	}
+	return false
+}
+
+func postHookEntryHasCommand(m map[string]any) bool {
+	if cmd, ok := m["command"].(string); ok && strings.TrimSpace(cmd) != "" {
+		return true
+	}
+	rawHooks, ok := m["hooks"].([]any)
+	if !ok {
+		return false
+	}
+	for _, rawHook := range rawHooks {
+		hm, ok := rawHook.(map[string]any)
+		if !ok {
+			continue
+		}
+		if cmd, ok := hm["command"].(string); ok && strings.TrimSpace(cmd) != "" {
+			return true
+		}
+	}
+	return false
+}
+
+func consentAskSatisfied(st HookState, lineageID, createdAtRaw, conversationID string) bool {
+	curConv := strings.TrimSpace(conversationID)
+	askConv := strings.TrimSpace(st.LastConsentAskConversationID)
+	if curConv != "" && askConv != "" && curConv != askConv {
+		return false
+	}
+
+	createdAt := parseConsentTimestamp(createdAtRaw)
+	askTime := parseConsentTimestamp(st.LastConsentAskAt)
+
+	if len(st.LastConsentAskLineages) > 0 {
+		if !slices.Contains(st.LastConsentAskLineages, lineageID) {
+			return false
+		}
+		if !askTime.IsZero() && !createdAt.IsZero() && askTime.Before(createdAt) {
+			return false
+		}
+		return true
+	}
+	if strings.TrimSpace(st.LastConsentAskAt) != "" {
+		return !askTime.IsZero() && (createdAt.IsZero() || !askTime.Before(createdAt))
+	}
+	return false
+}
+
+func parseConsentTimestamp(raw string) time.Time {
+	trimmed := strings.TrimSpace(raw)
+	if trimmed == "" {
+		return time.Time{}
+	}
+	if t, err := time.Parse(time.RFC3339Nano, trimmed); err == nil {
+		return t
+	}
+	if t, err := time.Parse(time.RFC3339, trimmed); err == nil {
+		return t
+	}
+	return time.Time{}
 }

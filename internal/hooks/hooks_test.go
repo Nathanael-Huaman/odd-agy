@@ -8,6 +8,7 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/Nathanael-Huaman/odd-agy/internal/config"
 	"github.com/Nathanael-Huaman/odd-agy/internal/rdd"
@@ -2620,5 +2621,966 @@ func TestPreToolUseNativeReviewBatchPartialFallbackAndMixedTypeNameDuplicates(t 
 	}, &remainingPairAllow)
 	if remainingPairAllow.Decision != DecisionAllow {
 		t.Fatalf("remaining pair (1 fallback + 1 native): expected allow, got %+v", remainingPairAllow)
+	}
+}
+
+func TestPreToolUse_ConsentRequiresAskQuestionWhenHookConfigured(t *testing.T) {
+	hooksWithAskQuestion := `{"odd-agy":{"PostToolUse":[{"matcher":"write_to_file|ask_question","hooks":[{"type":"command","command":"odd-agy hook PostToolUse"}]}]}}` + "\n"
+	hooksWithoutAskQuestion := `{"odd-agy":{"PostToolUse":[{"matcher":"write_to_file|run_command","hooks":[{"type":"command","command":"odd-agy hook PostToolUse"}]}]}}` + "\n"
+
+	startConsentLineage := func(t *testing.T, repo string) rdd.StartResult {
+		t.Helper()
+		writeFile(t, filepath.Join(repo, "app.go"), "package main\nfunc Run() int { return 42 }\n")
+		res, err := rdd.NewEngine(repo).Start(rdd.StartRequest{
+			Lenses:       []string{rdd.LensRisk},
+			LensesReason: "consent gate test",
+		})
+		if err != nil {
+			t.Fatalf("rdd.Start: %v", err)
+		}
+		return res
+	}
+
+	callConsentPreToolUse := func(t *testing.T, repo, tool string, args map[string]any) PreToolUseOutput {
+		t.Helper()
+		var out PreToolUseOutput
+		dispatchJSON(t, "PreToolUse", PreToolUseInput{
+			CommonInput: CommonInput{ConversationID: "conv-consent-gate", WorkspacePaths: []string{repo}},
+			ToolCall:    ToolCall{Name: tool, Args: args},
+		}, &out)
+		return out
+	}
+
+	dispatchAskQuestionPost := func(t *testing.T, repo string, args map[string]any, errVal any) {
+		t.Helper()
+		var post map[string]any
+		dispatchJSON(t, "PostToolUse", PostToolUseInput{
+			CommonInput: CommonInput{ConversationID: "conv-consent-gate", WorkspacePaths: []string{repo}},
+			StepIdx:     1,
+			ToolCall:    ToolCall{Name: "ask_question", Args: args},
+			Error:       errVal,
+		}, &post)
+	}
+
+	// 1. Active consent_required lineage + .agents/hooks.json with ask_question + NO prior ask_question -> DecisionDeny.
+	t.Run("deny_when_no_prior_ask_question", func(t *testing.T) {
+		repo := initTestRepo(t)
+		writeFile(t, filepath.Join(repo, ".agents", "hooks.json"), hooksWithAskQuestion)
+		started := startConsentLineage(t, repo)
+
+		for _, tc := range []struct {
+			name string
+			tool string
+			args map[string]any
+		}{
+			{
+				name: "slash",
+				tool: "odd-agy/odd_review_consent",
+				args: map[string]any{"lineageId": started.LineageID, "consent": "granted", "consentBinding": started.ConsentBinding},
+			},
+			{
+				name: "call_mcp_tool",
+				tool: "call_mcp_tool",
+				args: map[string]any{
+					"ServerName": "odd-agy",
+					"ToolName":   "odd_review_consent",
+					"Arguments":  map[string]any{"lineageId": started.LineageID, "consent": "granted", "consentBinding": started.ConsentBinding},
+				},
+			},
+		} {
+			out := callConsentPreToolUse(t, repo, tc.tool, tc.args)
+			if out.Decision != DecisionDeny {
+				t.Fatalf("%s: expected DecisionDeny, got %+v", tc.name, out)
+			}
+			if !strings.Contains(out.Reason, "ask_question") || !strings.Contains(out.Reason, started.LineageID) {
+				t.Fatalf("%s: deny reason %q should mention ask_question and %s", tc.name, out.Reason, started.LineageID)
+			}
+		}
+	})
+
+	// 2. Errored PostToolUse(ask_question) or non-consent ask_question (yes/no) -> still DecisionDeny.
+	t.Run("deny_on_errored_or_non_consent_ask_question", func(t *testing.T) {
+		repo := initTestRepo(t)
+		writeFile(t, filepath.Join(repo, ".agents", "hooks.json"), hooksWithAskQuestion)
+		started := startConsentLineage(t, repo)
+
+		// Errored consent ask_question.
+		dispatchAskQuestionPost(t, repo, map[string]any{
+			"questions": []map[string]any{
+				{
+					"question": "Approve review for " + started.LineageID + "?",
+					"options":  []string{"granted", "declined"},
+				},
+			},
+		}, "user cancelled")
+
+		outAfterErr := callConsentPreToolUse(t, repo, "odd-agy/odd_review_consent", map[string]any{
+			"lineageId": started.LineageID, "consent": "granted",
+		})
+		if outAfterErr.Decision != DecisionDeny {
+			t.Fatalf("expected DecisionDeny after errored ask_question, got %+v", outAfterErr)
+		}
+
+		// Non-consent ask_question (options yes/no).
+		dispatchAskQuestionPost(t, repo, map[string]any{
+			"Questions": []map[string]any{
+				{
+					"Question": "Continue with " + started.LineageID + "?",
+					"Options":  []string{"yes", "no"},
+				},
+			},
+		}, nil)
+
+		outAfterNonConsent := callConsentPreToolUse(t, repo, "odd-agy/odd_review_consent", map[string]any{
+			"lineageId": started.LineageID, "consent": "granted",
+		})
+		if outAfterNonConsent.Decision != DecisionDeny {
+			t.Fatalf("expected DecisionDeny after non-consent yes/no ask_question, got %+v", outAfterNonConsent)
+		}
+	})
+
+	// 3. PostToolUse(ask_question) referencing a different review-... lineage ID -> still DecisionDeny for target lineage.
+	t.Run("deny_when_ask_question_references_different_lineage", func(t *testing.T) {
+		repo := initTestRepo(t)
+		writeFile(t, filepath.Join(repo, ".agents", "hooks.json"), hooksWithAskQuestion)
+		started := startConsentLineage(t, repo)
+
+		otherLineage := "review-0000000000000000"
+		if otherLineage == started.LineageID {
+			otherLineage = "review-1111111111111111"
+		}
+		dispatchAskQuestionPost(t, repo, map[string]any{
+			"questions": []map[string]any{
+				{
+					"question": "Approve review for " + otherLineage + "?",
+					"options":  []string{"(Recommended) granted", "declined"},
+				},
+			},
+		}, nil)
+
+		out := callConsentPreToolUse(t, repo, "odd-agy/odd_review_consent", map[string]any{
+			"lineageId": started.LineageID, "consent": "granted",
+		})
+		if out.Decision != DecisionDeny {
+			t.Fatalf("expected DecisionDeny when ask_question referenced %s instead of %s, got %+v", otherLineage, started.LineageID, out)
+		}
+	})
+
+	// 4. PostToolUse(ask_question) with "(Recommended) granted" & "declined" mentioning target lineageID -> DecisionForceAsk.
+	t.Run("force_ask_when_ask_question_mentions_target_lineage", func(t *testing.T) {
+		repo := initTestRepo(t)
+		writeFile(t, filepath.Join(repo, ".agents", "hooks.json"), hooksWithAskQuestion)
+		started := startConsentLineage(t, repo)
+
+		dispatchAskQuestionPost(t, repo, map[string]any{
+			"questions": []map[string]any{
+				{
+					"question": "Proceed with RDD review for " + started.LineageID + "?",
+					"options":  []string{"(Recommended) granted", "declined"},
+				},
+			},
+		}, nil)
+
+		out := callConsentPreToolUse(t, repo, "odd-agy/odd_review_consent", map[string]any{
+			"lineageId": started.LineageID, "consent": "granted",
+		})
+		if out.Decision != DecisionForceAsk {
+			t.Fatalf("expected DecisionForceAsk after matching consent ask_question, got %+v", out)
+		}
+	})
+
+	// 5. Generic consent ask_question (no review-... ID) after CreatedAt -> DecisionForceAsk; older LastConsentAskAt before CreatedAt -> DecisionDeny.
+	t.Run("generic_ask_question_timestamp_freshness", func(t *testing.T) {
+		repo := initTestRepo(t)
+		writeFile(t, filepath.Join(repo, ".agents", "hooks.json"), hooksWithAskQuestion)
+		started := startConsentLineage(t, repo)
+
+		status, err := rdd.NewEngine(repo).Status(started.LineageID)
+		if err != nil {
+			t.Fatalf("Status: %v", err)
+		}
+		createdAt, err := time.Parse(time.RFC3339Nano, status.CreatedAt)
+		if err != nil {
+			t.Fatalf("parse CreatedAt %q: %v", status.CreatedAt, err)
+		}
+
+		// Older LastConsentAskAt before CreatedAt - 2s -> DecisionDeny.
+		if _, err := updateHookState(repo, func(st *HookState) error {
+			st.LastConsentAskAt = createdAt.Add(-10 * time.Second).UTC().Format(time.RFC3339Nano)
+			st.LastConsentAskLineages = nil
+			return nil
+		}); err != nil {
+			t.Fatalf("updateHookState: %v", err)
+		}
+		outStale := callConsentPreToolUse(t, repo, "odd-agy/odd_review_consent", map[string]any{
+			"lineageId": started.LineageID, "consent": "granted",
+		})
+		if outStale.Decision != DecisionDeny {
+			t.Fatalf("expected DecisionDeny for stale generic ask_question before CreatedAt, got %+v", outStale)
+		}
+
+		// Fresh generic consent ask_question (no review-... ID) -> DecisionForceAsk.
+		dispatchAskQuestionPost(t, repo, map[string]any{
+			"questions": []map[string]any{
+				{
+					"question": "Approve this frozen review?",
+					"options":  []string{"granted", "declined"},
+				},
+			},
+		}, nil)
+		outFresh := callConsentPreToolUse(t, repo, "odd-agy/odd_review_consent", map[string]any{
+			"lineageId": started.LineageID, "consent": "granted",
+		})
+		if outFresh.Decision != DecisionForceAsk {
+			t.Fatalf("expected DecisionForceAsk after fresh generic ask_question, got %+v", outFresh)
+		}
+	})
+
+	// 6. Workspace without ask_question in .agents/hooks.json -> DecisionForceAsk (backward compatible).
+	t.Run("force_ask_when_hooks_json_missing_or_without_ask_question", func(t *testing.T) {
+		repoMissing := initTestRepo(t)
+		startedMissing := startConsentLineage(t, repoMissing)
+		outMissing := callConsentPreToolUse(t, repoMissing, "odd-agy/odd_review_consent", map[string]any{
+			"lineageId": startedMissing.LineageID, "consent": "granted",
+		})
+		if outMissing.Decision != DecisionForceAsk {
+			t.Fatalf("missing hooks.json: expected DecisionForceAsk, got %+v", outMissing)
+		}
+
+		repoNoAsk := initTestRepo(t)
+		writeFile(t, filepath.Join(repoNoAsk, ".agents", "hooks.json"), hooksWithoutAskQuestion)
+		startedNoAsk := startConsentLineage(t, repoNoAsk)
+		outNoAsk := callConsentPreToolUse(t, repoNoAsk, "odd-agy/odd_review_consent", map[string]any{
+			"lineageId": startedNoAsk.LineageID, "consent": "granted",
+		})
+		if outNoAsk.Decision != DecisionForceAsk {
+			t.Fatalf("hooks.json without ask_question: expected DecisionForceAsk, got %+v", outNoAsk)
+		}
+	})
+
+	// 7. R1-001: Symlink .agents/hooks.json, symlink .agents, oversized hooks.json, and entry without command fall through to DecisionForceAsk;
+	// direct command entry on PostToolUse activates the gate.
+	t.Run("r1_001_hooks_json_hardening_and_command_check", func(t *testing.T) {
+		// 7a. Symlink .agents/hooks.json -> DecisionForceAsk.
+		repoSymFile := initTestRepo(t)
+		outsideHooks := filepath.Join(t.TempDir(), "hooks.json")
+		writeFile(t, outsideHooks, hooksWithAskQuestion)
+		if err := os.MkdirAll(filepath.Join(repoSymFile, ".agents"), 0o755); err != nil {
+			t.Fatalf("mkdir .agents: %v", err)
+		}
+		if err := os.Symlink(outsideHooks, filepath.Join(repoSymFile, ".agents", "hooks.json")); err != nil {
+			t.Fatalf("symlink hooks.json: %v", err)
+		}
+		startedSymFile := startConsentLineage(t, repoSymFile)
+		outSymFile := callConsentPreToolUse(t, repoSymFile, "odd-agy/odd_review_consent", map[string]any{
+			"lineageId": startedSymFile.LineageID, "consent": "granted",
+		})
+		if outSymFile.Decision != DecisionForceAsk {
+			t.Fatalf("symlink hooks.json: expected DecisionForceAsk, got %+v", outSymFile)
+		}
+
+		// 7b. Symlink .agents directory -> DecisionForceAsk.
+		repoSymDir := initTestRepo(t)
+		outsideAgents := filepath.Join(t.TempDir(), "agents-dir")
+		writeFile(t, filepath.Join(outsideAgents, "hooks.json"), hooksWithAskQuestion)
+		if err := os.Symlink(outsideAgents, filepath.Join(repoSymDir, ".agents")); err != nil {
+			t.Fatalf("symlink .agents: %v", err)
+		}
+		startedSymDir := startConsentLineage(t, repoSymDir)
+		outSymDir := callConsentPreToolUse(t, repoSymDir, "odd-agy/odd_review_consent", map[string]any{
+			"lineageId": startedSymDir.LineageID, "consent": "granted",
+		})
+		if outSymDir.Decision != DecisionForceAsk {
+			t.Fatalf("symlink .agents dir: expected DecisionForceAsk, got %+v", outSymDir)
+		}
+
+		// 7c. Oversized > 512 KiB hooks.json -> DecisionForceAsk.
+		repoBig := initTestRepo(t)
+		padding := strings.Repeat("x", 512*1024+128)
+		bigHooks := `{"odd-agy":{"PostToolUse":[{"matcher":"ask_question","hooks":[{"type":"command","command":"odd-agy hook PostToolUse"}]}]},"pad":"` + padding + `"}`
+		writeFile(t, filepath.Join(repoBig, ".agents", "hooks.json"), bigHooks)
+		startedBig := startConsentLineage(t, repoBig)
+		outBig := callConsentPreToolUse(t, repoBig, "odd-agy/odd_review_consent", map[string]any{
+			"lineageId": startedBig.LineageID, "consent": "granted",
+		})
+		if outBig.Decision != DecisionForceAsk {
+			t.Fatalf("oversized hooks.json: expected DecisionForceAsk, got %+v", outBig)
+		}
+
+		// 7d. PostToolUse entry with ask_question matcher but missing command -> DecisionForceAsk.
+		repoNoCmd := initTestRepo(t)
+		writeFile(t, filepath.Join(repoNoCmd, ".agents", "hooks.json"), `{"odd-agy":{"PostToolUse":[{"matcher":"write_to_file|ask_question","hooks":[{"type":"command","command":"   "}]}]}}`+"\n")
+		startedNoCmd := startConsentLineage(t, repoNoCmd)
+		outNoCmd := callConsentPreToolUse(t, repoNoCmd, "odd-agy/odd_review_consent", map[string]any{
+			"lineageId": startedNoCmd.LineageID, "consent": "granted",
+		})
+		if outNoCmd.Decision != DecisionForceAsk {
+			t.Fatalf("missing command in hooks.json: expected DecisionForceAsk, got %+v", outNoCmd)
+		}
+
+		// 7e. PostToolUse entry with ask_question matcher and direct command -> DecisionDeny before ask_question.
+		repoDirectCmd := initTestRepo(t)
+		writeFile(t, filepath.Join(repoDirectCmd, ".agents", "hooks.json"), `{"odd-agy":{"PostToolUse":[{"matcher":"ask_question","command":"odd-agy hook PostToolUse"}]}}`+"\n")
+		startedDirect := startConsentLineage(t, repoDirectCmd)
+		outDirect := callConsentPreToolUse(t, repoDirectCmd, "odd-agy/odd_review_consent", map[string]any{
+			"lineageId": startedDirect.LineageID, "consent": "granted",
+		})
+		if outDirect.Decision != DecisionDeny {
+			t.Fatalf("direct command in hooks.json: expected DecisionDeny, got %+v", outDirect)
+		}
+	})
+
+	// 8. R1-002: workspaceRoot MCP arg resolves targetWorkspace for hooks.json, lineage status, and hook state.
+	t.Run("r1_002_workspace_root_mcp_arg", func(t *testing.T) {
+		repoCaller := initTestRepo(t) // no hooks.json, no RDD lineage
+		repoTarget := initTestRepo(t)
+		writeFile(t, filepath.Join(repoTarget, ".agents", "hooks.json"), hooksWithAskQuestion)
+		startedTarget := startConsentLineage(t, repoTarget)
+
+		// Without prior ask_question on repoTarget, calling with WorkspacePaths=[repoCaller] and workspaceRoot=repoTarget must deny.
+		outDeny := callConsentPreToolUse(t, repoCaller, "odd-agy/odd_review_consent", map[string]any{
+			"lineageId":     startedTarget.LineageID,
+			"consent":       "granted",
+			"workspaceRoot": repoTarget,
+		})
+		if outDeny.Decision != DecisionDeny {
+			t.Fatalf("workspaceRoot targeting repoTarget without ask_question: expected DecisionDeny, got %+v", outDeny)
+		}
+
+		// After ask_question on repoTarget, calling with workspaceRoot=repoTarget returns DecisionForceAsk.
+		dispatchAskQuestionPost(t, repoTarget, map[string]any{
+			"questions": []map[string]any{
+				{
+					"question": "Approve review for " + startedTarget.LineageID + "?",
+					"options":  []string{"granted", "declined"},
+				},
+			},
+		}, nil)
+		outAllow := callConsentPreToolUse(t, repoCaller, "call_mcp_tool", map[string]any{
+			"ServerName": "odd-agy",
+			"ToolName":   "odd_review_consent",
+			"Arguments": map[string]any{
+				"lineageId":     startedTarget.LineageID,
+				"consent":       "granted",
+				"workspaceRoot": repoTarget,
+			},
+		})
+		if outAllow.Decision != DecisionForceAsk {
+			t.Fatalf("workspaceRoot targeting repoTarget after ask_question: expected DecisionForceAsk, got %+v", outAllow)
+		}
+
+		// Nonexistent workspaceRoot falls back to workspace (repoCaller, which has no ask_question hook).
+		outFallback := callConsentPreToolUse(t, repoCaller, "odd-agy/odd_review_consent", map[string]any{
+			"lineageId":     startedTarget.LineageID,
+			"consent":       "granted",
+			"workspaceRoot": filepath.Join(t.TempDir(), "does-not-exist"),
+		})
+		if outFallback.Decision != DecisionForceAsk {
+			t.Fatalf("missing workspaceRoot fallback: expected DecisionForceAsk, got %+v", outFallback)
+		}
+	})
+
+	// 9. R1-003: Mismatched ConversationID and LastConsentAskAt 1s before CreatedAt both return DecisionDeny.
+	t.Run("r1_003_conversation_id_and_strict_timestamp", func(t *testing.T) {
+		repo := initTestRepo(t)
+		writeFile(t, filepath.Join(repo, ".agents", "hooks.json"), hooksWithAskQuestion)
+		started := startConsentLineage(t, repo)
+
+		// 9a. ask_question recorded in a different conversation must be rejected.
+		var post map[string]any
+		dispatchJSON(t, "PostToolUse", PostToolUseInput{
+			CommonInput: CommonInput{ConversationID: "conv-other", WorkspacePaths: []string{repo}},
+			StepIdx:     1,
+			ToolCall: ToolCall{
+				Name: "ask_question",
+				Args: map[string]any{
+					"questions": []map[string]any{
+						{
+							"question": "Approve review for " + started.LineageID + "?",
+							"options":  []string{"granted", "declined"},
+						},
+					},
+				},
+			},
+		}, &post)
+		outConvMismatch := callConsentPreToolUse(t, repo, "odd-agy/odd_review_consent", map[string]any{
+			"lineageId": started.LineageID, "consent": "granted",
+		})
+		if outConvMismatch.Decision != DecisionDeny {
+			t.Fatalf("mismatched ConversationID: expected DecisionDeny, got %+v", outConvMismatch)
+		}
+
+		// 9b. LastConsentAskAt 1s before CreatedAt (within old 2s grace window) must be rejected.
+		status, err := rdd.NewEngine(repo).Status(started.LineageID)
+		if err != nil {
+			t.Fatalf("Status: %v", err)
+		}
+		createdAt, err := time.Parse(time.RFC3339Nano, status.CreatedAt)
+		if err != nil {
+			t.Fatalf("parse CreatedAt %q: %v", status.CreatedAt, err)
+		}
+		for _, lineages := range [][]string{nil, {started.LineageID}} {
+			if _, err := updateHookState(repo, func(st *HookState) error {
+				st.LastConsentAskAt = createdAt.Add(-1 * time.Second).UTC().Format(time.RFC3339Nano)
+				st.LastConsentAskLineages = lineages
+				st.LastConsentAskConversationID = "conv-consent-gate"
+				return nil
+			}); err != nil {
+				t.Fatalf("updateHookState: %v", err)
+			}
+			outPreCreated := callConsentPreToolUse(t, repo, "odd-agy/odd_review_consent", map[string]any{
+				"lineageId": started.LineageID, "consent": "granted",
+			})
+			if outPreCreated.Decision != DecisionDeny {
+				t.Fatalf("LastConsentAskAt 1s before CreatedAt (lineages=%v): expected DecisionDeny, got %+v", lineages, outPreCreated)
+			}
+		}
+
+		// 9c. Matching conversation + fresh ask_question -> DecisionForceAsk.
+		dispatchAskQuestionPost(t, repo, map[string]any{
+			"questions": []map[string]any{
+				{
+					"question": "Approve review for " + started.LineageID + "?",
+					"options":  []string{"granted", "declined"},
+				},
+			},
+		}, nil)
+		outValid := callConsentPreToolUse(t, repo, "odd-agy/odd_review_consent", map[string]any{
+			"lineageId": started.LineageID, "consent": "granted",
+		})
+		if outValid.Decision != DecisionForceAsk {
+			t.Fatalf("matching conversation + fresh ask_question: expected DecisionForceAsk, got %+v", outValid)
+		}
+	})
+
+	// 10. R1-004: Object-shaped options in ask_question are extracted cleanly.
+	t.Run("r1_004_object_shaped_options", func(t *testing.T) {
+		for _, tc := range []struct {
+			name string
+			opts []map[string]any
+		}{
+			{
+				name: "label_keys",
+				opts: []map[string]any{{"label": "granted"}, {"label": "declined"}},
+			},
+			{
+				name: "mixed_value_text_capitalized",
+				opts: []map[string]any{{"Label": ""}, {"Value": "granted"}, {"text": "declined"}},
+			},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				repo := initTestRepo(t)
+				writeFile(t, filepath.Join(repo, ".agents", "hooks.json"), hooksWithAskQuestion)
+				started := startConsentLineage(t, repo)
+
+				dispatchAskQuestionPost(t, repo, map[string]any{
+					"questions": []map[string]any{
+						{
+							"question": "Approve review for " + started.LineageID + "?",
+							"options":  tc.opts,
+						},
+					},
+				}, nil)
+				out := callConsentPreToolUse(t, repo, "odd-agy/odd_review_consent", map[string]any{
+					"lineageId": started.LineageID, "consent": "granted",
+				})
+				if out.Decision != DecisionForceAsk {
+					t.Fatalf("%s: expected DecisionForceAsk, got %+v", tc.name, out)
+				}
+			})
+		}
+	})
+
+	// 11. R1-001: workspaceRoot pointing to <repo>/.agents, <repo>/internal, or <repo>/.git canonicalizes to repo root.
+	t.Run("r1_001_workspace_root_subdir_and_git_canonicalization", func(t *testing.T) {
+		repo := initTestRepo(t)
+		writeFile(t, filepath.Join(repo, ".agents", "hooks.json"), hooksWithAskQuestion)
+		internalDir := filepath.Join(repo, "internal")
+		if err := os.MkdirAll(internalDir, 0o755); err != nil {
+			t.Fatalf("mkdir internal: %v", err)
+		}
+		started := startConsentLineage(t, repo)
+
+		roots := []struct {
+			name string
+			path string
+		}{
+			{name: "dot_agents", path: filepath.Join(repo, ".agents")},
+			{name: "subdir_internal", path: internalDir},
+			{name: "dot_git", path: filepath.Join(repo, ".git")},
+			{name: "rel_dot_git", path: ".git"},
+		}
+
+		for _, rt := range roots {
+			outDeny := callConsentPreToolUse(t, repo, "odd-agy/odd_review_consent", map[string]any{
+				"lineageId":     started.LineageID,
+				"consent":       "granted",
+				"workspaceRoot": rt.path,
+			})
+			if outDeny.Decision != DecisionDeny {
+				t.Fatalf("%s before ask_question: expected DecisionDeny, got %+v", rt.name, outDeny)
+			}
+		}
+
+		// Also when CommonInput.WorkspacePaths points to a subdir and workspaceRoot is omitted.
+		outSubWsDeny := callConsentPreToolUse(t, internalDir, "odd-agy/odd_review_consent", map[string]any{
+			"lineageId": started.LineageID,
+			"consent":   "granted",
+		})
+		if outSubWsDeny.Decision != DecisionDeny {
+			t.Fatalf("subdir WorkspacePaths before ask_question: expected DecisionDeny, got %+v", outSubWsDeny)
+		}
+
+		dispatchAskQuestionPost(t, repo, map[string]any{
+			"questions": []map[string]any{
+				{
+					"question": "Approve review for " + started.LineageID + "?",
+					"options":  []string{"granted", "declined"},
+				},
+			},
+		}, nil)
+
+		for _, rt := range roots {
+			outAllow := callConsentPreToolUse(t, repo, "odd-agy/odd_review_consent", map[string]any{
+				"lineageId":     started.LineageID,
+				"consent":       "granted",
+				"workspaceRoot": rt.path,
+			})
+			if outAllow.Decision != DecisionForceAsk {
+				t.Fatalf("%s after ask_question: expected DecisionForceAsk, got %+v", rt.name, outAllow)
+			}
+		}
+
+		outSubWsAllow := callConsentPreToolUse(t, internalDir, "odd-agy/odd_review_consent", map[string]any{
+			"lineageId": started.LineageID,
+			"consent":   "granted",
+		})
+		if outSubWsAllow.Decision != DecisionForceAsk {
+			t.Fatalf("subdir WorkspacePaths after ask_question: expected DecisionForceAsk, got %+v", outSubWsAllow)
+		}
+	})
+
+	// 12. R4-001 / REL-001: CommonInput.WorkspacePaths=[repoA] with odd_review_consent(workspaceRoot: repoB)
+	// checks caller workspace HookState as fallback after target workspace without relaxing strict checks.
+	t.Run("r4_001_cross_workspace_consent_fallback", func(t *testing.T) {
+		repoA := initTestRepo(t)
+		repoB := initTestRepo(t)
+		writeFile(t, filepath.Join(repoB, ".agents", "hooks.json"), hooksWithAskQuestion)
+		startedB := startConsentLineage(t, repoB)
+
+		// Denied before ask_question.
+		outDeny := callConsentPreToolUse(t, repoA, "odd-agy/odd_review_consent", map[string]any{
+			"lineageId":     startedB.LineageID,
+			"consent":       "granted",
+			"workspaceRoot": repoB,
+		})
+		if outDeny.Decision != DecisionDeny {
+			t.Fatalf("cross-workspace before ask_question: expected DecisionDeny, got %+v", outDeny)
+		}
+
+		// ask_question on repoA with wrong ConversationID must STILL be denied.
+		var postOther map[string]any
+		dispatchJSON(t, "PostToolUse", PostToolUseInput{
+			CommonInput: CommonInput{ConversationID: "conv-other", WorkspacePaths: []string{repoA}},
+			StepIdx:     1,
+			ToolCall: ToolCall{
+				Name: "ask_question",
+				Args: map[string]any{
+					"questions": []map[string]any{
+						{
+							"question": "Approve review for " + startedB.LineageID + "?",
+							"options":  []string{"granted", "declined"},
+						},
+					},
+				},
+			},
+		}, &postOther)
+		outWrongConv := callConsentPreToolUse(t, repoA, "odd-agy/odd_review_consent", map[string]any{
+			"lineageId":     startedB.LineageID,
+			"consent":       "granted",
+			"workspaceRoot": repoB,
+		})
+		if outWrongConv.Decision != DecisionDeny {
+			t.Fatalf("cross-workspace with wrong ConversationID: expected DecisionDeny, got %+v", outWrongConv)
+		}
+
+		// ask_question on repoA with wrong lineageID must STILL be denied.
+		otherLineage := "review-0000000000000000"
+		if otherLineage == startedB.LineageID {
+			otherLineage = "review-1111111111111111"
+		}
+		dispatchAskQuestionPost(t, repoA, map[string]any{
+			"questions": []map[string]any{
+				{
+					"question": "Approve review for " + otherLineage + "?",
+					"options":  []string{"granted", "declined"},
+				},
+			},
+		}, nil)
+		outWrongLineage := callConsentPreToolUse(t, repoA, "odd-agy/odd_review_consent", map[string]any{
+			"lineageId":     startedB.LineageID,
+			"consent":       "granted",
+			"workspaceRoot": repoB,
+		})
+		if outWrongLineage.Decision != DecisionDeny {
+			t.Fatalf("cross-workspace with wrong lineageID: expected DecisionDeny, got %+v", outWrongLineage)
+		}
+
+		// Matching ConversationID + matching lineageID on repoA -> DecisionForceAsk (no deadlock).
+		dispatchAskQuestionPost(t, repoA, map[string]any{
+			"questions": []map[string]any{
+				{
+					"question": "Approve review for " + startedB.LineageID + "?",
+					"options":  []string{"granted", "declined"},
+				},
+			},
+		}, nil)
+		outAllow := callConsentPreToolUse(t, repoA, "odd-agy/odd_review_consent", map[string]any{
+			"lineageId":     startedB.LineageID,
+			"consent":       "granted",
+			"workspaceRoot": repoB,
+		})
+		if outAllow.Decision != DecisionForceAsk {
+			t.Fatalf("cross-workspace after matching ask_question on repoA: expected DecisionForceAsk, got %+v", outAllow)
+		}
+
+		outCallMCPAllow := callConsentPreToolUse(t, repoA, "call_mcp_tool", map[string]any{
+			"ServerName": "odd-agy",
+			"ToolName":   "odd_review_consent",
+			"Arguments": map[string]any{
+				"lineageId":     startedB.LineageID,
+				"consent":       "granted",
+				"workspaceRoot": repoB,
+			},
+		})
+		if outCallMCPAllow.Decision != DecisionForceAsk {
+			t.Fatalf("cross-workspace call_mcp_tool after matching ask_question on repoA: expected DecisionForceAsk, got %+v", outCallMCPAllow)
+		}
+	})
+}
+
+func TestPreToolUse_FlatInvokeSubagentSchema(t *testing.T) {
+	repo := initTestRepo(t)
+
+	cfg := config.DefaultConfig()
+	cfg.DelegationMode = config.DelegationModeFull
+	cfg.RDDEnabled = false
+	if err := config.SaveConfig(repo, cfg); err != nil {
+		t.Fatalf("SaveConfig: %v", err)
+	}
+	writeFile(t, filepath.Join(repo, "odd", "tasks", "feat.md"), "# Feature\n- [ ] **T1** work\n")
+
+	// 1. Flat explore schema with agy-native -> DecisionAllow.
+	profs := config.DefaultProfilesConfig()
+	profs.ActiveProfile = "agy-oauth"
+	if err := config.SaveProfiles(repo, profs); err != nil {
+		t.Fatalf("SaveProfiles agy-oauth: %v", err)
+	}
+
+	var exploreNativeOut PreToolUseOutput
+	dispatchJSON(t, "PreToolUse", PreToolUseInput{
+		CommonInput: CommonInput{ConversationID: "conv-flat", WorkspacePaths: []string{repo}},
+		StepIdx:     1,
+		ToolCall: ToolCall{
+			Name: "invoke_subagent",
+			Args: map[string]any{
+				"TypeName": "gentle-ai-explore",
+				"Role":     "Codebase Researcher",
+				"Prompt":   "Map internal/hooks structure",
+			},
+		},
+	}, &exploreNativeOut)
+	if exploreNativeOut.Decision != DecisionAllow {
+		t.Fatalf("flat explore under agy-oauth: expected allow, got %+v", exploreNativeOut)
+	}
+
+	// 2. Flat explore schema when explore=external-mcp -> DecisionDeny with odd_external_run guidance.
+	profs.ActiveProfile = "9router-hybrid"
+	nineProf := profs.Profiles["9router-hybrid"]
+	nineProf.Roles["explore"] = config.RoleRoute{
+		Runtime:  config.RuntimeExternalMCP,
+		Provider: "9router",
+		Model:    "kr/claude-sonnet-4.5",
+		Fallback: []config.RoleTarget{{Runtime: config.RuntimeAgyNative, Model: "flash"}},
+	}
+	profs.Profiles["9router-hybrid"] = nineProf
+	if err := config.SaveProfiles(repo, profs); err != nil {
+		t.Fatalf("SaveProfiles explore=external-mcp: %v", err)
+	}
+
+	var exploreExtDeny PreToolUseOutput
+	dispatchJSON(t, "PreToolUse", PreToolUseInput{
+		CommonInput: CommonInput{ConversationID: "conv-flat", WorkspacePaths: []string{repo}},
+		StepIdx:     2,
+		ToolCall: ToolCall{
+			Name: "invoke_subagent",
+			Args: map[string]any{
+				"TypeName": "gentle-ai-explore",
+				"Role":     "Codebase Researcher",
+				"Prompt":   "Map internal/hooks structure",
+			},
+		},
+	}, &exploreExtDeny)
+	if exploreExtDeny.Decision != DecisionDeny {
+		t.Fatalf("flat explore under external-mcp: expected deny, got %+v", exploreExtDeny)
+	}
+	if !strings.Contains(exploreExtDeny.Reason, "odd_external_run") {
+		t.Fatalf("flat explore deny reason %q should mention odd_external_run", exploreExtDeny.Reason)
+	}
+
+	// 3. Flat explore with fallback_to_native -> DecisionAllow.
+	var exploreFallbackAllow PreToolUseOutput
+	dispatchJSON(t, "PreToolUse", PreToolUseInput{
+		CommonInput: CommonInput{ConversationID: "conv-flat", WorkspacePaths: []string{repo}},
+		StepIdx:     3,
+		ToolCall: ToolCall{
+			Name: "invoke_subagent",
+			Args: map[string]any{
+				"TypeName": "gentle-ai-explore",
+				"Role":     "Codebase Researcher",
+				"Prompt":   "fallback_to_native after HTTP 403. Map internal/hooks structure.",
+			},
+		},
+	}, &exploreFallbackAllow)
+	if exploreFallbackAllow.Decision != DecisionAllow {
+		t.Fatalf("flat explore with fallback_to_native: expected allow, got %+v", exploreFallbackAllow)
+	}
+
+	// 4. Flat gentle-ai-worker with human Role="Feature Worker" enforces Allowed edit surfaces and Spec:.
+	profs.ActiveProfile = "agy-oauth"
+	if err := config.SaveProfiles(repo, profs); err != nil {
+		t.Fatalf("SaveProfiles restore agy-oauth: %v", err)
+	}
+
+	var workerMissingSurfacesDeny PreToolUseOutput
+	dispatchJSON(t, "PreToolUse", PreToolUseInput{
+		CommonInput: CommonInput{ConversationID: "conv-flat", WorkspacePaths: []string{repo}},
+		StepIdx:     4,
+		ToolCall: ToolCall{
+			Name: "invoke_subagent",
+			Args: map[string]any{
+				"TypeName": "gentle-ai-worker",
+				"Role":     "Feature Worker",
+				"Prompt":   "Implement the feature directly",
+			},
+		},
+	}, &workerMissingSurfacesDeny)
+	if workerMissingSurfacesDeny.Decision != DecisionDeny {
+		t.Fatalf("flat worker without Allowed edit surfaces: expected deny, got %+v", workerMissingSurfacesDeny)
+	}
+
+	// Missing spec in organic mode -> DecisionDeny even though Role is human title.
+	cfg.DelegationMode = config.DelegationModeOrganic
+	if err := config.SaveConfig(repo, cfg); err != nil {
+		t.Fatalf("SaveConfig organic: %v", err)
+	}
+
+	var workerMissingSpecDeny PreToolUseOutput
+	dispatchJSON(t, "PreToolUse", PreToolUseInput{
+		CommonInput: CommonInput{ConversationID: "conv-flat", WorkspacePaths: []string{repo}},
+		StepIdx:     5,
+		ToolCall: ToolCall{
+			Name: "invoke_subagent",
+			Args: map[string]any{
+				"TypeName": "gentle-ai-worker",
+				"Role":     "Feature Worker",
+				"Prompt":   "## Allowed edit surfaces\n- pkg/a.go\n",
+			},
+		},
+	}, &workerMissingSpecDeny)
+	if workerMissingSpecDeny.Decision != DecisionDeny {
+		t.Fatalf("flat worker in organic mode without Spec: expected deny, got %+v", workerMissingSpecDeny)
+	}
+
+	// Nonexistent Spec file -> DecisionDeny.
+	var workerMissingSpecFileDeny PreToolUseOutput
+	dispatchJSON(t, "PreToolUse", PreToolUseInput{
+		CommonInput: CommonInput{ConversationID: "conv-flat", WorkspacePaths: []string{repo}},
+		StepIdx:     6,
+		ToolCall: ToolCall{
+			Name: "invoke_subagent",
+			Args: map[string]any{
+				"TypeName": "gentle-ai-worker",
+				"Role":     "Feature Worker",
+				"Prompt":   "Spec: odd/tasks/missing.md, T1\n## Allowed edit surfaces\n- pkg/a.go\n",
+			},
+		},
+	}, &workerMissingSpecFileDeny)
+	if workerMissingSpecFileDeny.Decision != DecisionDeny {
+		t.Fatalf("flat worker with nonexistent Spec file: expected deny, got %+v", workerMissingSpecFileDeny)
+	}
+
+	// Valid Spec + Allowed edit surfaces -> DecisionAllow and acquires surface lock.
+	var workerValidAllow PreToolUseOutput
+	dispatchJSON(t, "PreToolUse", PreToolUseInput{
+		CommonInput: CommonInput{ConversationID: "conv-flat", WorkspacePaths: []string{repo}},
+		StepIdx:     7,
+		ToolCall: ToolCall{
+			Name: "invoke_subagent",
+			Args: map[string]any{
+				"TypeName": "gentle-ai-worker",
+				"Role":     "Feature Worker",
+				"Prompt":   "Spec: odd/tasks/feat.md, T1\n## Allowed edit surfaces\n- pkg/a.go\n",
+			},
+		},
+	}, &workerValidAllow)
+	if workerValidAllow.Decision != DecisionAllow {
+		t.Fatalf("flat worker with Spec and Allowed edit surfaces: expected allow, got %+v", workerValidAllow)
+	}
+
+	// Overlapping flat worker without Workspace="branch" -> DecisionDeny; with Workspace="branch" -> DecisionAllow.
+	var workerOverlapDeny PreToolUseOutput
+	dispatchJSON(t, "PreToolUse", PreToolUseInput{
+		CommonInput: CommonInput{ConversationID: "conv-flat", WorkspacePaths: []string{repo}},
+		StepIdx:     8,
+		ToolCall: ToolCall{
+			Name: "invoke_subagent",
+			Args: map[string]any{
+				"TypeName": "gentle-ai-worker",
+				"Role":     "Feature Worker",
+				"Prompt":   "Spec: odd/tasks/feat.md, T1\n## Allowed edit surfaces\n- pkg/a.go\n",
+			},
+		},
+	}, &workerOverlapDeny)
+	if workerOverlapDeny.Decision != DecisionDeny {
+		t.Fatalf("overlapping flat worker without branch workspace: expected deny, got %+v", workerOverlapDeny)
+	}
+
+	var workerBranchAllow PreToolUseOutput
+	dispatchJSON(t, "PreToolUse", PreToolUseInput{
+		CommonInput: CommonInput{ConversationID: "conv-flat", WorkspacePaths: []string{repo}},
+		StepIdx:     9,
+		ToolCall: ToolCall{
+			Name: "invoke_subagent",
+			Args: map[string]any{
+				"TypeName":  "gentle-ai-worker",
+				"Role":      "Feature Worker",
+				"Workspace": "branch",
+				"Prompt":    "Spec: odd/tasks/feat.md, T1\n## Allowed edit surfaces\n- pkg/a.go\n",
+			},
+		},
+	}, &workerBranchAllow)
+	if workerBranchAllow.Decision != DecisionAllow {
+		t.Fatalf("overlapping flat worker with Workspace=branch: expected allow, got %+v", workerBranchAllow)
+	}
+
+	// PostToolUse for step 7 with flat schema releases lock and records DirtyMutations=true.
+	resetHookStateForTest(t, repo)
+	var postOut map[string]any
+	dispatchJSON(t, "PostToolUse", PostToolUseInput{
+		CommonInput: CommonInput{ConversationID: "conv-flat", WorkspacePaths: []string{repo}},
+		StepIdx:     7,
+		ToolCall: ToolCall{
+			Name: "invoke_subagent",
+			Args: map[string]any{
+				"TypeName": "gentle-ai-worker",
+				"Role":     "Feature Worker",
+				"Prompt":   "Spec: odd/tasks/feat.md, T1\n## Allowed edit surfaces\n- pkg/a.go\n",
+			},
+		},
+	}, &postOut)
+	st, err := loadHookState(repo)
+	if err != nil {
+		t.Fatalf("loadHookState: %v", err)
+	}
+	if !st.DirtyMutations {
+		t.Fatalf("flat gentle-ai-worker PostToolUse should mark DirtyMutations=true")
+	}
+	if len(st.ActiveWriterSurfaces) != 0 {
+		t.Fatalf("flat gentle-ai-worker PostToolUse should release ActiveWriterSurfaces, got %+v", st.ActiveWriterSurfaces)
+	}
+
+	// After release, another flat gentle-ai-worker targeting pkg/a.go is allowed again.
+	var afterReleaseAllow PreToolUseOutput
+	dispatchJSON(t, "PreToolUse", PreToolUseInput{
+		CommonInput: CommonInput{ConversationID: "conv-flat", WorkspacePaths: []string{repo}},
+		StepIdx:     10,
+		ToolCall: ToolCall{
+			Name: "invoke_subagent",
+			Args: map[string]any{
+				"TypeName": "gentle-ai-worker",
+				"Role":     "Feature Worker",
+				"Prompt":   "Spec: odd/tasks/feat.md, T1\n## Allowed edit surfaces\n- pkg/a.go\n",
+			},
+		},
+	}, &afterReleaseAllow)
+	if afterReleaseAllow.Decision != DecisionAllow {
+		t.Fatalf("flat worker after lock release: expected allow, got %+v", afterReleaseAllow)
+	}
+
+	// R1-002: Mixing Subagents array with top-level flat subagent fields must be denied.
+	for _, tc := range []struct {
+		name string
+		args map[string]any
+	}{
+		{
+			name: "subagents_plus_typename",
+			args: map[string]any{
+				"Subagents": []map[string]any{
+					{"TypeName": "gentle-ai-explore", "Prompt": "Map internal/hooks"},
+				},
+				"TypeName": "gentle-ai-worker",
+			},
+		},
+		{
+			name: "subagents_plus_role",
+			args: map[string]any{
+				"Subagents": []map[string]any{
+					{"TypeName": "gentle-ai-explore", "Prompt": "Map internal/hooks"},
+				},
+				"Role": "gentle-ai-worker",
+			},
+		},
+		{
+			name: "subagents_plus_prompt",
+			args: map[string]any{
+				"Subagents": []map[string]any{
+					{"TypeName": "gentle-ai-explore", "Prompt": "Map internal/hooks"},
+				},
+				"Prompt": "extra prompt",
+			},
+		},
+		{
+			name: "subagents_plus_workspace",
+			args: map[string]any{
+				"Subagents": []map[string]any{
+					{"TypeName": "gentle-ai-explore", "Prompt": "Map internal/hooks"},
+				},
+				"Workspace": "branch",
+			},
+		},
+	} {
+		var mixedOut PreToolUseOutput
+		dispatchJSON(t, "PreToolUse", PreToolUseInput{
+			CommonInput: CommonInput{ConversationID: "conv-flat", WorkspacePaths: []string{repo}},
+			StepIdx:     11,
+			ToolCall: ToolCall{
+				Name: "invoke_subagent",
+				Args: tc.args,
+			},
+		}, &mixedOut)
+		if mixedOut.Decision != DecisionDeny {
+			t.Fatalf("%s: expected DecisionDeny for mixed schema, got %+v", tc.name, mixedOut)
+		}
+		if !strings.Contains(mixedOut.Reason, "must not mix Subagents array with top-level") {
+			t.Fatalf("%s: unexpected mixed schema deny reason %q", tc.name, mixedOut.Reason)
+		}
+	}
+
+	// R2-001: Empty invoke_subagent args preserves "invoke_subagent requires a non-empty Subagents array" and mentions flat fields.
+	var emptyOut PreToolUseOutput
+	dispatchJSON(t, "PreToolUse", PreToolUseInput{
+		CommonInput: CommonInput{ConversationID: "conv-flat", WorkspacePaths: []string{repo}},
+		StepIdx:     12,
+		ToolCall: ToolCall{
+			Name: "invoke_subagent",
+			Args: map[string]any{},
+		},
+	}, &emptyOut)
+	if emptyOut.Decision != DecisionDeny {
+		t.Fatalf("empty invoke_subagent: expected DecisionDeny, got %+v", emptyOut)
+	}
+	if !strings.Contains(emptyOut.Reason, "invoke_subagent requires a non-empty Subagents array") || !strings.Contains(emptyOut.Reason, "top-level TypeName/Role/Prompt fields") {
+		t.Fatalf("empty invoke_subagent: unexpected reason %q", emptyOut.Reason)
 	}
 }

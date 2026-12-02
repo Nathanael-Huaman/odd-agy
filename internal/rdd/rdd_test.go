@@ -222,6 +222,11 @@ func TestFullLifecycleConsentDeclineAndTamperAndCorrectionAndAck(t *testing.T) {
 	if !declinedStart.ConsentRequired || declinedStart.NextAction != "answer_consent" {
 		t.Fatalf("unexpected StartResult: %+v", declinedStart)
 	}
+	for _, want := range []string{"ask_question", "granted", "declined", "odd_review_consent"} {
+		if !strings.Contains(declinedStart.ConsentPrompt, want) {
+			t.Fatalf("StartResult.ConsentPrompt = %q, want substring %q", declinedStart.ConsentPrompt, want)
+		}
+	}
 	declinedStatus, err := eng.AnswerConsent(declinedStart.LineageID, "declined")
 	if err != nil {
 		t.Fatalf("AnswerConsent(declined) failed: %v", err)

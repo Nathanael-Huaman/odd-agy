@@ -31,36 +31,47 @@ func parseSubagents(args map[string]any) []subagentEntry {
 	if args == nil {
 		return nil
 	}
-	raw, ok := lookupArg(args, "Subagents")
-	if !ok || raw == nil {
-		return nil
-	}
-	slice, ok := raw.([]any)
-	if !ok {
-		return nil
+	if raw, ok := lookupArg(args, "Subagents"); ok {
+		if raw == nil {
+			return nil
+		}
+		slice, ok := raw.([]any)
+		if !ok {
+			return nil
+		}
+		out := make([]subagentEntry, 0, len(slice))
+		for _, item := range slice {
+			m, ok := item.(map[string]any)
+			if !ok {
+				continue
+			}
+			out = append(out, subagentEntry{
+				Prompt:    getStringArg(m, "Prompt"),
+				Role:      getStringArg(m, "Role"),
+				TypeName:  getStringArg(m, "TypeName"),
+				Workspace: getStringArg(m, "Workspace"),
+			})
+		}
+		return out
 	}
 
-	out := make([]subagentEntry, 0, len(slice))
-	for _, item := range slice {
-		m, ok := item.(map[string]any)
-		if !ok {
-			continue
-		}
-		out = append(out, subagentEntry{
-			Prompt:    getStringArg(m, "Prompt"),
-			Role:      getStringArg(m, "Role"),
-			TypeName:  getStringArg(m, "TypeName"),
-			Workspace: getStringArg(m, "Workspace"),
-		})
+	entry := subagentEntry{
+		Prompt:    getStringArg(args, "Prompt"),
+		Role:      getStringArg(args, "Role"),
+		TypeName:  getStringArg(args, "TypeName"),
+		Workspace: getStringArg(args, "Workspace"),
 	}
-	return out
+	if strings.TrimSpace(entry.TypeName) == "" && strings.TrimSpace(entry.Role) == "" && strings.TrimSpace(entry.Prompt) == "" {
+		return nil
+	}
+	return []subagentEntry{entry}
 }
 
 func (s subagentEntry) effectiveRole() string {
-	if r := strings.ToLower(strings.TrimSpace(s.Role)); r != "" {
-		return r
+	if t := strings.ToLower(strings.TrimSpace(s.TypeName)); t != "" {
+		return t
 	}
-	return strings.ToLower(strings.TrimSpace(s.TypeName))
+	return strings.ToLower(strings.TrimSpace(s.Role))
 }
 
 func isWriterRole(role string) bool {
@@ -104,12 +115,41 @@ func admissionKey(conversationID string, stepIdx int) string {
 	return fmt.Sprintf("%s#%d", conv, stepIdx)
 }
 
+func hasMixedSubagentSchema(args map[string]any) bool {
+	if _, hasSubagents := lookupArg(args, "Subagents"); !hasSubagents {
+		return false
+	}
+	for _, field := range []string{"TypeName", "Role", "Prompt", "Workspace"} {
+		if hasNonEmptyArg(args, field) {
+			return true
+		}
+	}
+	return false
+}
+
+func hasNonEmptyArg(args map[string]any, key string) bool {
+	v, ok := lookupArg(args, key)
+	if !ok || v == nil {
+		return false
+	}
+	if s, isStr := v.(string); isStr {
+		return strings.TrimSpace(s) != ""
+	}
+	return true
+}
+
 func checkInvokeSubagent(workspace string, cfg config.Config, in PreToolUseInput) (PreToolUseOutput, error) {
+	if hasMixedSubagentSchema(in.ToolCall.Args) {
+		return PreToolUseOutput{
+			Decision: DecisionDeny,
+			Reason:   "invoke_subagent must not mix Subagents array with top-level TypeName/Role/Prompt/Workspace fields",
+		}, nil
+	}
 	entries := parseSubagents(in.ToolCall.Args)
 	if len(entries) == 0 {
 		return PreToolUseOutput{
 			Decision: DecisionDeny,
-			Reason:   "invoke_subagent requires a non-empty Subagents array",
+			Reason:   "invoke_subagent requires a non-empty Subagents array or top-level TypeName/Role/Prompt fields",
 		}, nil
 	}
 
