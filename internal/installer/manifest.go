@@ -19,7 +19,7 @@ import (
 const (
 	ManifestRelPath    = ".agents/odd/.managed-manifest.json"
 	preToolUseMatcher  = "write_to_file|replace_file_content|multi_replace_file_content|invoke_subagent|send_message|run_command|view_file|mcp_odd-agy_.*|odd-agy/.*|McpOdd-agy.*|mcp_engram_.*|engram/.*|McpEngram.*|call_mcp_tool"
-	postToolUseMatcher = "write_to_file|replace_file_content|multi_replace_file_content|invoke_subagent|run_command"
+	postToolUseMatcher = "write_to_file|replace_file_content|multi_replace_file_content|invoke_subagent|run_command|ask_question"
 )
 
 // ManifestPath returns the path to .agents/odd/.managed-manifest.json under workspaceRoot.
@@ -217,9 +217,7 @@ func buildManagedHooksEntry(binaryCommand string) map[string]any {
 	}
 	return map[string]any{
 		"SessionStart": []any{
-			map[string]any{
-				"hooks": []any{cmdEntry("SessionStart")},
-			},
+			cmdEntry("SessionStart"),
 		},
 		"PreToolUse": []any{
 			map[string]any{
@@ -234,14 +232,10 @@ func buildManagedHooksEntry(binaryCommand string) map[string]any {
 			},
 		},
 		"PreInvocation": []any{
-			map[string]any{
-				"hooks": []any{cmdEntry("PreInvocation")},
-			},
+			cmdEntry("PreInvocation"),
 		},
 		"Stop": []any{
-			map[string]any{
-				"hooks": []any{cmdEntry("Stop")},
-			},
+			cmdEntry("Stop"),
 		},
 	}
 }

@@ -241,9 +241,136 @@ func checkHooksConfig(ws string) Check {
 	if !exists {
 		return Check{Name: "hooks-config", Status: CheckFail, Detail: "missing .agents/hooks.json"}
 	}
-	if _, ok := doc[ManagedHookKey]; !ok {
+	rawOdd, ok := doc[ManagedHookKey]
+	if !ok {
 		return Check{Name: "hooks-config", Status: CheckFail, Detail: ".agents/hooks.json missing \"odd-agy\" entry"}
 	}
+	oddHooks, ok := rawOdd.(map[string]any)
+	if !ok {
+		return Check{
+			Name:   "hooks-config",
+			Status: CheckFail,
+			Detail: ".agents/hooks.json \"odd-agy\" entry must be a JSON object (run 'odd-agy sync' to repair)",
+		}
+	}
+
+	for _, event := range []string{"SessionStart", "PreInvocation", "Stop"} {
+		rawEvent, exists := oddHooks[event]
+		if !exists {
+			continue
+		}
+		entries, ok := rawEvent.([]any)
+		if !ok {
+			return Check{
+				Name:   "hooks-config",
+				Status: CheckFail,
+				Detail: fmt.Sprintf(".agents/hooks.json odd-agy.%s must be a JSON array (run 'odd-agy sync' to repair)", event),
+			}
+		}
+		for i, rawEntry := range entries {
+			entry, ok := rawEntry.(map[string]any)
+			if !ok {
+				return Check{
+					Name:   "hooks-config",
+					Status: CheckFail,
+					Detail: fmt.Sprintf(".agents/hooks.json odd-agy.%s[%d] must be a JSON object (run 'odd-agy sync' to repair)", event, i),
+				}
+			}
+			cmd, _ := entry["command"].(string)
+			if _, hasNestedHooks := entry["hooks"]; hasNestedHooks && strings.TrimSpace(cmd) == "" {
+				return Check{
+					Name:   "hooks-config",
+					Status: CheckFail,
+					Detail: fmt.Sprintf(".agents/hooks.json odd-agy.%s[%d] uses legacy nested \"hooks\" wrapper without direct \"command\" (run 'odd-agy sync --force' or 'odd-agy sync' to repair)", event, i),
+				}
+			}
+			if strings.TrimSpace(cmd) == "" {
+				return Check{
+					Name:   "hooks-config",
+					Status: CheckFail,
+					Detail: fmt.Sprintf(".agents/hooks.json odd-agy.%s[%d] missing non-empty \"command\" (run 'odd-agy sync --force' or 'odd-agy sync' to repair)", event, i),
+				}
+			}
+			if _, hasNestedHooks := entry["hooks"]; hasNestedHooks {
+				return Check{
+					Name:   "hooks-config",
+					Status: CheckFail,
+					Detail: fmt.Sprintf(".agents/hooks.json odd-agy.%s[%d] must not use nested \"hooks\" wrapper (run 'odd-agy sync --force' or 'odd-agy sync' to repair)", event, i),
+				}
+			}
+		}
+	}
+
+	for _, event := range []string{"PreToolUse", "PostToolUse"} {
+		rawEvent, exists := oddHooks[event]
+		if !exists {
+			continue
+		}
+		entries, ok := rawEvent.([]any)
+		if !ok {
+			return Check{
+				Name:   "hooks-config",
+				Status: CheckFail,
+				Detail: fmt.Sprintf(".agents/hooks.json odd-agy.%s must be a JSON array (run 'odd-agy sync' to repair)", event),
+			}
+		}
+		for i, rawEntry := range entries {
+			entry, ok := rawEntry.(map[string]any)
+			if !ok {
+				return Check{
+					Name:   "hooks-config",
+					Status: CheckFail,
+					Detail: fmt.Sprintf(".agents/hooks.json odd-agy.%s[%d] must be a JSON object (run 'odd-agy sync' to repair)", event, i),
+				}
+			}
+			matcher, _ := entry["matcher"].(string)
+			if strings.TrimSpace(matcher) == "" {
+				return Check{
+					Name:   "hooks-config",
+					Status: CheckFail,
+					Detail: fmt.Sprintf(".agents/hooks.json odd-agy.%s[%d] missing non-empty \"matcher\" (run 'odd-agy sync' to repair)", event, i),
+				}
+			}
+			if rawHooks, hasHooks := entry["hooks"]; hasHooks {
+				hooks, ok := rawHooks.([]any)
+				if !ok || len(hooks) == 0 {
+					return Check{
+						Name:   "hooks-config",
+						Status: CheckFail,
+						Detail: fmt.Sprintf(".agents/hooks.json odd-agy.%s[%d].hooks must be a non-empty array (run 'odd-agy sync' to repair)", event, i),
+					}
+				}
+				for j, rawHook := range hooks {
+					hook, ok := rawHook.(map[string]any)
+					if !ok {
+						return Check{
+							Name:   "hooks-config",
+							Status: CheckFail,
+							Detail: fmt.Sprintf(".agents/hooks.json odd-agy.%s[%d].hooks[%d] must be a JSON object (run 'odd-agy sync' to repair)", event, i, j),
+						}
+					}
+					cmd, _ := hook["command"].(string)
+					if strings.TrimSpace(cmd) == "" {
+						return Check{
+							Name:   "hooks-config",
+							Status: CheckFail,
+							Detail: fmt.Sprintf(".agents/hooks.json odd-agy.%s[%d].hooks[%d] missing non-empty \"command\" (run 'odd-agy sync' to repair)", event, i, j),
+						}
+					}
+				}
+			} else {
+				cmd, _ := entry["command"].(string)
+				if strings.TrimSpace(cmd) == "" {
+					return Check{
+						Name:   "hooks-config",
+						Status: CheckFail,
+						Detail: fmt.Sprintf(".agents/hooks.json odd-agy.%s[%d] missing \"hooks\" array or direct \"command\" (run 'odd-agy sync' to repair)", event, i),
+					}
+				}
+			}
+		}
+	}
+
 	return Check{Name: "hooks-config", Status: CheckOK, Detail: ".agents/hooks.json valid with odd-agy hooks"}
 }
 

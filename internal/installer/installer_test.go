@@ -154,7 +154,7 @@ func TestInitCreatesAssetsConfigAndMergesHooksAndMCP(t *testing.T) {
 			cmd:     "./node_modules/.bin/odd-agy hook PreToolUse",
 		},
 		"PostToolUse": {
-			matcher: "write_to_file|replace_file_content|multi_replace_file_content|invoke_subagent|run_command",
+			matcher: "write_to_file|replace_file_content|multi_replace_file_content|invoke_subagent|run_command|ask_question",
 			cmd:     "./node_modules/.bin/odd-agy hook PostToolUse",
 		},
 		"PreInvocation": {
@@ -185,16 +185,24 @@ func TestInitCreatesAssetsConfigAndMergesHooksAndMCP(t *testing.T) {
 					}
 				}
 			}
-		} else if _, hasMatcher := entry["matcher"]; hasMatcher {
-			t.Errorf("hooks.json %s unexpectedly has matcher", event)
-		}
-		innerHooks, ok := entry["hooks"].([]any)
-		if !ok || len(innerHooks) != 1 {
-			t.Fatalf("hooks.json %s inner hooks invalid: %#v", event, entry["hooks"])
-		}
-		h0 := innerHooks[0].(map[string]any)
-		if h0["type"] != "command" || h0["command"] != want.cmd {
-			t.Errorf("hooks.json %s command = %#v, want type=command command=%q", event, h0, want.cmd)
+			innerHooks, ok := entry["hooks"].([]any)
+			if !ok || len(innerHooks) != 1 {
+				t.Fatalf("hooks.json %s inner hooks invalid: %#v", event, entry["hooks"])
+			}
+			h0 := innerHooks[0].(map[string]any)
+			if h0["type"] != "command" || h0["command"] != want.cmd {
+				t.Errorf("hooks.json %s command = %#v, want type=command command=%q", event, h0, want.cmd)
+			}
+		} else {
+			if _, hasMatcher := entry["matcher"]; hasMatcher {
+				t.Errorf("hooks.json %s unexpectedly has matcher", event)
+			}
+			if _, hasHooks := entry["hooks"]; hasHooks {
+				t.Errorf("hooks.json %s unexpectedly has nested hooks wrapper: %#v", event, entry["hooks"])
+			}
+			if entry["type"] != "command" || entry["command"] != want.cmd {
+				t.Errorf("hooks.json %s command = %#v, want type=command command=%q", event, entry, want.cmd)
+			}
 		}
 	}
 
@@ -361,7 +369,7 @@ func TestInitPreservesExistingUserEngramAndQuotesBinaryWithSpaces(t *testing.T) 
 
 	hooksDoc := readJSONFile(t, filepath.Join(agentsDir, "hooks.json"))
 	oddHooks := hooksDoc["odd-agy"].(map[string]any)
-	ss := oddHooks["SessionStart"].([]any)[0].(map[string]any)["hooks"].([]any)[0].(map[string]any)
+	ss := oddHooks["SessionStart"].([]any)[0].(map[string]any)
 	if ss["command"] != "'/opt/My Tools/odd-agy' hook SessionStart" {
 		t.Errorf("quoted hook command = %q", ss["command"])
 	}
@@ -3888,6 +3896,79 @@ func TestDoctorStatuslineCheck(t *testing.T) {
 			t.Fatalf("Doctor statusline detail leaked escape char: %q", c.Detail)
 		}
 	})
+}
+
+func TestDoctorRejectsLegacyNestedNonMatcherHooksAndSyncRepairs(t *testing.T) {
+	findHooksCheck := func(t *testing.T, rep DoctorReport) Check {
+		t.Helper()
+		for _, c := range rep.Checks {
+			if c.Name == "hooks-config" {
+				return c
+			}
+		}
+		t.Fatalf("Doctor missing hooks-config check in %+v", rep.Checks)
+		return Check{}
+	}
+
+	for _, event := range []string{"SessionStart", "PreInvocation", "Stop"} {
+		t.Run(event, func(t *testing.T) {
+			ws := t.TempDir()
+			home := t.TempDir()
+			if _, err := Init(ws, InitOptions{
+				HomeDir:  home,
+				LookPath: fakeLookPath(map[string]string{"agy": "/bin/agy", "engram": "/bin/engram"}),
+			}); err != nil {
+				t.Fatalf("Init: %v", err)
+			}
+
+			// Overwrite the non-matcher event with the legacy broken nested {"hooks": [...]} wrapper.
+			hooksPath := HooksPath(ws)
+			doc := readJSONFile(t, hooksPath)
+			oddHooks := doc[ManagedHookKey].(map[string]any)
+			oddHooks[event] = []any{
+				map[string]any{
+					"hooks": []any{
+						map[string]any{
+							"type":    "command",
+							"command": "./node_modules/.bin/odd-agy hook " + event,
+						},
+					},
+				},
+			}
+			writeJSONFile(t, hooksPath, doc)
+
+			repFail, err := Doctor(ws, DoctorOptions{
+				HomeDir:  home,
+				LookPath: fakeLookPath(map[string]string{"agy": "/bin/agy", "engram": "/bin/engram"}),
+			})
+			if err != nil {
+				t.Fatalf("Doctor fail check: %v", err)
+			}
+			cFail := findHooksCheck(t, repFail)
+			if cFail.Status != CheckFail {
+				t.Fatalf("hooks-config status = %q, want %q (detail=%q)", cFail.Status, CheckFail, cFail.Detail)
+			}
+			if !strings.Contains(cFail.Detail, event) || !strings.Contains(cFail.Detail, "odd-agy sync") {
+				t.Fatalf("hooks-config fail detail = %q, want mention of %q and odd-agy sync", cFail.Detail, event)
+			}
+
+			// Sync repairs .agents/hooks.json back to flat command-action format, and Doctor passes.
+			if _, err := Sync(ws, SyncOptions{}); err != nil {
+				t.Fatalf("Sync: %v", err)
+			}
+			repOK, err := Doctor(ws, DoctorOptions{
+				HomeDir:  home,
+				LookPath: fakeLookPath(map[string]string{"agy": "/bin/agy", "engram": "/bin/engram"}),
+			})
+			if err != nil {
+				t.Fatalf("Doctor after Sync: %v", err)
+			}
+			cOK := findHooksCheck(t, repOK)
+			if cOK.Status != CheckOK || cOK.Detail != ".agents/hooks.json valid with odd-agy hooks" {
+				t.Fatalf("hooks-config after Sync = %+v, want CheckOK", cOK)
+			}
+		})
+	}
 }
 
 
