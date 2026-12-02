@@ -3007,3 +3007,51 @@ func TestSidebarFormatAgentModelAndEffortAndRows(t *testing.T) {
 	})
 }
 
+func TestSidebarNativeAgentDisplayLabel(t *testing.T) {
+	now := time.Date(2026, 6, 1, 12, 0, 0, 0, time.UTC)
+
+	longPromptRole := "Inspect internal/hooks/pretool.go and verify consent gate edge cases in full detail"
+	m := Model{
+		opts:          TUIOptions{NoColor: true, Now: func() time.Time { return now }},
+		width:         60,
+		showAllAgents: true,
+		snap: Snapshot{
+			ProjectName: "proj",
+			Branch:      "main",
+			Agents: AgentsSection{
+				State: "working",
+				Native: []AgentEntry{
+					{Name: "review-risk", Role: longPromptRole, Model: "pro", Status: "running"},
+					{Name: "sub-verify", Role: "Independent Spec Verifier", Model: "pro", Status: "completed"},
+					{Name: "review-readability", Role: "Check `tui.go` formatting", Model: "flash", Status: "failed"},
+					{Name: "review-resilience", Role: "Done. Report findings", Model: "flash", Status: "completed"},
+					{Name: "worker-1", Role: "", Model: "pro", Status: "completed"},
+					{Name: "", Role: "", Model: "flash", Status: "completed"},
+				},
+			},
+		},
+	}
+
+	sect := m.renderAgentsSection(60, 56)
+	for _, want := range []string{
+		"● review-risk",
+		"✓ Independent Spec Verifier",
+		"✗ review-readability",
+		"✓ review-resilience",
+		"✓ worker-1",
+		"✓ agent",
+	} {
+		if !strings.Contains(sect, want) {
+			t.Fatalf("expected %q in AGENTS section:\n%s", want, sect)
+		}
+	}
+	for _, unwanted := range []string{
+		"Inspect internal/hooks",
+		"Check `tui.go`",
+		"Done. Report",
+	} {
+		if strings.Contains(sect, unwanted) {
+			t.Fatalf("raw prompt snippet %q should not be rendered when clean Name exists:\n%s", unwanted, sect)
+		}
+	}
+}

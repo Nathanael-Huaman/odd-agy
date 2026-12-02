@@ -962,8 +962,20 @@ func (m Model) renderAgentsSection(w, innerW int) string {
 	return m.renderSectionBlock(secAgents, badge, badgeStyle, rows, w, innerW)
 }
 
+func nativeAgentDisplayLabel(sa AgentEntry) string {
+	role := statusline.SanitizeText(sa.Role)
+	name := statusline.SanitizeText(sa.Name)
+	if role == "" {
+		return firstNonEmptyClean(name, "agent")
+	}
+	if name != "" && (len([]rune(role)) > 40 || strings.Contains(role, "`") || strings.Contains(role, ". ")) {
+		return name
+	}
+	return role
+}
+
 func (m Model) renderActiveNativeAgent(sa AgentEntry, innerW int) (string, string) {
-	role := firstNonEmptyClean(sa.Role, sa.Name, "agent")
+	role := nativeAgentDisplayLabel(sa)
 	dotStyle := gentlePalette.cyan
 	if nativeStatusIsActivelyRunning(sa.Status) {
 		dotStyle = gentlePalette.green
@@ -1091,7 +1103,7 @@ func (m Model) renderAlertExternalAgent(ext ExternalTaskEntry, innerW int) (stri
 }
 
 func (m Model) renderAlertNativeAgent(sa AgentEntry, innerW int) (string, string) {
-	role := firstNonEmptyClean(sa.Role, sa.Name, "agent")
+	role := nativeAgentDisplayLabel(sa)
 	kind := classifyAgentStatus(sa.Status, false)
 	icon, iconStyle := "!", gentlePalette.yellow
 	if kind == agentKindError {
@@ -1178,7 +1190,7 @@ func (m Model) renderFinishedNativeAgent(sa AgentEntry, innerW int) string {
 		icon, iconStyle = "○", gentlePalette.muted
 	}
 
-	left := firstNonEmptyClean(sa.Role, sa.Name, "agent")
+	left := nativeAgentDisplayLabel(sa)
 	if kind == agentKindOther {
 		if st := statusline.SanitizeText(sa.Status); st != "" {
 			left += " (" + st + ")"
